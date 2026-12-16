@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Foundation
 import Testing
@@ -5291,5 +5292,49 @@ struct MiFiBarCoreTests {
         #expect(vm.consumePendingCalibrationCard() == nil)
         vm.dismissTrafficGapWarning(for: .sim2)
         #expect(vm.trafficSummary(for: .sim2).hasPossibleGap == false)
+    }
+
+    @Test("ReleaseNotesTextLayout measures multi-line notes accurately before layout() without zero-frame TextKit collapse")
+    @MainActor
+    func releaseNotesTextLayoutMeasuresMultiLineNotesBeforeLayout() {
+        let textView = NSTextView(usingTextLayoutManager: false)
+        #expect(textView.frame == .zero)
+        ReleaseNotesTextLayout.configureReadOnlyTextView(textView)
+        #expect(textView.textContainer?.widthTracksTextView == false)
+        #expect(textView.textContainer?.heightTracksTextView == false)
+        #expect(textView.isVerticallyResizable == false)
+
+        let longNotes = """
+        1. 增强「复制快照」多段诊断采集（双端）：设置页一键「复制快照」不再仅按当前缓存机型请求单一字段集，而是自动分批只读采集并按非空优先合并多套中兴常见信号、频段、流量、温度与卡槽备选字段，并执行整树递归脱敏，便于各类中兴新固件与变体机型一键反馈完整适配信息。
+        2. 调整 F50 Pro 焕新版（MU3353）轮询字段通道（双端）：将 MU3353 从老版 MU3356 专属 37 字段列表拆出改走多机型通用字段列表（兼容 Z5g_* / wan_active_band / monthly_* / cpu_temp 等备选键），同时完整保留冷启动卡槽能力与硬件版本，且老版 MU3356 严格保持 1-RTT 零退化快速通道。
+        """
+        textView.textStorage?.setAttributedString(
+            ReleaseNotesTextLayout.makeAttributedText(longNotes, textColor: .labelColor)
+        )
+
+        // Pre-layout measurement at `320 pt` width while `textView.frame == .zero` MUST wrap cleanly
+        // (regression guard against `widthTracksTextView == true` clobbering `containerSize.width` to `-18` and collapsing box to `24 pt`).
+        let longDocH = ReleaseNotesTextLayout.measureDocumentHeight(textView: textView, forWidth: 320)
+        #expect((textView.textContainer?.containerSize.width ?? 0) == 300)
+        #expect(longDocH > 124)
+        #expect(ReleaseNotesTextLayout.clampedHeight(documentHeight: longDocH, maxHeight: 124) == 124)
+
+        // Short 1-line note shrinks tightly without inflating to `124 pt`
+        textView.textStorage?.setAttributedString(
+            ReleaseNotesTextLayout.makeAttributedText("1. 修复更新说明单行截断问题。", textColor: .labelColor)
+        )
+        let shortDocH = ReleaseNotesTextLayout.measureDocumentHeight(textView: textView, forWidth: 320)
+        #expect(shortDocH >= 24 && shortDocH <= 42)
+        #expect(ReleaseNotesTextLayout.clampedHeight(documentHeight: shortDocH, maxHeight: 124) == shortDocH)
+
+        // Medium 4-line note adapts cleanly between short and max cap
+        let mediumNotes = "1. 第一行更新说明\n2. 第二行更新说明\n3. 第三行更新说明\n4. 第四行更新说明"
+        textView.textStorage?.setAttributedString(
+            ReleaseNotesTextLayout.makeAttributedText(mediumNotes, textColor: .labelColor)
+        )
+        let mediumDocH = ReleaseNotesTextLayout.measureDocumentHeight(textView: textView, forWidth: 320)
+        #expect(mediumDocH > shortDocH + 30)
+        #expect(mediumDocH < 124)
+        #expect(ReleaseNotesTextLayout.clampedHeight(documentHeight: mediumDocH, maxHeight: 124) == mediumDocH)
     }
 }

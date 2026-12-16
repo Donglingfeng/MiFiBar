@@ -1,4 +1,5 @@
 import AppKit
+import MiFiBarCore
 import SwiftUI
 
 /// Scroll container with a thin, Magpie-style right-edge overlay scrollbar that NEVER reserves layout width.
@@ -439,7 +440,7 @@ struct MagpieReleaseNotesBox: NSViewRepresentable {
         let proposedWidth = proposal.width ?? 320
         guard proposedWidth.isFinite, proposedWidth > 24 else { return nil }
         let docHeight = nsView.measuredDocumentHeight(forWidth: proposedWidth)
-        let clampedHeight = min(maxHeight, max(24, docHeight))
+        let clampedHeight = ReleaseNotesTextLayout.clampedHeight(documentHeight: docHeight, maxHeight: maxHeight)
         return CGSize(width: proposedWidth, height: clampedHeight)
     }
 }
@@ -447,14 +448,14 @@ struct MagpieReleaseNotesBox: NSViewRepresentable {
 @MainActor
 final class CappedReleaseNotesNSView: NSView {
     private let scrollView = PassThroughNotesScrollView()
-    private let textView = NonFocusableNotesTextView()
+    private let textView = NonFocusableNotesTextView(usingTextLayoutManager: false)
     private let barView = MagpieOverlayScrollBarView()
     private var clipBoundsObserver: NSObjectProtocol?
 
     private var currentText: String = ""
     private var lastAppliedIsDark: Bool?
     private var lastMeasuredWidth: CGFloat = -1
-    private var cachedDocHeight: CGFloat = 24
+    private var cachedDocHeight: CGFloat = ReleaseNotesTextLayout.minBoxHeight
 
     override var isFlipped: Bool { true }
 
@@ -483,18 +484,7 @@ final class CappedReleaseNotesNSView: NSView {
         scrollView.verticalScrollElasticity = .none
         scrollView.horizontalScrollElasticity = .none
 
-        textView.drawsBackground = false
-        textView.isEditable = false
-        textView.isSelectable = false
-        textView.isRichText = false
-        textView.importsGraphics = false
-        textView.textContainerInset = NSSize(width: 9, height: 8)
-        textView.textContainer?.lineFragmentPadding = 0
-        textView.textContainer?.widthTracksTextView = true
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.minSize = NSSize(width: 0, height: 0)
-        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        ReleaseNotesTextLayout.configureReadOnlyTextView(textView)
 
         scrollView.documentView = textView
         barView.scrollView = scrollView
@@ -528,14 +518,9 @@ final class CappedReleaseNotesNSView: NSView {
         if textChanged {
             currentText = text
             lastMeasuredWidth = -1
-            let paragraph = NSMutableParagraphStyle()
-            paragraph.lineSpacing = 2.5
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 11),
-                .foregroundColor: textColor,
-                .paragraphStyle: paragraph,
-            ]
-            textView.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: attrs))
+            textView.textStorage?.setAttributedString(
+                ReleaseNotesTextLayout.makeAttributedText(text, textColor: textColor)
+            )
             scrollView.contentView.scroll(to: .zero)
             scrollView.reflectScrolledClipView(scrollView.contentView)
             invalidateIntrinsicContentSize()
@@ -552,21 +537,12 @@ final class CappedReleaseNotesNSView: NSView {
     func measuredDocumentHeight(forWidth width: CGFloat) -> CGFloat {
         let cleanWidth = floor(width)
         if abs(cleanWidth - lastMeasuredWidth) < 0.5 {
+            ReleaseNotesTextLayout.syncContainerWidth(for: textView, boxWidth: cleanWidth)
             return cachedDocHeight
         }
-        guard let container = textView.textContainer, let layoutManager = textView.layoutManager else {
-            return 24
-        }
-        let insetW = textView.textContainerInset.width * 2
-        let targetContainerW = max(16, cleanWidth - insetW)
-        if abs(container.containerSize.width - targetContainerW) > 0.25 {
-            container.containerSize = NSSize(width: targetContainerW, height: CGFloat.greatestFiniteMagnitude)
-        }
-        layoutManager.ensureLayout(for: container)
-        let used = layoutManager.usedRect(for: container)
-        let totalH = ceil(used.height + textView.textContainerInset.height * 2)
+        let totalH = ReleaseNotesTextLayout.measureDocumentHeight(textView: textView, forWidth: cleanWidth)
         lastMeasuredWidth = cleanWidth
-        cachedDocHeight = max(24, totalH)
+        cachedDocHeight = totalH
         return cachedDocHeight
     }
 
@@ -577,6 +553,7 @@ final class CappedReleaseNotesNSView: NSView {
         barView.frame = NSRect(x: max(0, bounds.width - barW), y: 0, width: barW, height: bounds.height)
 
         let docW = max(16, bounds.width)
+        ReleaseNotesTextLayout.syncContainerWidth(for: textView, boxWidth: docW)
         let docH = max(bounds.height, measuredDocumentHeight(forWidth: docW))
         if abs(textView.frame.width - docW) > 0.25 || abs(textView.frame.height - docH) > 0.25 {
             textView.frame = NSRect(x: 0, y: 0, width: docW, height: docH)
