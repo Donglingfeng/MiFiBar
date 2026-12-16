@@ -531,6 +531,13 @@ impl TelemetryParser {
     /// ASR1903 5G RedCap (`F40` / `MU3650` / `U25S`) command list (`38` fields, `584` bytes).
     pub const F40_REDCAP_CMD_LIST: &'static str = "model_name,device_market_name,wa_inner_version,cr_version,dual_sim_support,imei,network_information,network_type,ppp_status,network_signalbar,network_provider_fullname,wan_active_band,Z5g_rsrp,Z5g_rsrq,Z5g_SINR,lte_rsrp,lte_rsrq,lte_snr,flux_realtime_rx_thrpt,flux_realtime_tx_thrpt,realtime_rx_thrpt,realtime_tx_thrpt,flux_monthly_rx_bytes,flux_monthly_tx_bytes,flux_monthly_time,monthly_rx_bytes,monthly_tx_bytes,monthly_time,sim_slot,sim_iccid,mc_modem_main_state,modem_main_state,sms_unread_num,cpu_temperature,battery_exist,battery_charging,battery_value,station_list";
 
+    /// Diagnostic-only supplementary radio, traffic, and thermal fields (`27` fields, `<= 430` bytes).
+    /// NEVER request top-level `nr_rsrp`, `nr_rsrq`, or `Nr_snr` here (old F50 signal-blanking guard).
+    pub const DIAGNOSTIC_RADIO_TRAFFIC_CMD_LIST: &'static str = "Z5g_pci,Z5g_sinr,nr5g_action_band,nr5g_pci,nr5g_rsrp,nr5g_rsrq,nr5g_snr,nr5g_sinr,lte_rsrp,lte_rsrq,lte_snr,lte_pci,lte_ca_pcell_band,network_provider,realtime_rx_bytes,realtime_tx_bytes,realtime_time,flux_realtime_rx_bytes,flux_realtime_tx_bytes,flux_realtime_time,total_rx_bytes,total_tx_bytes,flux_total_rx_bytes,flux_total_tx_bytes,pm_sensor_mdm,pm_modem_5g,modem_temp";
+
+    /// Diagnostic-only supplementary SIM slot, eSIM, thermal, and daily/total traffic fields (`25` fields, `<= 400` bytes).
+    pub const DIAGNOSTIC_SIM_EXTRA_CMD_LIST: &'static str = "cur_sim_slot,sim_select,sim_card_type,sim_card_slot,current_sim_slot,active_sim_slot,sim_status,sim_slot_status,dual_sim_slot,esim_status,esim_card_slot,esim_switch,sim_esim_switch,sim_modes,sim_switch_status,sim_type,simcard_roam,psim_select,chip_select,device_temp,soc_temp,thermal_temp,flux_daily_rx_bytes,flux_daily_tx_bytes,flux_monthly_total_bytes";
+
     const FOREIGN_VENDOR_SUBSTRINGS: [&'static str; 24] = [
         "TP-LINK", "TPLINK", "ASUS", "NETGEAR", "HUAWEI", "HONOR", "XIAOMI", "REDMI",
         "MERCURY", "TENDA", "OPENWRT", "LEDE", "MIKROTIK", "UBNT", "UBIQUITI", "CISCO",
@@ -725,6 +732,10 @@ impl TelemetryParser {
             let cards = Self::resolve_supported_cards(wire, family, scheme, fb_cards);
             let probed = if !model_name.is_empty() {
                 Some(model_name.to_string())
+            } else if upper_wa.contains("MU3353") || upper_cr.contains("MU3353") {
+                Some("MU3353".to_string())
+            } else if upper_wa.contains("MU3356") || upper_cr.contains("MU3356") {
+                Some("MU3356".to_string())
             } else {
                 fallback_profile.and_then(|p| p.probed_model_name.clone())
             };
@@ -968,7 +979,7 @@ impl TelemetryParser {
                 }
             }
             SimSlotScheme::F50ProDualPhysicalAndEsim => {
-                if !has_explicit_caps && family != ZteDeviceFamily::F50Pro {
+                if !has_explicit_caps {
                     if let Some(fb) = fallback_cards.filter(|c| !c.is_empty()) {
                         let mut cards = fb.to_vec();
                         if let Some(act) = active_sim {

@@ -175,6 +175,67 @@ public enum TelemetryParser {
         "station_list"
     ].joined(separator: ",")
 
+    /// Diagnostic-only supplementary radio, traffic, and thermal fields (`27` fields, `<= 430` bytes).
+    /// NEVER request top-level `nr_rsrp`, `nr_rsrq`, or `Nr_snr` here (old F50 signal-blanking guard).
+    public static let diagnosticRadioTrafficCmdList: String = [
+        "Z5g_pci",
+        "Z5g_sinr",
+        "nr5g_action_band",
+        "nr5g_pci",
+        "nr5g_rsrp",
+        "nr5g_rsrq",
+        "nr5g_snr",
+        "nr5g_sinr",
+        "lte_rsrp",
+        "lte_rsrq",
+        "lte_snr",
+        "lte_pci",
+        "lte_ca_pcell_band",
+        "network_provider",
+        "realtime_rx_bytes",
+        "realtime_tx_bytes",
+        "realtime_time",
+        "flux_realtime_rx_bytes",
+        "flux_realtime_tx_bytes",
+        "flux_realtime_time",
+        "total_rx_bytes",
+        "total_tx_bytes",
+        "flux_total_rx_bytes",
+        "flux_total_tx_bytes",
+        "pm_sensor_mdm",
+        "pm_modem_5g",
+        "modem_temp"
+    ].joined(separator: ",")
+
+    /// Diagnostic-only supplementary SIM slot, eSIM, thermal, and daily/total traffic fields (`25` fields, `<= 400` bytes).
+    public static let diagnosticSimExtraCmdList: String = [
+        "cur_sim_slot",
+        "sim_select",
+        "sim_card_type",
+        "sim_card_slot",
+        "current_sim_slot",
+        "active_sim_slot",
+        "sim_status",
+        "sim_slot_status",
+        "dual_sim_slot",
+        "esim_status",
+        "esim_card_slot",
+        "esim_switch",
+        "sim_esim_switch",
+        "sim_modes",
+        "sim_switch_status",
+        "sim_type",
+        "simcard_roam",
+        "psim_select",
+        "chip_select",
+        "device_temp",
+        "soc_temp",
+        "thermal_temp",
+        "flux_daily_rx_bytes",
+        "flux_daily_tx_bytes",
+        "flux_monthly_total_bytes"
+    ].joined(separator: ",")
+
     internal struct OverviewWirePayload: Decodable {
         var station_list: [RawStationEntry]?
         var lan_station_list: [RawStationEntry]?
@@ -423,6 +484,12 @@ public enum TelemetryParser {
         if let (family, displayName, tier, requiresReadAuth) = matchedFamilyAndName {
             let scheme = resolveSimSlotScheme(wire: wire, family: family, fallbackScheme: fallbackProfile?.family == family ? fallbackProfile?.simSlotScheme : nil)
             let cards = resolveSupportedCards(wire: wire, family: family, scheme: scheme, fallbackCards: fallbackProfile?.family == family ? fallbackProfile?.defaultSupportedCards : nil)
+            let inferredProbedModel: String? = {
+                if !modelName.isEmpty { return modelName }
+                if upperWa.contains("MU3353") || upperCr.contains("MU3353") { return "MU3353" }
+                if upperWa.contains("MU3356") || upperCr.contains("MU3356") { return "MU3356" }
+                return fallbackProfile?.probedModelName
+            }()
             return ZteDeviceProfile(
                 family: family,
                 displayName: displayName,
@@ -430,7 +497,7 @@ public enum TelemetryParser {
                 writeSupportTier: tier,
                 requiresAuthForRead: requiresReadAuth,
                 defaultSupportedCards: cards,
-                probedModelName: !modelName.isEmpty ? modelName : fallbackProfile?.probedModelName,
+                probedModelName: inferredProbedModel,
                 hardwareVersion: resolvedHwVersion
             )
         }
@@ -584,7 +651,7 @@ public enum TelemetryParser {
             }
             return cards.isEmpty ? [.sim1, .esimCM, .esimCT, .esimCU] : cards
         case .f50ProDualPhysicalAndEsim:
-            if !hasExplicitCapFlags, family != .f50Pro, let fallbackCards, !fallbackCards.isEmpty {
+            if !hasExplicitCapFlags, let fallbackCards, !fallbackCards.isEmpty {
                 var cards = fallbackCards
                 if let activeSim, !cards.contains(activeSim) { cards.append(activeSim) }
                 return cards

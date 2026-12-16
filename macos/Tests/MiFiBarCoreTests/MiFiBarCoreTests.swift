@@ -2863,21 +2863,23 @@ struct MiFiBarCoreTests {
     @Test("MU3356 1-RTT single-GET fast path, GoAhead cmd budget bounds & legacy v1.0.9 OverviewSnapshot decode")
     func mu3356SingleGetFastPathAndLegacySnapshotDecode() async throws {
         // 1. All cmd lists stay strictly within GoAhead 1KB URL budget (`<= 38` fields & `<= 680` bytes)
-        //    and `t760GenericCmdList` never queries top-level `nr_rsrp` / `nr_rsrq` / `Nr_snr` (old F50 signal-blanking bug)
+        //    and non-`overviewCmdList` / diagnostic lists never query top-level `nr_rsrp` / `nr_rsrq` / `Nr_snr` (old F50 signal-blanking bug)
         for cmd in [
             TelemetryParser.overviewCmdList,
             TelemetryParser.probeCmdList,
             TelemetryParser.t760GenericCmdList,
-            TelemetryParser.f40RedCapCmdList
+            TelemetryParser.f40RedCapCmdList,
+            TelemetryParser.diagnosticRadioTrafficCmdList,
+            TelemetryParser.diagnosticSimExtraCmdList
         ] {
             let fields = cmd.split(separator: ",")
             #expect(fields.count <= 38)
             #expect(cmd.utf8.count <= 680)
+            let fieldSet = Set(fields.map(String.init))
+            #expect(!fieldSet.contains("nr_rsrp"))
+            #expect(!fieldSet.contains("nr_rsrq"))
+            #expect(!fieldSet.contains("Nr_snr"))
         }
-        let t760Fields = Set(TelemetryParser.t760GenericCmdList.split(separator: ",").map(String.init))
-        #expect(!t760Fields.contains("nr_rsrp"))
-        #expect(!t760Fields.contains("nr_rsrq"))
-        #expect(!t760Fields.contains("Nr_snr"))
 
         // 2. Cold-start `MU3356` completes in 1 single GET (even when `wa_inner_version` is omitted) and attaches `X-Requested-With`
         final class HeaderInspectingTransport: RouterHTTPTransport, @unchecked Sendable {
@@ -4265,7 +4267,7 @@ struct MiFiBarCoreTests {
         #expect(trace == ["LOGIN", "ACL_GET", "ACL_POST"])
     }
 
-    @Test("Multi-model fixes: Lte_ca_status inactive tokens, NR band LTE filter, empty SIM caps, F50 Pro name, MU3353 1-RTT & redaction")
+    @Test("Multi-model fixes: Lte_ca_status inactive tokens, NR band LTE filter, empty SIM caps, F50 Pro name, MU3353 T760 route & multi-batch diagnostics")
     func multiModelRadioSimSlotAclAndRedactionFixes() async throws {
         // 1. Non-MU3356 `Lte_ca_status` inactive values must NOT misclassify 5G SA as 5G NSA
         for inactiveStatus in ["0", "off", "OFF", "deactivated", "ca_deactivated", "false", "inactive"] {
@@ -4367,31 +4369,84 @@ struct MiFiBarCoreTests {
         let blocked = TelemetryParser.parseBlacklistEntries(acl: aclResp, hostNameOverrides: [:])
         #expect(blocked.map { $0.wireMac } == ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"])
 
-        // 6. MU3353 cold start completes in 1 GET and preserves cached `hardware_version` across steady-state polls
+        // 6. MU3353 routes through `t760GenericCmdList` (cold start = 2 GETs, steady state = 1 GET)
+        //    so fallback `Z5g_*` / `wan_active_band` / `monthly_*` / `cpu_temp` keys work while preserving
+        //    cold-start `hardware_version` and SIM capability flags (`is_support_esim_cm`).
         final class Mu3353Transport: RouterHTTPTransport, @unchecked Sendable {
             let lock = NSLock()
-            var getCount = 0
+            var queries: [String] = []
+            var failDiagnosticSimBatch = false
             func send(_ request: URLRequest, isWrite: Bool) async throws -> (Data, HTTPURLResponse) {
-                let n = lock.withLock { () -> Int in
-                    getCount += 1
-                    return getCount
-                }
+                let q = request.url?.query ?? ""
+                lock.withLock { queries.append(q) }
                 let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
-                if n == 1 {
-                    return (Data(#"{"model_name":"MU3353","wa_inner_version":"BD_MU3353V1.0","hardware_version":"HW_3353_REV2","network_type":"5G","ppp_status":"ipv4_connected"}"#.utf8), http)
+                if q.contains("Z5g_rsrp") {
+                    return (Data(#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","network_type":"SA","ppp_status":"ipv4_ipv6_connected","Z5g_rsrp":"-83","Z5g_rsrq":"-9","Z5g_SINR":"21","wan_active_band":"NR5G BAND 78","monthly_rx_bytes":"3000","monthly_tx_bytes":"2000","cpu_temp":"45000","network_information":""}"#.utf8), http)
                 }
-                // Steady-state payload omitting `hardware_version`
-                return (Data(#"{"model_name":"MU3353","wa_inner_version":"BD_MU3353V1.0","network_type":"5G","ppp_status":"ipv4_connected"}"#.utf8), http)
+                if q.contains("device_market_name") {
+                    return (Data(#"{"model_name":"MU3353","device_market_name":"F50 Pro","imei":"860000111122223","sim_iccid":"89860123456789012345","hardware_version":"HW_3353_REV2"}"#.utf8), http)
+                }
+                if q.contains("nr5g_action_band") {
+                    return (Data(#"{"nr5g_action_band":"n78","nr5g_pci":"123","pm_sensor_mdm":"44","realtime_rx_bytes":"1200","Z5g_rsrp":""}"#.utf8), http)
+                }
+                if q.contains("cur_sim_slot") {
+                    if lock.withLock({ failDiagnosticSimBatch }) {
+                        throw URLError(.timedOut)
+                    }
+                    return (Data(#"{"cur_sim_slot":"1","sim_card_type":"esim","user_ip_addr":"192.168.0.55"}"#.utf8), http)
+                }
+                // Initial `overviewCmdList` probe
+                return (Data(#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","hardware_version":"HW_3353_REV2","is_support_psim":"1","is_support_esim_cm":"1","is_support_esim_ct":"1","is_support_esim_cu":"1","network_type":"SA","ppp_status":"ipv4_ipv6_connected","network_information":"","cpu_temperature":"","flux_monthly_rx_bytes":"","flux_monthly_tx_bytes":""}"#.utf8), http)
             }
             func resetCookies() {}
         }
         let mu3353Transport = Mu3353Transport()
         let mu3353Client = RouterClient(transport: mu3353Transport, credentials: InMemoryCredentialStore())
         let coldRes = try await mu3353Client.fetchOverview(ip: "192.168.0.1")
-        #expect(mu3353Transport.lock.withLock { mu3353Transport.getCount } == 1)
+        let coldQueries = mu3353Transport.lock.withLock { mu3353Transport.queries }
+        #expect(coldQueries.count == 2)
+        #expect(coldQueries[0].contains("network_information") && !coldQueries[0].contains("Z5g_rsrp"))
+        #expect(coldQueries[1].contains("Z5g_rsrp") && coldQueries[1].contains("monthly_rx_bytes"))
+        #expect(coldRes.snapshot.deviceFamily == .f50Pro)
         #expect(coldRes.snapshot.hardwareVersion == "HW_3353_REV2")
+        #expect(coldRes.snapshot.primaryBand == "N78")
+        #expect(coldRes.snapshot.rsrp == -83)
+        #expect(coldRes.snapshot.sinr == 21)
+        #expect(coldRes.snapshot.cpuTempC == 45)
+        #expect(coldRes.rxBytes == 3000)
+        #expect(coldRes.txBytes == 2000)
+        #expect(coldRes.snapshot.supportedCards == [.sim1, .sim2, .esimCM, .esimCT, .esimCU])
+
         let warmRes = try await mu3353Client.fetchOverview(ip: "192.168.0.1")
+        let warmQueries = mu3353Transport.lock.withLock { mu3353Transport.queries }
+        #expect(warmQueries.count == 3)
+        #expect(warmQueries[2].contains("Z5g_rsrp"))
         #expect(warmRes.snapshot.hardwareVersion == "HW_3353_REV2")
+        #expect(warmRes.snapshot.supportedCards == [.sim1, .sim2, .esimCM, .esimCT, .esimCU])
+
+        // 6b. Multi-batch diagnostic snapshot merges all supplementary cmd lists without duplicates,
+        //     preserves non-empty values over empty strings, redacts PII recursively, and tolerates optional batch failure.
+        mu3353Transport.lock.withLock { mu3353Transport.queries.removeAll() }
+        let mergedDiag = try await mu3353Client.fetchRedactedDiagnosticJSON(ip: "192.168.0.1")
+        let diagQueries = mu3353Transport.lock.withLock { mu3353Transport.queries }
+        #expect(diagQueries.count == 5)
+        #expect(Set(diagQueries).count == 5)
+        let mergedObj = try #require(JSONSerialization.jsonObject(with: Data(mergedDiag.utf8)) as? [String: Any])
+        #expect(mergedObj["Z5g_rsrp"] as? String == "-83") // NOT overwritten by empty "" from `nr5g_action_band` batch
+        #expect(mergedObj["nr5g_action_band"] as? String == "n78")
+        #expect(mergedObj["pm_sensor_mdm"] as? String == "44")
+        #expect(mergedObj["cur_sim_slot"] as? String == "1")
+        #expect(mergedObj["hardware_version"] as? String == "HW_3353_REV2")
+        #expect(mergedObj["imei"] as? String == "<redacted>")
+        #expect(mergedObj["sim_iccid"] as? String == "<redacted>")
+        #expect(mergedObj["user_ip_addr"] as? String == "<redacted>")
+
+        mu3353Transport.lock.withLock { mu3353Transport.failDiagnosticSimBatch = true }
+        let degradedDiag = try await mu3353Client.fetchRedactedDiagnosticJSON(ip: "192.168.0.1")
+        let degradedObj = try #require(JSONSerialization.jsonObject(with: Data(degradedDiag.utf8)) as? [String: Any])
+        #expect(degradedObj["Z5g_rsrp"] as? String == "-83")
+        #expect(degradedObj["nr5g_action_band"] as? String == "n78")
+        #expect(degradedObj["cur_sim_slot"] == nil)
 
         // 7. Diagnostic redaction scrubs `ppp_passwd` and `zsidn`
         let diagJSON = Data(#"{"model_name":"MU3356","ppp_passwd":"s3cr3t","zsidn":"SESSION123","nested":{"user_passwd":"abc"}}"#.utf8)

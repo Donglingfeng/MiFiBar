@@ -421,6 +421,12 @@ public actor RouterClient {
     private func cmdList(for profile: ZteDeviceProfile) -> String {
         switch profile.family {
         case .f50Pro:
+            // Keep `MU3356` strictly on the 1-RTT `overviewCmdList` fast path; route `MU3353`
+            // (F50 Pro Refresh / `BD_CNMU3353*`) through `t760GenericCmdList` so fallback
+            // `Z5g_*`, `wan_active_band`, `monthly_*`, and `cpu_temp` keys are queried.
+            if profile.probedModelName?.uppercased() == "MU3353" {
+                return TelemetryParser.t760GenericCmdList
+            }
             return TelemetryParser.overviewCmdList
         case .f40RedCap:
             return TelemetryParser.f40RedCapCmdList
@@ -691,11 +697,21 @@ public actor RouterClient {
             let data = try await sendGet(ip: ip, query: query)
             do {
                 let parsed = try parseOverviewUsingDecoder(data: data, expectedProfile: cached)
-                if parsed.snapshot.deviceFamily == cached.family {
+                let sameCmdRoute: Bool = {
+                    guard parsed.snapshot.deviceFamily == cached.family else { return false }
+                    if cached.family == .f50Pro {
+                        let prevIs3353 = (cached.probedModelName?.uppercased() == "MU3353")
+                        let curUpper = parsed.snapshot.modelName.uppercased()
+                        if curUpper == "MU3353" && !prevIs3353 { return false }
+                        if curUpper == "MU3356" && prevIs3353 { return false }
+                    }
+                    return true
+                }()
+                if sameCmdRoute {
                     cachedProfileByIP[ip] = Self.makeUpdatedProfile(from: parsed, previous: cached)
                     return parsed
                 }
-                // Device at `ip` changed to a different ZTE family: invalidate cache and fall through to re-identify
+                // Device at `ip` changed to a different ZTE family or cmd-list variant: invalidate cache and fall through to re-identify
                 cachedProfileByIP.removeValue(forKey: ip)
             } catch TelemetryParser.ParseError.modelMismatch(let found) {
                 cachedProfileByIP.removeValue(forKey: ip)
@@ -705,7 +721,7 @@ public actor RouterClient {
             }
         }
 
-        // Cold-start first GET: ALWAYS send the 37-field `overviewCmdList` (`MU3356` / `MU3353` 1-RTT single-decode fast path!)
+        // Cold-start first GET: ALWAYS send the 37-field `overviewCmdList` (`MU3356` 1-RTT single-decode fast path!)
         let firstQuery = "isTest=false&cmd=\(TelemetryParser.overviewCmdList)&multi_data=1"
         let firstData = try await sendGet(ip: ip, query: firstQuery)
 
@@ -737,7 +753,7 @@ public actor RouterClient {
             throw RouterClientError.networkFailure(error.localizedDescription)
         }
 
-        // Fast-path: `MU3356` (and `MU3353` / `.f50Pro` using `overviewCmdList`) completes in 1 single GET & 1 JSON decode!
+        // Fast-path: `MU3356` (and `.f50Pro` profiles routed to `overviewCmdList`) completes in 1 single GET & 1 JSON decode!
         if cmdList(for: initialProfile) == TelemetryParser.overviewCmdList,
            let fastParsed = try? TelemetryParser.parseOverview(wire: firstWire, expectedProfile: initialProfile) {
             cachedProfileByIP[ip] = Self.makeUpdatedProfile(from: fastParsed, previous: initialProfile)
@@ -859,6 +875,34 @@ public actor RouterClient {
         return result
     }
 
+    private static func isDiagnosticValueEmpty(_ value: Any) -> Bool {
+        if value is NSNull {
+            return true
+        }
+        if let str = value as? String {
+            return str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if let arr = value as? [Any] {
+            return arr.isEmpty
+        }
+        if let dict = value as? [String: Any] {
+            return dict.isEmpty
+        }
+        return false
+    }
+
+    private static func mergeDiagnosticJSON(_ incoming: [String: Any], into target: inout [String: Any]) {
+        for (k, v) in incoming {
+            if let existing = target[k] {
+                if isDiagnosticValueEmpty(existing) && !isDiagnosticValueEmpty(v) {
+                    target[k] = v
+                }
+            } else {
+                target[k] = v
+            }
+        }
+    }
+
     public func fetchRedactedDiagnosticJSON(ip: String) async throws -> String {
         let targetCmd: String = {
             if let cached = cachedProfileByIP[ip] {
@@ -868,13 +912,22 @@ public actor RouterClient {
         }()
         let mainData = try await sendGet(ip: ip, query: "isTest=false&cmd=\(targetCmd)&multi_data=1")
         var mergedData = mainData
-        if let mainObj = (try? JSONSerialization.jsonObject(with: mainData)) as? [String: Any],
-           let probeData = try? await sendGet(ip: ip, query: "isTest=false&cmd=\(TelemetryParser.probeCmdList)&multi_data=1"),
-           let probeObj = (try? JSONSerialization.jsonObject(with: probeData)) as? [String: Any] {
-            var combined = probeObj
-            for (k, v) in mainObj {
-                combined[k] = v
+        if var combined = (try? JSONSerialization.jsonObject(with: mainData)) as? [String: Any] {
+            let supplementaryLists: [String] = [
+                TelemetryParser.overviewCmdList,
+                TelemetryParser.t760GenericCmdList,
+                TelemetryParser.probeCmdList,
+                TelemetryParser.diagnosticRadioTrafficCmdList,
+                TelemetryParser.diagnosticSimExtraCmdList
+            ].filter { $0 != targetCmd }
+
+            for extraCmd in supplementaryLists {
+                if let extraData = try await optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=\(extraCmd)&multi_data=1"),
+                   let extraObj = (try? JSONSerialization.jsonObject(with: extraData)) as? [String: Any] {
+                    Self.mergeDiagnosticJSON(extraObj, into: &combined)
+                }
             }
+
             if let combinedData = try? JSONSerialization.data(withJSONObject: combined) {
                 mergedData = combinedData
             }

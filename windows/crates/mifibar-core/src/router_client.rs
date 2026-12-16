@@ -605,7 +605,20 @@ impl RouterClient {
 
     fn cmd_list_for_profile(profile: &ZteDeviceProfile) -> &'static str {
         match profile.family {
-            ZteDeviceFamily::F50Pro => TelemetryParser::OVERVIEW_CMD_LIST,
+            ZteDeviceFamily::F50Pro => {
+                // Keep `MU3356` strictly on the 1-RTT `OVERVIEW_CMD_LIST` fast path; route `MU3353`
+                // (F50 Pro Refresh / `BD_CNMU3353*`) through `T760_GENERIC_CMD_LIST` so fallback
+                // `Z5g_*`, `wan_active_band`, `monthly_*`, and `cpu_temp` keys are queried.
+                if profile
+                    .probed_model_name
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("MU3353"))
+                {
+                    TelemetryParser::T760_GENERIC_CMD_LIST
+                } else {
+                    TelemetryParser::OVERVIEW_CMD_LIST
+                }
+            }
             ZteDeviceFamily::F40RedCap => TelemetryParser::F40_REDCAP_CMD_LIST,
             ZteDeviceFamily::U30Pro
             | ZteDeviceFamily::V50
@@ -845,7 +858,17 @@ impl RouterClient {
             );
             let data = self.send_get(ip, &query, false).await?;
             let parsed = self.parse_overview_or_evict(ip, &data, Some(&cached))?;
-            if parsed.snapshot.device_family == cached.family {
+            let same_cmd_route = parsed.snapshot.device_family == cached.family
+                && (cached.family != ZteDeviceFamily::F50Pro || {
+                    let prev_is_3353 = cached
+                        .probed_model_name
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("MU3353"));
+                    let cur_is_3353 = parsed.snapshot.model_name.eq_ignore_ascii_case("MU3353");
+                    let cur_is_3356 = parsed.snapshot.model_name.eq_ignore_ascii_case("MU3356");
+                    !(cur_is_3353 && !prev_is_3353) && !(cur_is_3356 && prev_is_3353)
+                });
+            if same_cmd_route {
                 self.update_cached_profile_from_snapshot(
                     ip,
                     &parsed,
@@ -941,7 +964,7 @@ impl RouterClient {
                 .await;
         }
 
-        // Reuse `first_data` in 1-RTT when resolved profile uses the exact same `OVERVIEW_CMD_LIST` (e.g. MU3353).
+        // Reuse `first_data` in 1-RTT when resolved profile uses `OVERVIEW_CMD_LIST` (non-`MU3353` F50 Pro).
         if Self::cmd_list_for_profile(&resolved_profile) == TelemetryParser::OVERVIEW_CMD_LIST {
             if let Ok(fast_parsed) =
                 TelemetryParser::parse_overview(&first_data, Some(&resolved_profile))
@@ -1350,6 +1373,34 @@ impl RouterClient {
         })
     }
 
+    fn is_diagnostic_value_empty(val: &Value) -> bool {
+        match val {
+            Value::Null => true,
+            Value::String(s) => s.trim().is_empty(),
+            Value::Array(arr) => arr.is_empty(),
+            Value::Object(map) => map.is_empty(),
+            Value::Bool(_) | Value::Number(_) => false,
+        }
+    }
+
+    fn merge_diagnostic_json(
+        incoming: serde_json::Map<String, Value>,
+        target: &mut serde_json::Map<String, Value>,
+    ) {
+        for (k, v) in incoming {
+            let should_insert = match target.get(&k) {
+                Some(existing) => {
+                    Self::is_diagnostic_value_empty(existing)
+                        && !Self::is_diagnostic_value_empty(&v)
+                }
+                None => true,
+            };
+            if should_insert {
+                target.insert(k, v);
+            }
+        }
+    }
+
     pub async fn fetch_redacted_diagnostic_json(&self, ip: &str) -> Result<String, RouterClientError> {
         let target_cmd = self
             .inner
@@ -1364,27 +1415,33 @@ impl RouterClient {
         let main_query = format!("isTest=false&cmd={target_cmd}&multi_data=1");
         let main_data = self.send_get(ip, &main_query, false).await?;
 
-        let merged_bytes = if let Ok(Value::Object(main_obj)) =
+        let merged_bytes = if let Ok(Value::Object(mut combined)) =
             serde_json::from_slice::<Value>(&main_data)
         {
-            let probe_query = format!(
-                "isTest=false&cmd={}&multi_data=1",
-                TelemetryParser::PROBE_CMD_LIST
-            );
-            if let Ok(probe_data) = self.send_get(ip, &probe_query, false).await {
-                if let Ok(Value::Object(mut base_obj)) =
-                    serde_json::from_slice::<Value>(&probe_data)
-                {
-                    for (k, v) in main_obj {
-                        base_obj.insert(k, v);
-                    }
-                    serde_json::to_vec(&Value::Object(base_obj)).unwrap_or(main_data)
-                } else {
-                    main_data
+            let all_lists = [
+                TelemetryParser::OVERVIEW_CMD_LIST,
+                TelemetryParser::T760_GENERIC_CMD_LIST,
+                TelemetryParser::PROBE_CMD_LIST,
+                TelemetryParser::DIAGNOSTIC_RADIO_TRAFFIC_CMD_LIST,
+                TelemetryParser::DIAGNOSTIC_SIM_EXTRA_CMD_LIST,
+            ];
+            for extra_cmd in all_lists {
+                if extra_cmd == target_cmd {
+                    continue;
                 }
-            } else {
-                main_data
+                let extra_query = format!("isTest=false&cmd={extra_cmd}&multi_data=1");
+                if let Some(extra_data) = self
+                    .optional_get_propagating_cancel(ip, &extra_query)
+                    .await?
+                {
+                    if let Ok(Value::Object(extra_obj)) =
+                        serde_json::from_slice::<Value>(&extra_data)
+                    {
+                        Self::merge_diagnostic_json(extra_obj, &mut combined);
+                    }
+                }
             }
+            serde_json::to_vec(&Value::Object(combined)).unwrap_or(main_data)
         } else {
             main_data
         };

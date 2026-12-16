@@ -4268,15 +4268,17 @@ async fn mu3356_single_get_fast_path_and_legacy_snapshot_decode() {
         TelemetryParser::PROBE_CMD_LIST,
         TelemetryParser::T760_GENERIC_CMD_LIST,
         TelemetryParser::F40_REDCAP_CMD_LIST,
+        TelemetryParser::DIAGNOSTIC_RADIO_TRAFFIC_CMD_LIST,
+        TelemetryParser::DIAGNOSTIC_SIM_EXTRA_CMD_LIST,
     ] {
         let fields: Vec<&str> = cmd.split(',').collect();
         assert!(fields.len() <= 38);
         assert!(cmd.len() <= 680);
+        let field_set: HashSet<&str> = fields.into_iter().collect();
+        assert!(!field_set.contains("nr_rsrp"));
+        assert!(!field_set.contains("nr_rsrq"));
+        assert!(!field_set.contains("Nr_snr"));
     }
-    let t760_fields: HashSet<&str> = TelemetryParser::T760_GENERIC_CMD_LIST.split(',').collect();
-    assert!(!t760_fields.contains("nr_rsrp"));
-    assert!(!t760_fields.contains("nr_rsrq"));
-    assert!(!t760_fields.contains("Nr_snr"));
 
     #[derive(Clone, Default)]
     struct HeaderInspectingTransport {
@@ -6320,7 +6322,7 @@ async fn reset_session_preserving_ip_cancels_removed_ip_inflight_auth() {
 }
 
 // ============================================================================
-// 42. Multi-model parser, redactor, MU3353 1-RTT & hardware_version caching
+// 42. Multi-model parser, redactor, MU3353 T760 route, multi-batch diagnostics & hardware_version caching
 // ============================================================================
 #[tokio::test]
 async fn multimodel_parser_and_protocol_parity_fixes() {
@@ -6406,40 +6408,179 @@ async fn multimodel_parser_and_protocol_parity_fixes() {
     assert!(!redacted.contains("secret1"));
     assert!(!redacted.contains("sid_xyz"));
 
-    // 5. MU3353 cold-start fetch_overview finishes in 1-RTT (1 GET total, not 2).
+    // 5. MU3353 routes through T760_GENERIC_CMD_LIST (cold start = 2 GETs, steady state = 1 GET)
+    //    preserving hardware_version & cold-start SIM capabilities, and multi-batch diagnostic snapshot
+    //    merges non-empty values across all supplementary lists with recursive redaction.
+    let fail_sim_batch = Arc::new(Mutex::new(false));
+    let fail_sim_flag = fail_sim_batch.clone();
     let t_mu3353 = MockTransport::new();
-    t_mu3353.set_handler(|_req| {
-        Ok((
-            200,
-            r#"{
-              "model_name": "MU3353",
-              "hardware_version": "F50ProV2HW",
-              "wa_inner_version": "F50ProV2.0.0B01",
-              "is_support_psim": "1",
-              "is_support_esim_ct": "1",
-              "sim_slot": "11",
-              "ppp_status": "ipv4_connected",
-              "network_type": "5G"
-            }"#
-            .to_string(),
-        ))
+    t_mu3353.set_handler(move |req| {
+        let q = req.query();
+        if q.contains("Z5g_rsrp") {
+            Ok((
+                200,
+                r#"{
+                  "model_name": "MU3353",
+                  "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+                  "ppp_status": "ipv4_ipv6_connected",
+                  "network_type": "SA",
+                  "Z5g_rsrp": "-83",
+                  "Z5g_rsrq": "-9",
+                  "Z5g_SINR": "21",
+                  "wan_active_band": "NR5G BAND 78",
+                  "monthly_rx_bytes": "3000",
+                  "monthly_tx_bytes": "2000",
+                  "cpu_temp": "45000",
+                  "network_information": ""
+                }"#
+                .to_string(),
+            ))
+        } else if q.contains("device_market_name") {
+            Ok((
+                200,
+                r#"{
+                  "model_name": "MU3353",
+                  "device_market_name": "F50 Pro",
+                  "imei": "860000111122223",
+                  "sim_iccid": "89860123456789012345",
+                  "hardware_version": "F50ProV2HW"
+                }"#
+                .to_string(),
+            ))
+        } else if q.contains("nr5g_action_band") {
+            Ok((
+                200,
+                r#"{
+                  "nr5g_action_band": "n78",
+                  "nr5g_pci": "123",
+                  "pm_sensor_mdm": "44",
+                  "realtime_rx_bytes": "1200",
+                  "Z5g_rsrp": ""
+                }"#
+                .to_string(),
+            ))
+        } else if q.contains("cur_sim_slot") {
+            if *fail_sim_flag.lock().unwrap() {
+                return Err(RouterTransportError::TimedOut);
+            }
+            Ok((
+                200,
+                r#"{
+                  "cur_sim_slot": "1",
+                  "sim_card_type": "esim",
+                  "user_ip_addr": "192.168.0.55"
+                }"#
+                .to_string(),
+            ))
+        } else {
+            Ok((
+                200,
+                r#"{
+                  "model_name": "MU3353",
+                  "hardware_version": "F50ProV2HW",
+                  "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+                  "is_support_psim": "1",
+                  "is_support_esim_cm": "1",
+                  "is_support_esim_ct": "1",
+                  "is_support_esim_cu": "1",
+                  "ppp_status": "ipv4_ipv6_connected",
+                  "network_type": "SA",
+                  "network_information": "",
+                  "cpu_temperature": "",
+                  "flux_monthly_rx_bytes": "",
+                  "flux_monthly_tx_bytes": ""
+                }"#
+                .to_string(),
+            ))
+        }
     });
     let c_mu3353 = RouterClient::new(
         Arc::new(t_mu3353.clone()),
         Arc::new(InMemoryCredentialStore::new()),
         1_000_000,
     );
-    let snap_3353 = c_mu3353
+    let cold_3353 = c_mu3353
         .fetch_overview("192.168.0.1", false)
         .await
-        .unwrap()
-        .snapshot;
-    assert_eq!(snap_3353.device_family, ZteDeviceFamily::F50Pro);
+        .unwrap();
+    let cold_reqs = t_mu3353.recorded_requests();
     assert_eq!(
-        t_mu3353.recorded_requests().len(),
-        1,
-        "MU3353 shares OVERVIEW_CMD_LIST and must complete cold start in 1 RTT"
+        cold_reqs.len(),
+        2,
+        "MU3353 cold start should probe via OVERVIEW_CMD_LIST then fetch T760_GENERIC_CMD_LIST"
     );
+    assert!(cold_reqs[0].1.contains("network_information") && !cold_reqs[0].1.contains("Z5g_rsrp"));
+    assert!(cold_reqs[1].1.contains("Z5g_rsrp") && cold_reqs[1].1.contains("monthly_rx_bytes"));
+    assert_eq!(cold_3353.snapshot.device_family, ZteDeviceFamily::F50Pro);
+    assert_eq!(cold_3353.snapshot.hardware_version, "F50ProV2HW");
+    assert_eq!(cold_3353.snapshot.primary_band.as_deref(), Some("N78"));
+    assert_eq!(cold_3353.snapshot.rsrp, Some(-83.0));
+    assert_eq!(cold_3353.snapshot.sinr, Some(21.0));
+    assert_eq!(cold_3353.snapshot.cpu_temp_c, Some(45));
+    assert_eq!(cold_3353.rx_bytes, Some(3000));
+    assert_eq!(cold_3353.tx_bytes, Some(2000));
+    assert_eq!(
+        cold_3353.snapshot.supported_cards,
+        vec![
+            SimCardOption::Sim1,
+            SimCardOption::Sim2,
+            SimCardOption::EsimCM,
+            SimCardOption::EsimCT,
+            SimCardOption::EsimCU,
+        ]
+    );
+
+    let warm_3353 = c_mu3353
+        .fetch_overview("192.168.0.1", false)
+        .await
+        .unwrap();
+    let warm_reqs = t_mu3353.recorded_requests();
+    assert_eq!(warm_reqs.len(), 3);
+    assert!(warm_reqs[2].1.contains("Z5g_rsrp"));
+    assert_eq!(warm_3353.snapshot.hardware_version, "F50ProV2HW");
+    assert_eq!(
+        warm_3353.snapshot.supported_cards,
+        vec![
+            SimCardOption::Sim1,
+            SimCardOption::Sim2,
+            SimCardOption::EsimCM,
+            SimCardOption::EsimCT,
+            SimCardOption::EsimCU,
+        ]
+    );
+
+    let diag_start_len = t_mu3353.recorded_requests().len();
+    let merged_diag = c_mu3353
+        .fetch_redacted_diagnostic_json("192.168.0.1")
+        .await
+        .unwrap();
+    let all_after_diag = t_mu3353.recorded_requests();
+    let diag_urls: Vec<&str> = all_after_diag[diag_start_len..]
+        .iter()
+        .map(|r| r.1.as_str())
+        .collect();
+    assert_eq!(diag_urls.len(), 5);
+    let unique_diag_urls: HashSet<&str> = diag_urls.iter().copied().collect();
+    assert_eq!(unique_diag_urls.len(), 5);
+    let merged_val: Value = serde_json::from_str(&merged_diag).unwrap();
+    assert_eq!(merged_val["Z5g_rsrp"], "-83");
+    assert_eq!(merged_val["nr5g_action_band"], "n78");
+    assert_eq!(merged_val["pm_sensor_mdm"], "44");
+    assert_eq!(merged_val["cur_sim_slot"], "1");
+    assert_eq!(merged_val["hardware_version"], "F50ProV2HW");
+    assert_eq!(merged_val["imei"], "<redacted>");
+    assert_eq!(merged_val["sim_iccid"], "<redacted>");
+    assert_eq!(merged_val["user_ip_addr"], "<redacted>");
+
+    *fail_sim_batch.lock().unwrap() = true;
+    let degraded_diag = c_mu3353
+        .fetch_redacted_diagnostic_json("192.168.0.1")
+        .await
+        .unwrap();
+    let degraded_val: Value = serde_json::from_str(&degraded_diag).unwrap();
+    assert_eq!(degraded_val["Z5g_rsrp"], "-83");
+    assert_eq!(degraded_val["nr5g_action_band"], "n78");
+    assert!(degraded_val.get("cur_sim_slot").is_none());
 
     // 6. Non-MU3356 (MU300) caches hardware_version from cold start onto subsequent polls
     //    whose T760_GENERIC_CMD_LIST omits hardware_version.
