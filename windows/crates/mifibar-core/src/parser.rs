@@ -26,11 +26,88 @@ pub struct ParsedOverviewResult {
     pub radio_cell_identity: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RawStationEntry {
     pub mac_addr: Option<FlexibleScalar>,
     pub hostname: Option<FlexibleScalar>,
     pub ip_addr: Option<FlexibleScalar>,
+}
+
+fn pick_first_non_empty_scalar(
+    primary: Option<FlexibleScalar>,
+    fallbacks: [Option<FlexibleScalar>; 2],
+) -> Option<FlexibleScalar> {
+    if let Some(ref p) = primary {
+        if !p.trimmed().is_empty() {
+            return primary;
+        }
+    }
+    let mut first_present = primary;
+    for candidate in fallbacks {
+        if let Some(ref c) = candidate {
+            if !c.trimmed().is_empty() {
+                return candidate;
+            }
+            if first_present.is_none() {
+                first_present = candidate;
+            }
+        }
+    }
+    first_present
+}
+
+fn deserialize_station_map<'de, M>(mut map: M) -> Result<RawStationEntry, M::Error>
+where
+    M: MapAccess<'de>,
+{
+    let mut mac_addr = None;
+    let mut alt_mac = None;
+    let mut hostname = None;
+    let mut alt_host_name = None;
+    let mut alt_device_name = None;
+    let mut ip_addr = None;
+    let mut alt_ip = None;
+    while let Some(k) = map.next_key::<String>()? {
+        match k.as_str() {
+            "mac_addr" => mac_addr = Some(map.next_value::<FlexibleScalar>()?),
+            "mac" => alt_mac = Some(map.next_value::<FlexibleScalar>()?),
+            "hostname" => hostname = Some(map.next_value::<FlexibleScalar>()?),
+            "host_name" => alt_host_name = Some(map.next_value::<FlexibleScalar>()?),
+            "device_name" => alt_device_name = Some(map.next_value::<FlexibleScalar>()?),
+            "ip_addr" => ip_addr = Some(map.next_value::<FlexibleScalar>()?),
+            "ip" => alt_ip = Some(map.next_value::<FlexibleScalar>()?),
+            _ => {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+    }
+    Ok(RawStationEntry {
+        mac_addr: pick_first_non_empty_scalar(mac_addr, [alt_mac, None]),
+        hostname: pick_first_non_empty_scalar(hostname, [alt_host_name, alt_device_name]),
+        ip_addr: pick_first_non_empty_scalar(ip_addr, [alt_ip, None]),
+    })
+}
+
+impl<'de> Deserialize<'de> for RawStationEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StationEntryVisitor;
+        impl<'de> Visitor<'de> for StationEntryVisitor {
+            type Value = RawStationEntry;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a station entry object")
+            }
+            fn visit_map<M>(self, map: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                deserialize_station_map(map)
+            }
+        }
+        deserializer.deserialize_map(StationEntryVisitor)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,28 +239,11 @@ impl<'de> Deserialize<'de> for StationListField {
                             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                                 f.write_str("a station object or ignored value")
                             }
-                            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+                            fn visit_map<M>(self, map: M) -> Result<Self::Value, M::Error>
                             where
                                 M: MapAccess<'de>,
                             {
-                                let mut mac_addr = None;
-                                let mut hostname = None;
-                                let mut ip_addr = None;
-                                while let Some(k) = map.next_key::<String>()? {
-                                    match k.as_str() {
-                                        "mac_addr" => mac_addr = Some(map.next_value::<FlexibleScalar>()?),
-                                        "hostname" => hostname = Some(map.next_value::<FlexibleScalar>()?),
-                                        "ip_addr" => ip_addr = Some(map.next_value::<FlexibleScalar>()?),
-                                        _ => {
-                                            let _ = map.next_value::<IgnoredAny>()?;
-                                        }
-                                    }
-                                }
-                                Ok(LenientStation(Some(RawStationEntry {
-                                    mac_addr,
-                                    hostname,
-                                    ip_addr,
-                                })))
+                                Ok(LenientStation(Some(deserialize_station_map(map)?)))
                             }
                             fn visit_unit<E>(self) -> Result<Self::Value, E> {
                                 Ok(LenientStation(None))
@@ -535,8 +595,8 @@ impl TelemetryParser {
     /// NEVER request top-level `nr_rsrp`, `nr_rsrq`, or `Nr_snr` here (old F50 signal-blanking guard).
     pub const DIAGNOSTIC_RADIO_TRAFFIC_CMD_LIST: &'static str = "Z5g_pci,Z5g_sinr,nr5g_action_band,nr5g_pci,nr5g_rsrp,nr5g_rsrq,nr5g_snr,nr5g_sinr,lte_rsrp,lte_rsrq,lte_snr,lte_pci,lte_ca_pcell_band,network_provider,realtime_rx_bytes,realtime_tx_bytes,realtime_time,flux_realtime_rx_bytes,flux_realtime_tx_bytes,flux_realtime_time,total_rx_bytes,total_tx_bytes,flux_total_rx_bytes,flux_total_tx_bytes,pm_sensor_mdm,pm_modem_5g,modem_temp";
 
-    /// Diagnostic-only supplementary SIM slot, eSIM, thermal, and daily/total traffic fields (`25` fields, `<= 400` bytes).
-    pub const DIAGNOSTIC_SIM_EXTRA_CMD_LIST: &'static str = "cur_sim_slot,sim_select,sim_card_type,sim_card_slot,current_sim_slot,active_sim_slot,sim_status,sim_slot_status,dual_sim_slot,esim_status,esim_card_slot,esim_switch,sim_esim_switch,sim_modes,sim_switch_status,sim_type,simcard_roam,psim_select,chip_select,device_temp,soc_temp,thermal_temp,flux_daily_rx_bytes,flux_daily_tx_bytes,flux_monthly_total_bytes";
+    /// Diagnostic-only supplementary SIM slot, eSIM, thermal, auth-state, and daily/total traffic fields (`26` fields, `<= 420` bytes).
+    pub const DIAGNOSTIC_SIM_EXTRA_CMD_LIST: &'static str = "cur_sim_slot,sim_select,sim_card_type,sim_card_slot,current_sim_slot,active_sim_slot,sim_status,sim_slot_status,dual_sim_slot,esim_status,esim_card_slot,esim_switch,sim_esim_switch,sim_modes,sim_switch_status,sim_type,simcard_roam,psim_select,chip_select,device_temp,soc_temp,thermal_temp,flux_daily_rx_bytes,flux_daily_tx_bytes,flux_monthly_total_bytes,loginfo";
 
     const FOREIGN_VENDOR_SUBSTRINGS: [&'static str; 24] = [
         "TP-LINK", "TPLINK", "ASUS", "NETGEAR", "HUAWEI", "HONOR", "XIAOMI", "REDMI",
@@ -2663,13 +2723,25 @@ impl TelemetryParser {
             .any(|tok| Self::REDACTED_EXACT_TOKENS.contains(&tok))
     }
 
+    fn empty_placeholder_if_redacted_value_empty(value: &Value) -> Option<Value> {
+        match value {
+            Value::Null => Some(Value::Null),
+            Value::String(s) if s.trim().is_empty() => Some(Value::String(String::new())),
+            Value::Array(arr) if arr.is_empty() => Some(Value::Array(Vec::new())),
+            Value::Object(map) if map.is_empty() => Some(Value::Object(serde_json::Map::new())),
+            _ => None,
+        }
+    }
+
     fn redact_json_node(node: Value) -> Value {
         match node {
             Value::Object(map) => {
                 let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
                 for (k, v) in map {
                     if Self::should_redact_diagnostic_key(&k) {
-                        sorted.insert(k, Value::String("<redacted>".to_string()));
+                        let redacted = Self::empty_placeholder_if_redacted_value_empty(&v)
+                            .unwrap_or_else(|| Value::String("<redacted>".to_string()));
+                        sorted.insert(k, redacted);
                     } else {
                         sorted.insert(k, Self::redact_json_node(v));
                     }

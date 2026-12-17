@@ -5337,4 +5337,681 @@ struct MiFiBarCoreTests {
         #expect(mediumDocH < 124)
         #expect(ReleaseNotesTextLayout.clampedHeight(documentHeight: mediumDocH, maxHeight: 124) == mediumDocH)
     }
+
+    @Test("MU3353 snapshot hardening: unknown-slot SMS, post-LOGIN cr_version AD refresh, alt station keys, empty redaction & opportunistic session read")
+    func mu3353HardeningAndZeroRegression() async throws {
+        // 1. Diagnostic command list budget & `loginfo` inclusion + redaction empty-value preservation
+        let simExtraFields = TelemetryParser.diagnosticSimExtraCmdList.split(separator: ",")
+        #expect(simExtraFields.contains("loginfo"))
+        #expect(simExtraFields.count <= 38)
+        #expect(TelemetryParser.diagnosticSimExtraCmdList.utf8.count <= 680)
+
+        let mixedDiag = Data(#"""
+        {
+          "model_name": "MU3353",
+          "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+          "station_list": "",
+          "lan_station_list": [],
+          "sim_iccid": "",
+          "user_ip_addr": "   ",
+          "imei": "860000111122223",
+          "loginfo": "no"
+        }
+        """#.utf8)
+        let mixedRedactedStr = try #require(TelemetryParser.redactDiagnosticPayload(data: mixedDiag))
+        #expect(!mixedRedactedStr.contains("860000111122223"))
+        let mixedObj = try #require(JSONSerialization.jsonObject(with: Data(mixedRedactedStr.utf8)) as? [String: Any])
+        #expect(mixedObj["station_list"] as? String == "")
+        #expect((mixedObj["lan_station_list"] as? [Any])?.isEmpty == true)
+        #expect(mixedObj["sim_iccid"] as? String == "")
+        #expect(mixedObj["user_ip_addr"] as? String == "")
+        #expect(mixedObj["imei"] as? String == "<redacted>")
+        #expect(mixedObj["loginfo"] as? String == "no")
+
+        // 2. Tolerant station_list key fallback (`mac`/`ip`/`host_name`/`device_name`) with primary keys taking precedence
+        let altStationJSON = Data(#"""
+        {
+          "model_name": "MU3353",
+          "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+          "network_type": "SA",
+          "ppp_status": "ipv4_ipv6_connected",
+          "station_list": [
+            {"mac": "aa:bb:cc:dd:ee:01", "ip": "192.168.0.21", "host_name": "Mac-Mini"},
+            {"mac_addr": "aa:bb:cc:dd:ee:02", "mac": "11:22:33:44:55:66", "ip_addr": "192.168.0.22", "ip": "192.168.0.99", "hostname": "Primary-Host", "device_name": "Alt-Host"}
+          ],
+          "lan_station_list": [
+            {"mac": "aa:bb:cc:dd:ee:03", "ip": "192.168.0.23", "device_name": "USB-Mac"}
+          ]
+        }
+        """#.utf8)
+        let altParsed = try TelemetryParser.parseOverview(data: altStationJSON)
+        let devices = TelemetryParser.parseConnectedDevices(
+            stations: altParsed.rawStations,
+            hostNameOverrides: [:],
+            userIpAddr: "192.168.0.23",
+            localIPv4s: [],
+            localMacsLower: []
+        )
+        #expect(devices.count == 3)
+        #expect(devices.first(where: { $0.wireMac == "aa:bb:cc:dd:ee:01" })?.name == "Mac-Mini")
+        #expect(devices.first(where: { $0.wireMac == "aa:bb:cc:dd:ee:01" })?.ip == "192.168.0.21")
+        #expect(devices.first(where: { $0.wireMac == "aa:bb:cc:dd:ee:02" })?.name == "Primary-Host")
+        #expect(devices.first(where: { $0.wireMac == "aa:bb:cc:dd:ee:02" })?.ip == "192.168.0.22")
+        #expect(devices.first(where: { $0.wireMac == "aa:bb:cc:dd:ee:03" })?.name == "USB-Mac")
+        #expect(devices.first(where: { $0.wireMac == "aa:bb:cc:dd:ee:03" })?.isSelf == true)
+
+        // 3. MU3353 opportunistic single-shot session read + post-LOGIN `cr_version` refresh + `activeSim == nil` SMS
+        final class Mu3353AuthTransport: RouterHTTPTransport, @unchecked Sendable {
+            let lock = NSLock()
+            var unlockOnAuth = true
+            var activeZsidn: String?
+            var loginCount = 0
+            var postLoginVerFetches = 0
+            var lastSendSmsBody: String?
+            var lastSwitchBody: String?
+
+            func send(_ request: URLRequest, isWrite: Bool) async throws -> (Data, HTTPURLResponse) {
+                let q = request.url?.query ?? ""
+                let cookie = request.value(forHTTPHeaderField: "Cookie")
+                let isAuthed = lock.withLock {
+                    guard let tok = activeZsidn else { return false }
+                    return cookie?.contains("zsidn=\(tok)") == true
+                }
+
+                if request.httpMethod == "POST" {
+                    let body = request.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                    if body.contains("goformId=LOGIN") {
+                        let tok = lock.withLock { () -> String in
+                            loginCount += 1
+                            let t = "MU3353_SID_\(loginCount)"
+                            activeZsidn = t
+                            return t
+                        }
+                        let http = HTTPURLResponse(
+                            url: request.url!,
+                            statusCode: 200,
+                            httpVersion: "HTTP/1.1",
+                            headerFields: ["Set-Cookie": "zsidn=\(tok); HttpOnly"]
+                        )!
+                        return (Data(#"{"result":"0"}"#.utf8), http)
+                    }
+                    if body.contains("goformId=SEND_SMS") {
+                        lock.withLock { lastSendSmsBody = body }
+                        let expectedAD = ZteCrypto.writeADSignature(
+                            waInnerVersion: "BD_CNMU3353V1.0.0B12",
+                            crVersion: "CR_CNMU3353V1.0.0B12",
+                            rd: "RD_3353"
+                        )
+                        let ok = body.contains("AD=\(expectedAD)")
+                        let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                        return (Data((ok ? #"{"result":"success"}"# : #"{"result":"failure"}"#).utf8), http)
+                    }
+                    if body.contains("goformId=SET_SIM_SLOT") {
+                        lock.withLock { lastSwitchBody = body }
+                        let expectedAD = ZteCrypto.writeADSignature(
+                            waInnerVersion: "BD_CNMU3353V1.0.0B12",
+                            crVersion: "CR_CNMU3353V1.0.0B12",
+                            rd: "RD_3353"
+                        )
+                        let ok = body.contains("AD=\(expectedAD)")
+                        let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                        return (Data((ok ? #"{"result":"success"}"# : #"{"result":"failure"}"#).utf8), http)
+                    }
+                }
+
+                let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                if q.contains("cmd=LD") {
+                    return (Data(#"{"LD":"LD_3353"}"#.utf8), http)
+                }
+                if q.contains("cmd=RD") {
+                    return (Data(#"{"RD":"RD_3353"}"#.utf8), http)
+                }
+                if q == "isTest=false&cmd=wa_inner_version,cr_version&multi_data=1" {
+                    lock.withLock { postLoginVerFetches += 1 }
+                    let crVal = isAuthed ? "CR_CNMU3353V1.0.0B12" : ""
+                    return (Data(#"{"wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"\#(crVal)"}"#.utf8), http)
+                }
+                if q.contains("loginfo") {
+                    let crVal = isAuthed ? "CR_CNMU3353V1.0.0B12" : ""
+                    let logVal = isAuthed ? "ok" : "no"
+                    return (Data(#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"\#(crVal)","loginfo":"\#(logVal)","login_lock_time":"0","psw_fail_num_str":"5"}"#.utf8), http)
+                }
+                if q.contains("sms_cmd_status_info") {
+                    return (Data(#"{"sms_cmd_status_result":"3"}"#.utf8), http)
+                }
+                if q.contains("switch_sim_result") {
+                    return (Data(#"{"switch_sim_result":"0"}"#.utf8), http)
+                }
+                if q.contains("cmd=mc_modem_main_state,sim_slot,modem_main_state") {
+                    return (Data(#"{"mc_modem_main_state":"modem_init_complete","sim_slot":"11"}"#.utf8), http)
+                }
+                let shouldExpose = isAuthed && lock.withLock { unlockOnAuth }
+                if q.contains("device_market_name") {
+                    if shouldExpose {
+                        return (Data(#"{"model_name":"MU3353","device_market_name":"F50 Pro","wa_inner_version":"BD_CNMU3353V1.0.0B12","hardware_version":"MU3353HW1.0","is_support_psim":"1","is_support_esim_cm":"1","is_support_esim_ct":"1","is_support_esim_cu":"1"}"#.utf8), http)
+                    }
+                    return (Data(#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12"}"#.utf8), http)
+                }
+                if shouldExpose {
+                    return (Data(#"""
+                    {
+                      "model_name": "MU3353",
+                      "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+                      "cr_version": "CR_CNMU3353V1.0.0B12",
+                      "network_type": "SA",
+                      "network_provider_fullname": "CMCC",
+                      "network_signalbar": "5",
+                      "ppp_status": "ipv4_ipv6_connected",
+                      "mc_modem_main_state": "modem_init_complete",
+                      "flux_realtime_rx_thrpt": "6113",
+                      "flux_realtime_tx_thrpt": "3079",
+                      "Z5g_rsrp": "-94",
+                      "sim_slot": "11",
+                      "flux_monthly_rx_bytes": "500000",
+                      "flux_monthly_tx_bytes": "200000",
+                      "station_list": [{"mac":"aa:bb:cc:dd:ee:01","ip":"192.168.0.21","host_name":"Mac-Mini"}]
+                    }
+                    """#.utf8), http)
+                }
+                return (Data(#"""
+                {
+                  "model_name": "MU3353",
+                  "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+                  "cr_version": "",
+                  "network_type": "SA",
+                  "network_provider_fullname": "CMCC",
+                  "network_signalbar": "5",
+                  "ppp_status": "ipv4_ipv6_connected",
+                  "mc_modem_main_state": "modem_init_complete",
+                  "flux_realtime_rx_thrpt": "6113",
+                  "flux_realtime_tx_thrpt": "3079",
+                  "Z5g_rsrp": "-94",
+                  "sim_slot": "",
+                  "flux_monthly_rx_bytes": "",
+                  "flux_monthly_tx_bytes": "",
+                  "monthly_rx_bytes": "",
+                  "monthly_tx_bytes": "",
+                  "station_list": ""
+                }
+                """#.utf8), http)
+            }
+
+            func resetCookies() {
+                lock.withLock { activeZsidn = nil }
+            }
+        }
+
+        let transport = Mu3353AuthTransport()
+        let creds = InMemoryCredentialStore()
+        let client = RouterClient(transport: transport, credentials: creds, pollSleepNs: 1_000_000)
+
+        // 3a. Without saved password: 0 LOGINs, speed & signal still readable
+        let noPwd = try await client.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(transport.lock.withLock { transport.loginCount } == 0)
+        #expect(noPwd.snapshot.rsrp == -94)
+        #expect(noPwd.snapshot.activeSim == nil)
+        #expect(noPwd.rxBytes == nil)
+
+        // 3b. With saved password, closed-popover background sample (`allowSessionAuth: false`) MUST send 0 LOGINs
+        try creds.savePassword("admin123", for: "192.168.0.1")
+        let bgSample = try await client.fetchOverview(ip: "192.168.0.1", allowSessionAuth: false)
+        #expect(transport.lock.withLock { transport.loginCount } == 0)
+        #expect(bgSample.snapshot.activeSim == nil)
+
+        // 3c. Open popover (`allowSessionAuth: true`) unlocks via 1 single LOGIN + post-auth cr_version & probe
+        let unlocked = try await client.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(transport.lock.withLock { transport.loginCount } == 1)
+        #expect(transport.lock.withLock { transport.postLoginVerFetches } == 1)
+        #expect(unlocked.snapshot.activeSim == .sim1)
+        #expect(unlocked.rxBytes == 500_000)
+        #expect(unlocked.txBytes == 200_000)
+        #expect(unlocked.snapshot.hardwareVersion == "MU3353HW1.0")
+        #expect(unlocked.snapshot.supportedCards == [.sim1, .sim2, .esimCM, .esimCT, .esimCU])
+        #expect(unlocked.rawStations.count == 1)
+
+        // Subsequent warm poll reuses active cookie with 0 additional LOGINs
+        let warmUnlocked = try await client.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(transport.lock.withLock { transport.loginCount } == 1)
+        #expect(warmUnlocked.rxBytes == 500_000)
+
+        // 3d. Cookie expiry reactively re-authenticates once
+        transport.resetCookies()
+        let reUnlocked = try await client.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(transport.lock.withLock { transport.loginCount } == 2)
+        #expect(reUnlocked.snapshot.activeSim == .sim1)
+
+        // 3e. `sendSms` when `activeSim == nil` omits `sim_slot` instead of throwing `.esimSmsDisabled`,
+        //     and `switchSim` succeeds with post-LOGIN refreshed `cr_version` in AD signature
+        await client.resetSession()
+        try await client.sendSms(
+            ip: "192.168.0.1",
+            recipient: "10086",
+            body: "CXLL",
+            activeSim: nil,
+            scheme: .f50ProDualPhysicalAndEsim,
+            smsUsed: 0,
+            smsTotal: 150
+        )
+        let smsBody = transport.lock.withLock { transport.lastSendSmsBody } ?? ""
+        #expect(smsBody.contains("goformId=SEND_SMS"))
+        #expect(!smsBody.contains("sim_slot="))
+
+        // Explicit eSIM STILL blocked locally before hitting network
+        await #expect(throws: RouterClientError.esimSmsDisabled) {
+            try await client.sendSms(
+                ip: "192.168.0.1",
+                recipient: "10001",
+                body: "CXLL",
+                activeSim: .esimCT,
+                scheme: .f50ProDualPhysicalAndEsim,
+                smsUsed: 0,
+                smsTotal: 150
+            )
+        }
+
+        // `switchSim` succeeds using post-LOGIN refreshed `cr_version`
+        await client.resetSession()
+        try await client.switchSim(ip: "192.168.0.1", target: .sim1, scheme: .f50ProDualPhysicalAndEsim, maxSeconds: 2)
+        let swBody = transport.lock.withLock { transport.lastSwitchBody } ?? ""
+        #expect(swBody.contains("goformId=SET_SIM_SLOT"))
+        #expect(swBody.contains("sim_slot=11"))
+
+        // 3f. When post-LOGIN telemetry is STILL empty (Hypothesis B), latch after 1 single LOGIN even across `clearReadAuthLatch`
+        await client.resetSession()
+        transport.lock.withLock {
+            transport.unlockOnAuth = false
+            transport.loginCount = 0
+        }
+        let stillEmpty1 = try await client.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(transport.lock.withLock { transport.loginCount } == 1)
+        #expect(stillEmpty1.snapshot.activeSim == nil)
+        await client.clearReadAuthLatch(for: "192.168.0.1")
+        _ = try await client.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(transport.lock.withLock { transport.loginCount } == 1)
+
+        // 3g. `verifyGatewayAndOptionalAuth` with explicit password unlocks partial-locked MU3353 immediately
+        await client.resetSession()
+        transport.lock.withLock {
+            transport.unlockOnAuth = true
+            transport.loginCount = 0
+        }
+        let verified = try await client.verifyGatewayAndOptionalAuth(ip: "192.168.0.1", explicitPassword: "new_password")
+        #expect(transport.lock.withLock { transport.loginCount } == 1)
+        #expect(verified.snapshot.activeSim == .sim1)
+        #expect(verified.rxBytes == 500_000)
+
+        // 4. MU3356 strict zero-regression: 1-RTT cold start, 1 GET warm poll, 0 LOGINs even with saved password
+        let mu3356Transport = MockTransport()
+        let mu3356Creds = InMemoryCredentialStore(initial: ["192.168.0.1": "admin123"])
+        var mu3356Gets = 0
+        var mu3356Posts = 0
+        mu3356Transport.handler = { req in
+            if req.httpMethod == "POST" {
+                mu3356Posts += 1
+                return (200, #"{"result":"0"}"#)
+            }
+            mu3356Gets += 1
+            return (200, #"{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","network_type":"5G","ppp_status":"ipv4_ipv6_connected","sim_slot":"12","flux_monthly_rx_bytes":"100","flux_monthly_tx_bytes":"50"}"#)
+        }
+        let mu3356Client = RouterClient(transport: mu3356Transport, credentials: mu3356Creds)
+        let cold3356 = try await mu3356Client.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        let warm3356 = try await mu3356Client.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(mu3356Gets == 2)
+        #expect(mu3356Posts == 0)
+        #expect(cold3356.snapshot.modelName == "MU3356")
+        #expect(warm3356.snapshot.activeSim == .sim2)
+    }
+
+    @Test("MU3353 red-team edge cases: auth-error latching & lockout guard, concurrent write cookie preservation, VM post-auth-empty latch, MU3356 0-extra-GET LOGIN & redaction types")
+    @MainActor
+    func mu3353RedTeamEdgeCasesAndConcurrency() async throws {
+        // 1. Redaction edge types: `{}` -> `{}`, `null` -> `null`, non-empty `station_list` array -> `"<redacted>"`, numeric `imei` -> `"<redacted>"`
+        let edgeDiag = Data(#"""
+        {
+          "model_name": "MU3353",
+          "imei": 860000111122223,
+          "sim_iccid": null,
+          "mac_filter": {},
+          "station_list": [{}]
+        }
+        """#.utf8)
+        let edgeRedacted = try #require(TelemetryParser.redactDiagnosticPayload(data: edgeDiag))
+        #expect(!edgeRedacted.contains("860000111122223"))
+        let edgeObj = try #require(JSONSerialization.jsonObject(with: Data(edgeRedacted.utf8)) as? [String: Any])
+        #expect(edgeObj["imei"] as? String == "<redacted>")
+        #expect(edgeObj["sim_iccid"] is NSNull)
+        #expect((edgeObj["mac_filter"] as? [String: Any])?.isEmpty == true)
+        #expect(edgeObj["station_list"] as? String == "<redacted>")
+
+        // 2. MU3356 write LOGIN when both `wa_inner_version` and `cr_version` are already non-empty MUST issue 0 post-LOGIN version GETs,
+        //    and physical SIM1/SIM2 pass `sim_slot=11/12` unchanged.
+        let mu3356WriteTransport = MockTransport()
+        let mu3356WriteCreds = InMemoryCredentialStore(initial: ["192.168.0.1": "admin123"])
+        let mu3356Lock = NSLock()
+        var mu3356VerRefreshes = 0
+        var mu3356SmsBodies: [String] = []
+        mu3356WriteTransport.handler = { req in
+            let q = req.url?.query ?? ""
+            if req.httpMethod == "POST" {
+                let body = req.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                if body.contains("goformId=LOGIN") {
+                    return (200, #"{"result":"0"}"#)
+                }
+                if body.contains("goformId=SEND_SMS") {
+                    mu3356Lock.withLock { mu3356SmsBodies.append(body) }
+                    let expectedAD = ZteCrypto.writeADSignature(
+                        waInnerVersion: "F50ProV1.0.0B28",
+                        crVersion: "MU3356V1.0.0B28",
+                        rd: "RD_3356"
+                    )
+                    return (200, body.contains("AD=\(expectedAD)") ? #"{"result":"success"}"# : #"{"result":"failure"}"#)
+                }
+            }
+            if q == "isTest=false&cmd=wa_inner_version,cr_version&multi_data=1" {
+                mu3356Lock.withLock { mu3356VerRefreshes += 1 }
+                return (200, #"{"wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28"}"#)
+            }
+            if q.contains("loginfo") {
+                return (200, #"{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","loginfo":"no","login_lock_time":"0","psw_fail_num_str":"5"}"#)
+            }
+            if q.contains("cmd=LD") { return (200, #"{"LD":"LD_3356"}"#) }
+            if q.contains("cmd=RD") { return (200, #"{"RD":"RD_3356"}"#) }
+            if q.contains("sms_cmd_status_info") { return (200, #"{"sms_cmd_status_result":"3"}"#) }
+            return (200, "{}")
+        }
+        let mu3356WriteClient = RouterClient(transport: mu3356WriteTransport, credentials: mu3356WriteCreds, pollSleepNs: 1_000_000)
+        try await mu3356WriteClient.sendSms(
+            ip: "192.168.0.1",
+            recipient: "10086",
+            body: "CXLL",
+            activeSim: .sim1,
+            scheme: .f50ProDualPhysicalAndEsim,
+            smsUsed: 0,
+            smsTotal: 150
+        )
+        try await mu3356WriteClient.sendSms(
+            ip: "192.168.0.1",
+            recipient: "10010",
+            body: "CXLL",
+            activeSim: .sim2,
+            scheme: .f50ProDualPhysicalAndEsim,
+            smsUsed: 1,
+            smsTotal: 150
+        )
+        #expect(mu3356Lock.withLock { mu3356VerRefreshes } == 0)
+        let recordedSmsBodies = mu3356Lock.withLock { mu3356SmsBodies }
+        #expect(recordedSmsBodies.count == 2)
+        #expect(recordedSmsBodies[0].contains("sim_slot=11"))
+        #expect(recordedSmsBodies[1].contains("sim_slot=12"))
+
+        // 3. MU3353 read-auth failures (`duplicateUser`, `badPassword`, `lockedOut`), post-LOGIN version-refresh failure fallback,
+        //    and concurrent `fetchOverview` + `sendSms` cookie-preservation race
+        final class EdgeMu3353Transport: RouterHTTPTransport, @unchecked Sendable {
+            let lock = NSLock()
+            var loginResultCode = "0"
+            var lockTimeSeconds = "0"
+            var failPostVerFetch = false
+            var unlockOnAuth = true
+            var pauseNextWarmOverviewUntilLogin = false
+            var warmOverviewPaused = false
+            var activeZsidn: String?
+            var loginCount = 0
+            var loginfoCount = 0
+            var resetCookiesCount = 0
+
+            func send(_ request: URLRequest, isWrite: Bool) async throws -> (Data, HTTPURLResponse) {
+                let q = request.url?.query ?? ""
+                let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+
+                if request.httpMethod == "POST" {
+                    let body = request.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                    if body.contains("goformId=LOGIN") {
+                        let (code, tok) = lock.withLock { () -> (String, String?) in
+                            loginCount += 1
+                            if loginResultCode == "0" {
+                                let t = "EDGE_SID_\(loginCount)"
+                                activeZsidn = t
+                                return ("0", t)
+                            }
+                            return (loginResultCode, nil)
+                        }
+                        var headers: [String: String]? = nil
+                        if let tok {
+                            headers = ["Set-Cookie": "zsidn=\(tok); HttpOnly"]
+                        }
+                        let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
+                        return (Data(#"{"result":"\#(code)"}"#.utf8), http)
+                    }
+                    if body.contains("goformId=SEND_SMS") {
+                        let hasValidCookie = lock.withLock {
+                            guard let tok = activeZsidn else { return false }
+                            return cookie.contains("zsidn=\(tok)")
+                        }
+                        let expectedAD = ZteCrypto.writeADSignature(
+                            waInnerVersion: "BD_CNMU3353V1.0.0B12",
+                            crVersion: lock.withLock({ failPostVerFetch }) ? "" : "CR_CNMU3353V1.0.0B12",
+                            rd: "RD_EDGE"
+                        )
+                        let ok = hasValidCookie && body.contains("AD=\(expectedAD)")
+                        let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                        return (Data((ok ? #"{"result":"success"}"# : #"{"result":"failure"}"#).utf8), http)
+                    }
+                }
+
+                let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                if q.contains("cmd=LD") {
+                    return (Data(#"{"LD":"LD_EDGE"}"#.utf8), http)
+                }
+                if q.contains("cmd=RD") {
+                    // Yield slightly so an overlapping stale overview GET can resume before SEND_SMS posts
+                    try? await Task.sleep(nanoseconds: 8_000_000)
+                    let hasValidCookie = lock.withLock {
+                        guard let tok = activeZsidn else { return false }
+                        return cookie.contains("zsidn=\(tok)")
+                    }
+                    return (Data((hasValidCookie ? #"{"RD":"RD_EDGE"}"# : #"{"RD":""}"#).utf8), http)
+                }
+                if q == "isTest=false&cmd=wa_inner_version,cr_version&multi_data=1" {
+                    if lock.withLock({ failPostVerFetch }) {
+                        // Return empty strings to verify existing non-empty `wa_inner_version` is NOT overwritten!
+                        return (Data(#"{"wa_inner_version":"","cr_version":""}"#.utf8), http)
+                    }
+                    return (Data(#"{"wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12"}"#.utf8), http)
+                }
+                if q.contains("psw_fail_num_str") && !q.contains("loginfo") {
+                    return (Data(#"{"psw_fail_num_str":"4","login_lock_time":"0"}"#.utf8), http)
+                }
+                if q.contains("loginfo") {
+                    let (lt, isAuthed) = lock.withLock { () -> (String, Bool) in
+                        loginfoCount += 1
+                        let authed = activeZsidn.map { cookie.contains("zsidn=\($0)") } ?? false
+                        return (lockTimeSeconds, authed)
+                    }
+                    let cr = isAuthed ? "CR_CNMU3353V1.0.0B12" : ""
+                    let log = isAuthed ? "ok" : "no"
+                    return (Data(#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"\#(cr)","loginfo":"\#(log)","login_lock_time":"\#(lt)","psw_fail_num_str":"5"}"#.utf8), http)
+                }
+                if q.contains("sms_cmd_status_info") {
+                    return (Data(#"{"sms_cmd_status_result":"3"}"#.utf8), http)
+                }
+
+                // Pause one warm overview GET until concurrent `sendSms` logs in, simulating cookie expiry mid-poll
+                let shouldPause = lock.withLock { () -> Bool in
+                    if pauseNextWarmOverviewUntilLogin && q.contains("Z5g_rsrp") {
+                        pauseNextWarmOverviewUntilLogin = false
+                        warmOverviewPaused = true
+                        return true
+                    }
+                    return false
+                }
+                if shouldPause {
+                    for _ in 0..<200 {
+                        if lock.withLock({ activeZsidn != nil }) { break }
+                        try? await Task.sleep(nanoseconds: 1_000_000)
+                    }
+                }
+
+                let isAuthed = lock.withLock {
+                    guard let tok = activeZsidn else { return false }
+                    return cookie.contains("zsidn=\(tok)") && unlockOnAuth
+                }
+                if q.contains("device_market_name") {
+                    return (Data(#"{"model_name":"MU3353","device_market_name":"F50 Pro","wa_inner_version":"BD_CNMU3353V1.0.0B12","hardware_version":"MU3353HW1.0"}"#.utf8), http)
+                }
+                if isAuthed {
+                    return (Data(#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12","network_type":"SA","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","sim_slot":"11","flux_monthly_rx_bytes":"800000","flux_monthly_tx_bytes":"100000"}"#.utf8), http)
+                }
+                return (Data(#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"","network_type":"SA","network_signalbar":"5","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","Z5g_rsrp":"-91","sim_slot":"","flux_monthly_rx_bytes":"","flux_monthly_tx_bytes":""}"#.utf8), http)
+            }
+
+            func resetCookies() {
+                lock.withLock {
+                    resetCookiesCount += 1
+                    activeZsidn = nil
+                }
+            }
+        }
+
+        let edgeTransport = EdgeMu3353Transport()
+        let edgeCreds = InMemoryCredentialStore(initial: ["192.168.0.1": "admin123"])
+        let edgeClient = RouterClient(transport: edgeTransport, credentials: edgeCreds, pollSleepNs: 1_000_000)
+
+        // 3a. `duplicateUser` ("2") keeps MU3353 online (no throw) and latches so subsequent 2.5s polls send 0 LOGIN & 0 loginfo;
+        //     clearing latch after Web UI logout recovers cleanly.
+        edgeTransport.lock.withLock { edgeTransport.loginResultCode = "2" }
+        let dup1 = try await edgeClient.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(dup1.snapshot.rsrp == -91)
+        #expect(edgeTransport.lock.withLock { edgeTransport.loginCount } == 1)
+        #expect(edgeTransport.lock.withLock { edgeTransport.loginfoCount } == 1)
+        _ = try await edgeClient.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(edgeTransport.lock.withLock { edgeTransport.loginCount } == 1)
+        #expect(edgeTransport.lock.withLock { edgeTransport.loginfoCount } == 1)
+
+        edgeTransport.lock.withLock { edgeTransport.loginResultCode = "0" }
+        await edgeClient.clearReadAuthLatch(for: "192.168.0.1")
+        let recovered = try await edgeClient.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(recovered.snapshot.activeSim == .sim1)
+        #expect(edgeTransport.lock.withLock { edgeTransport.loginCount } == 2)
+
+        // 3b. Concurrent `fetchOverview` (with expired `SID_2`) + `sendSms` (acquiring `SID_3` mid-flight):
+        //     `maybeUnlockMU3353Overview` MUST NOT wipe `SID_3` via `resetCookies()`, completing both with 1 single LOGIN!
+        edgeTransport.lock.withLock {
+            edgeTransport.activeZsidn = nil
+            edgeTransport.pauseNextWarmOverviewUntilLogin = true
+            edgeTransport.warmOverviewPaused = false
+            edgeTransport.resetCookiesCount = 0
+        }
+        async let racingOverview = edgeClient.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        for _ in 0..<200 {
+            if edgeTransport.lock.withLock({ edgeTransport.warmOverviewPaused }) { break }
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+        try await edgeClient.sendSms(
+            ip: "192.168.0.1",
+            recipient: "10086",
+            body: "CXLL",
+            activeSim: nil,
+            scheme: .f50ProDualPhysicalAndEsim,
+            smsUsed: 0,
+            smsTotal: 150
+        )
+        let raceResult = try await racingOverview
+        #expect(raceResult.snapshot.activeSim == .sim1)
+        #expect(edgeTransport.lock.withLock { edgeTransport.resetCookiesCount } == 0)
+        #expect(edgeTransport.lock.withLock { edgeTransport.loginCount } == 3)
+
+        // 3c. Post-LOGIN `wa_inner_version,cr_version` returning empty strings never clobbers pre-login `wa_inner_version`
+        await edgeClient.resetSession()
+        edgeTransport.lock.withLock {
+            edgeTransport.failPostVerFetch = true
+            edgeTransport.loginCount = 0
+        }
+        try await edgeClient.sendSms(
+            ip: "192.168.0.1",
+            recipient: "10086",
+            body: "CXLL",
+            activeSim: nil,
+            scheme: .f50ProDualPhysicalAndEsim,
+            smsUsed: 0,
+            smsTotal: 150
+        )
+        #expect(edgeTransport.lock.withLock { edgeTransport.loginCount } == 1)
+        edgeTransport.lock.withLock { edgeTransport.failPostVerFetch = false }
+
+        // 3d. Wrong password ("3") latches and locally blocks repeated LOGIN even after `clearReadAuthLatch` (reopen/refresh lockout defense!)
+        await edgeClient.resetSession()
+        try edgeCreds.savePassword("wrong_pwd", for: "192.168.0.1")
+        edgeTransport.lock.withLock {
+            edgeTransport.loginResultCode = "3"
+            edgeTransport.loginCount = 0
+        }
+        let bad1 = try await edgeClient.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(bad1.snapshot.isConnected == true)
+        #expect(edgeTransport.lock.withLock { edgeTransport.loginCount } == 1)
+        await edgeClient.clearReadAuthLatch(for: "192.168.0.1")
+        let bad2 = try await edgeClient.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(bad2.snapshot.isConnected == true)
+        #expect(edgeTransport.lock.withLock { edgeTransport.loginCount } == 1)
+
+        // 3e. `lockedOut` (`login_lock_time > 0`) stays online with 0 LOGIN POSTs
+        await edgeClient.resetSession()
+        await edgeClient.clearRejectedLatch(for: "192.168.0.1")
+        try edgeCreds.savePassword("admin123", for: "192.168.0.1")
+        edgeTransport.lock.withLock {
+            edgeTransport.loginResultCode = "0"
+            edgeTransport.lockTimeSeconds = "120"
+            edgeTransport.loginCount = 0
+        }
+        let lockedSnap = try await edgeClient.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(lockedSnap.snapshot.rsrp == -91)
+        #expect(edgeTransport.lock.withLock { edgeTransport.loginCount } == 0)
+        edgeTransport.lock.withLock { edgeTransport.lockTimeSeconds = "0" }
+
+        // 4. `MiFiViewModel` full lifecycle when MU3353 telemetry stays empty post-LOGIN (`unlockOnAuth == false`):
+        //    latch holds across `saveAndTestConnection` (trailing `refreshAfterWrite` + no-password test), `refreshNow`, and `popoverDidClose`/`popoverDidOpen`!
+        let suiteName = "com.mifibar.tests.mu3353vm.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suiteName)!
+        defer { defs.removePersistentDomain(forName: suiteName) }
+
+        await edgeClient.resetSession()
+        await edgeClient.clearRejectedLatch(for: "192.168.0.1")
+        edgeCreds.deletePassword(for: "192.168.0.1")
+        edgeTransport.lock.withLock {
+            edgeTransport.unlockOnAuth = false
+            edgeTransport.loginCount = 0
+        }
+        let monitor = GatewayRouteMonitor(routerIPsOverride: { ["192.168.0.1"] }, reachableOverride: { $0 == "192.168.0.1" })
+        let ledger = TrafficLedgerStore(defaults: defs, storageKey: "ledger")
+        let vm = MiFiViewModel(
+            defaults: defs,
+            credentials: edgeCreds,
+            routerClient: edgeClient,
+            ledgerStore: ledger,
+            routeMonitor: monitor,
+            backgroundSampling: BackgroundSamplingConfig(
+                isEnabled: false,
+                periodicInterval: 60,
+                periodicLeewaySeconds: 1,
+                settleDelayNanoseconds: 0,
+                dropConfirmDelayNanoseconds: 0
+            )
+        )
+
+        let savedOk = await vm.saveAndTestConnection(gatewayIP: "192.168.0.1", password: "pwd_a")
+        #expect(savedOk == true)
+        #expect(vm.isOnline == true)
+        #expect(edgeTransport.lock.withLock { edgeTransport.loginCount } == 1)
+
+        await vm.refreshNow()
+        #expect(edgeTransport.lock.withLock { edgeTransport.loginCount } == 1)
+
+        vm.popoverDidOpen()
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        vm.popoverDidClose()
+        #expect(edgeTransport.lock.withLock { edgeTransport.loginCount } == 1)
+
+        let retestNoPwdOk = await vm.saveAndTestConnection(gatewayIP: "192.168.0.1", password: nil)
+        #expect(retestNoPwdOk == true)
+        #expect(edgeTransport.lock.withLock { edgeTransport.loginCount } == 1)
+    }
 }

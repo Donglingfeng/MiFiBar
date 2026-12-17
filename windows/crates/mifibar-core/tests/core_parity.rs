@@ -8621,3 +8621,865 @@ fn traffic_ledger_possible_gap_lifecycle_and_legacy_compat() {
     let jan15 = tz.make_time(2027, 1, 15, 0, 1, 0).unwrap();
     assert!(!store.summary(Some(SimCardOption::Sim2), scheme, None, jan15).has_possible_gap);
 }
+
+#[tokio::test]
+async fn t53_mu3353_hardening_unknown_slot_sms_post_login_cr_version_alt_stations_and_zero_regression() {
+    // 1. Diagnostic command list budget & `loginfo` inclusion + redaction empty-value preservation
+    let sim_extra_fields: Vec<&str> = TelemetryParser::DIAGNOSTIC_SIM_EXTRA_CMD_LIST.split(',').collect();
+    assert!(sim_extra_fields.contains(&"loginfo"));
+    assert!(sim_extra_fields.len() <= 38);
+    assert!(TelemetryParser::DIAGNOSTIC_SIM_EXTRA_CMD_LIST.len() <= 680);
+
+    let mixed_diag = br#"{
+        "model_name": "MU3353",
+        "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+        "station_list": "",
+        "lan_station_list": [],
+        "sim_iccid": "",
+        "user_ip_addr": "   ",
+        "imei": "860000111122223",
+        "loginfo": "no"
+    }"#;
+    let mixed_redacted = TelemetryParser::redact_diagnostic_payload(mixed_diag).unwrap();
+    assert!(!mixed_redacted.contains("860000111122223"));
+    let mixed_obj: Value = serde_json::from_str(&mixed_redacted).unwrap();
+    assert_eq!(mixed_obj["station_list"].as_str(), Some(""));
+    assert_eq!(mixed_obj["lan_station_list"].as_array().map(Vec::len), Some(0));
+    assert_eq!(mixed_obj["sim_iccid"].as_str(), Some(""));
+    assert_eq!(mixed_obj["user_ip_addr"].as_str(), Some(""));
+    assert_eq!(mixed_obj["imei"].as_str(), Some("<redacted>"));
+    assert_eq!(mixed_obj["loginfo"].as_str(), Some("no"));
+
+    // 2. Tolerant station_list key fallback (`mac`/`ip`/`host_name`/`device_name`) with primary precedence
+    let alt_station_json = br#"{
+        "model_name": "MU3353",
+        "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+        "network_type": "SA",
+        "ppp_status": "ipv4_ipv6_connected",
+        "station_list": [
+            {"mac": "aa:bb:cc:dd:ee:01", "ip": "192.168.0.21", "host_name": "Mac-Mini"},
+            {"mac_addr": "aa:bb:cc:dd:ee:02", "mac": "11:22:33:44:55:66", "ip_addr": "192.168.0.22", "ip": "192.168.0.99", "hostname": "Primary-Host", "device_name": "Alt-Host"}
+        ],
+        "lan_station_list": [
+            {"mac": "aa:bb:cc:dd:ee:03", "ip": "192.168.0.23", "device_name": "USB-Mac"}
+        ]
+    }"#;
+    let alt_parsed = TelemetryParser::parse_overview(alt_station_json, None).unwrap();
+    let devices = TelemetryParser::parse_connected_devices(
+        &alt_parsed.raw_stations,
+        &std::collections::HashMap::new(),
+        "192.168.0.23",
+        &HashSet::new(),
+        &HashSet::new(),
+    );
+    assert_eq!(devices.len(), 3);
+    assert_eq!(devices.iter().find(|d| d.wire_mac == "aa:bb:cc:dd:ee:01").map(|d| d.name.as_str()), Some("Mac-Mini"));
+    assert_eq!(devices.iter().find(|d| d.wire_mac == "aa:bb:cc:dd:ee:01").map(|d| d.ip.as_str()), Some("192.168.0.21"));
+    assert_eq!(devices.iter().find(|d| d.wire_mac == "aa:bb:cc:dd:ee:02").map(|d| d.name.as_str()), Some("Primary-Host"));
+    assert_eq!(devices.iter().find(|d| d.wire_mac == "aa:bb:cc:dd:ee:02").map(|d| d.ip.as_str()), Some("192.168.0.22"));
+    assert_eq!(devices.iter().find(|d| d.wire_mac == "aa:bb:cc:dd:ee:03").map(|d| d.name.as_str()), Some("USB-Mac"));
+    assert_eq!(devices.iter().find(|d| d.wire_mac == "aa:bb:cc:dd:ee:03").map(|d| d.is_self), Some(true));
+
+    // 3. MU3353 opportunistic single-shot session read + post-LOGIN cr_version refresh + active_sim == None SMS
+    #[derive(Default)]
+    struct Mu3353MockState {
+        unlock_on_auth: bool,
+        active_zsidn: Option<String>,
+        login_count: usize,
+        post_login_ver_fetches: usize,
+        last_send_sms_body: Option<String>,
+        last_switch_body: Option<String>,
+    }
+    struct Mu3353AuthTransport {
+        state: Arc<Mutex<Mu3353MockState>>,
+    }
+    #[async_trait]
+    impl RouterHttpTransport for Mu3353AuthTransport {
+        async fn send(
+            &self,
+            request: RouterHttpRequest,
+            _is_write: bool,
+        ) -> Result<RouterHttpResponse, RouterTransportError> {
+            let q = request.query().to_string();
+            let cookie = request
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            let is_authed = {
+                let st = self.state.lock().unwrap();
+                st.active_zsidn
+                    .as_deref()
+                    .is_some_and(|tok| cookie.contains(&format!("zsidn={tok}")))
+            };
+
+            if request.method == "POST" {
+                let body = request
+                    .body
+                    .as_deref()
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or("")
+                    .to_string();
+                if body.contains("goformId=LOGIN") {
+                    let tok = {
+                        let mut st = self.state.lock().unwrap();
+                        st.login_count += 1;
+                        let t = format!("MU3353_SID_{}", st.login_count);
+                        st.active_zsidn = Some(t.clone());
+                        t
+                    };
+                    return Ok(RouterHttpResponse {
+                        status_code: 200,
+                        headers: vec![("Set-Cookie".to_string(), format!("zsidn={tok}; HttpOnly"))],
+                        body: br#"{"result":"0"}"#.to_vec(),
+                    });
+                }
+                let expected_ad = ZteCrypto::write_ad_signature(
+                    "BD_CNMU3353V1.0.0B12",
+                    "CR_CNMU3353V1.0.0B12",
+                    "RD_3353",
+                );
+                if body.contains("goformId=SEND_SMS") {
+                    self.state.lock().unwrap().last_send_sms_body = Some(body.clone());
+                    let ok = body.contains(&format!("AD={expected_ad}"));
+                    return Ok(RouterHttpResponse {
+                        status_code: 200,
+                        headers: vec![],
+                        body: if ok { br#"{"result":"success"}"#.to_vec() } else { br#"{"result":"failure"}"#.to_vec() },
+                    });
+                }
+                if body.contains("goformId=SET_SIM_SLOT") {
+                    self.state.lock().unwrap().last_switch_body = Some(body.clone());
+                    let ok = body.contains(&format!("AD={expected_ad}"));
+                    return Ok(RouterHttpResponse {
+                        status_code: 200,
+                        headers: vec![],
+                        body: if ok { br#"{"result":"success"}"#.to_vec() } else { br#"{"result":"failure"}"#.to_vec() },
+                    });
+                }
+            }
+
+            let resp_body = if q.contains("cmd=LD") {
+                r#"{"LD":"LD_3353"}"#.to_string()
+            } else if q.contains("cmd=RD") {
+                r#"{"RD":"RD_3353"}"#.to_string()
+            } else if q == "isTest=false&cmd=wa_inner_version,cr_version&multi_data=1" {
+                self.state.lock().unwrap().post_login_ver_fetches += 1;
+                let cr = if is_authed { "CR_CNMU3353V1.0.0B12" } else { "" };
+                format!(r#"{{"wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"{cr}"}}"#)
+            } else if q.contains("loginfo") {
+                let cr = if is_authed { "CR_CNMU3353V1.0.0B12" } else { "" };
+                let log = if is_authed { "ok" } else { "no" };
+                format!(r#"{{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"{cr}","loginfo":"{log}","login_lock_time":"0","psw_fail_num_str":"5"}}"#)
+            } else if q.contains("sms_cmd_status_info") {
+                r#"{"sms_cmd_status_result":"3"}"#.to_string()
+            } else if q.contains("switch_sim_result") {
+                r#"{"switch_sim_result":"0"}"#.to_string()
+            } else if q.contains("cmd=mc_modem_main_state,sim_slot,modem_main_state") {
+                r#"{"mc_modem_main_state":"modem_init_complete","sim_slot":"11"}"#.to_string()
+            } else {
+                let should_expose = is_authed && self.state.lock().unwrap().unlock_on_auth;
+                if q.contains("device_market_name") {
+                    if should_expose {
+                        r#"{"model_name":"MU3353","device_market_name":"F50 Pro","wa_inner_version":"BD_CNMU3353V1.0.0B12","hardware_version":"MU3353HW1.0","is_support_psim":"1","is_support_esim_cm":"1","is_support_esim_ct":"1","is_support_esim_cu":"1"}"#.to_string()
+                    } else {
+                        r#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12"}"#.to_string()
+                    }
+                } else if should_expose {
+                    r#"{
+                        "model_name": "MU3353",
+                        "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+                        "cr_version": "CR_CNMU3353V1.0.0B12",
+                        "network_type": "SA",
+                        "network_provider_fullname": "CMCC",
+                        "network_signalbar": "5",
+                        "ppp_status": "ipv4_ipv6_connected",
+                        "mc_modem_main_state": "modem_init_complete",
+                        "flux_realtime_rx_thrpt": "6113",
+                        "flux_realtime_tx_thrpt": "3079",
+                        "Z5g_rsrp": "-94",
+                        "sim_slot": "11",
+                        "flux_monthly_rx_bytes": "500000",
+                        "flux_monthly_tx_bytes": "200000",
+                        "station_list": [{"mac":"aa:bb:cc:dd:ee:01","ip":"192.168.0.21","host_name":"Mac-Mini"}]
+                    }"#.to_string()
+                } else {
+                    r#"{
+                        "model_name": "MU3353",
+                        "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+                        "cr_version": "",
+                        "network_type": "SA",
+                        "network_provider_fullname": "CMCC",
+                        "network_signalbar": "5",
+                        "ppp_status": "ipv4_ipv6_connected",
+                        "mc_modem_main_state": "modem_init_complete",
+                        "flux_realtime_rx_thrpt": "6113",
+                        "flux_realtime_tx_thrpt": "3079",
+                        "Z5g_rsrp": "-94",
+                        "sim_slot": "",
+                        "flux_monthly_rx_bytes": "",
+                        "flux_monthly_tx_bytes": "",
+                        "monthly_rx_bytes": "",
+                        "monthly_tx_bytes": "",
+                        "station_list": ""
+                    }"#.to_string()
+                }
+            };
+            Ok(RouterHttpResponse {
+                status_code: 200,
+                headers: vec![],
+                body: resp_body.into_bytes(),
+            })
+        }
+
+        fn reset_cookies(&self) {
+            self.state.lock().unwrap().active_zsidn = None;
+        }
+    }
+
+    let st = Arc::new(Mutex::new(Mu3353MockState {
+        unlock_on_auth: true,
+        ..Default::default()
+    }));
+    let transport = Arc::new(Mu3353AuthTransport { state: st.clone() });
+    let creds = Arc::new(InMemoryCredentialStore::new());
+    let client = RouterClient::new(transport.clone(), creds.clone(), 1_000_000);
+
+    // 3a. No saved password -> 0 LOGINs
+    let no_pwd = client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert_eq!(st.lock().unwrap().login_count, 0);
+    assert_eq!(no_pwd.snapshot.rsrp, Some(-94.0));
+    assert_eq!(no_pwd.snapshot.active_sim, None);
+    assert_eq!(no_pwd.rx_bytes, None);
+
+    // 3b. Saved password + background sampling (`allow_session_auth = false`) -> 0 LOGINs
+    creds.save_password("admin123", "192.168.0.1").unwrap();
+    let bg = client.fetch_overview("192.168.0.1", false).await.unwrap();
+    assert_eq!(st.lock().unwrap().login_count, 0);
+    assert_eq!(bg.snapshot.active_sim, None);
+
+    // 3c. Open popover (`allow_session_auth = true`) unlocks via 1 LOGIN + post-auth cr_version & probe
+    let unlocked = client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert_eq!(st.lock().unwrap().login_count, 1);
+    assert_eq!(st.lock().unwrap().post_login_ver_fetches, 1);
+    assert_eq!(unlocked.snapshot.active_sim, Some(SimCardOption::Sim1));
+    assert_eq!(unlocked.rx_bytes, Some(500_000));
+    assert_eq!(unlocked.tx_bytes, Some(200_000));
+    assert_eq!(unlocked.snapshot.hardware_version, "MU3353HW1.0");
+    assert_eq!(
+        unlocked.snapshot.supported_cards,
+        vec![
+            SimCardOption::Sim1,
+            SimCardOption::Sim2,
+            SimCardOption::EsimCM,
+            SimCardOption::EsimCT,
+            SimCardOption::EsimCU,
+        ]
+    );
+    assert_eq!(unlocked.raw_stations.len(), 1);
+
+    let warm = client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert_eq!(st.lock().unwrap().login_count, 1);
+    assert_eq!(warm.rx_bytes, Some(500_000));
+
+    // 3d. Cookie expiry reactively re-authenticates once
+    transport.reset_cookies();
+    let re_unlocked = client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert_eq!(st.lock().unwrap().login_count, 2);
+    assert_eq!(re_unlocked.snapshot.active_sim, Some(SimCardOption::Sim1));
+
+    // 3e. `send_sms` with `active_sim == None` omits `sim_slot` instead of returning `EsimSmsDisabled`,
+    //     explicit eSIM still blocked, and `switch_sim` succeeds with post-LOGIN refreshed `cr_version`
+    client.reset_session();
+    let tz = CivilTimeZone::utc_plus_hours(8);
+    client
+        .send_sms(
+            "192.168.0.1",
+            "10086",
+            "CXLL",
+            None,
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            0,
+            150,
+            false,
+            SystemTime::UNIX_EPOCH,
+            tz,
+        )
+        .await
+        .unwrap();
+    let sms_body = st.lock().unwrap().last_send_sms_body.clone().unwrap_or_default();
+    assert!(sms_body.contains("goformId=SEND_SMS"));
+    assert!(!sms_body.contains("sim_slot="));
+
+    let esim_err = client
+        .send_sms(
+            "192.168.0.1",
+            "10001",
+            "CXLL",
+            Some(SimCardOption::EsimCT),
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            0,
+            150,
+            false,
+            SystemTime::UNIX_EPOCH,
+            tz,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(esim_err, RouterClientError::EsimSmsDisabled);
+
+    client.reset_session();
+    client
+        .switch_sim(
+            "192.168.0.1",
+            SimCardOption::Sim1,
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            false,
+            2.0,
+        )
+        .await
+        .unwrap();
+    let sw_body = st.lock().unwrap().last_switch_body.clone().unwrap_or_default();
+    assert!(sw_body.contains("goformId=SET_SIM_SLOT"));
+    assert!(sw_body.contains("sim_slot=11"));
+
+    // 3f. Post-LOGIN still empty -> latch after 1 single LOGIN even across `clear_read_auth_latch`
+    client.reset_session();
+    {
+        let mut guard = st.lock().unwrap();
+        guard.unlock_on_auth = false;
+        guard.login_count = 0;
+    }
+    let empty1 = client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert_eq!(st.lock().unwrap().login_count, 1);
+    assert_eq!(empty1.snapshot.active_sim, None);
+    client.clear_read_auth_latch(Some("192.168.0.1"));
+    let _ = client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert_eq!(st.lock().unwrap().login_count, 1);
+
+    // 3g. `verify_gateway_and_optional_auth` with explicit password unlocks MU3353 immediately
+    client.reset_session();
+    {
+        let mut guard = st.lock().unwrap();
+        guard.unlock_on_auth = true;
+        guard.login_count = 0;
+    }
+    let verified = client
+        .verify_gateway_and_optional_auth("192.168.0.1", Some("new_password"), false)
+        .await
+        .unwrap();
+    assert_eq!(st.lock().unwrap().login_count, 1);
+    assert_eq!(verified.snapshot.active_sim, Some(SimCardOption::Sim1));
+    assert_eq!(verified.rx_bytes, Some(500_000));
+
+    // 4. MU3356 strict zero-regression: 1-RTT cold start, 1 GET warm poll, 0 LOGINs even with saved password
+    let t_3356 = MockTransport::new();
+    let c_3356_creds = Arc::new(InMemoryCredentialStore::with_initial([("192.168.0.1", "admin123")]));
+    t_3356.set_handler(|req| {
+        assert_eq!(req.method, "GET", "MU3356 must never send POST during overview polls");
+        Ok((
+            200,
+            r#"{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","network_type":"5G","ppp_status":"ipv4_ipv6_connected","sim_slot":"12","flux_monthly_rx_bytes":"100","flux_monthly_tx_bytes":"50"}"#.to_string(),
+        ))
+    });
+    let c_3356 = RouterClient::new(Arc::new(t_3356.clone()), c_3356_creds, 1_000_000);
+    let cold_3356 = c_3356.fetch_overview("192.168.0.1", true).await.unwrap();
+    let warm_3356 = c_3356.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert_eq!(t_3356.recorded_requests().len(), 2);
+    assert_eq!(cold_3356.snapshot.model_name, "MU3356");
+    assert_eq!(warm_3356.snapshot.active_sim, Some(SimCardOption::Sim2));
+}
+
+#[tokio::test]
+async fn t54_mu3353_red_team_edge_cases_lockout_latch_concurrent_cookie_race_and_vm_lifecycle() {
+    // 1. Redaction edge types: `{}` -> `{}`, `null` -> `null`, non-empty `station_list` array -> `"<redacted>"`, numeric `imei` -> `"<redacted>"`
+    let edge_diag = br#"{
+        "model_name": "MU3353",
+        "imei": 860000111122223,
+        "sim_iccid": null,
+        "mac_filter": {},
+        "station_list": [{}]
+    }"#;
+    let edge_redacted = TelemetryParser::redact_diagnostic_payload(edge_diag).unwrap();
+    assert!(!edge_redacted.contains("860000111122223"));
+    let edge_obj: Value = serde_json::from_str(&edge_redacted).unwrap();
+    assert_eq!(edge_obj["imei"].as_str(), Some("<redacted>"));
+    assert!(edge_obj["sim_iccid"].is_null());
+    assert_eq!(edge_obj["mac_filter"].as_object().map(serde_json::Map::len), Some(0));
+    assert_eq!(edge_obj["station_list"].as_str(), Some("<redacted>"));
+
+    // 2. MU3356 write LOGIN when both `wa_inner_version` and `cr_version` are already non-empty issues 0 post-LOGIN version GETs,
+    //    and physical SIM1/SIM2 pass `sim_slot=11/12` unchanged.
+    let mu3356_ver_refreshes = Arc::new(Mutex::new(0usize));
+    let mu3356_sms_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ver_ref_clone = mu3356_ver_refreshes.clone();
+    let sms_bodies_clone = mu3356_sms_bodies.clone();
+
+    let t_3356_write = MockTransport::new();
+    let creds_3356_write = Arc::new(InMemoryCredentialStore::with_initial([(
+        "192.168.0.1",
+        mock_input("3356_w"),
+    )]));
+    t_3356_write.set_handler(move |req| {
+        let q = req.query();
+        if req.method == "POST" {
+            let body = req
+                .body
+                .as_deref()
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .unwrap_or("")
+                .to_string();
+            if body.contains("goformId=LOGIN") {
+                return Ok((200, r#"{"result":"0"}"#.to_string()));
+            }
+            if body.contains("goformId=SEND_SMS") {
+                sms_bodies_clone.lock().unwrap().push(body.clone());
+                let expected_ad = ZteCrypto::write_ad_signature(
+                    "F50ProV1.0.0B28",
+                    "MU3356V1.0.0B28",
+                    "RD_3356",
+                );
+                let ok = body.contains(&format!("AD={expected_ad}"));
+                return Ok((
+                    200,
+                    if ok {
+                        r#"{"result":"success"}"#.to_string()
+                    } else {
+                        r#"{"result":"failure"}"#.to_string()
+                    },
+                ));
+            }
+        }
+        if q == "isTest=false&cmd=wa_inner_version,cr_version&multi_data=1" {
+            *ver_ref_clone.lock().unwrap() += 1;
+            return Ok((
+                200,
+                r#"{"wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28"}"#
+                    .to_string(),
+            ));
+        }
+        if q.contains("loginfo") {
+            return Ok((
+                200,
+                r#"{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","loginfo":"no","login_lock_time":"0","psw_fail_num_str":"5"}"#
+                    .to_string(),
+            ));
+        }
+        if q.contains("cmd=LD") {
+            return Ok((200, r#"{"LD":"LD_3356"}"#.to_string()));
+        }
+        if q.contains("cmd=RD") {
+            return Ok((200, r#"{"RD":"RD_3356"}"#.to_string()));
+        }
+        if q.contains("sms_cmd_status_info") {
+            return Ok((200, r#"{"sms_cmd_status_result":"3"}"#.to_string()));
+        }
+        Ok((200, "{}".to_string()))
+    });
+
+    let c_3356_write = RouterClient::new(Arc::new(t_3356_write), creds_3356_write, 1_000_000);
+    let tz = CivilTimeZone::utc_plus_hours(8);
+    c_3356_write
+        .send_sms(
+            "192.168.0.1",
+            "10086",
+            "CXLL",
+            Some(SimCardOption::Sim1),
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            0,
+            150,
+            false,
+            SystemTime::UNIX_EPOCH,
+            tz,
+        )
+        .await
+        .unwrap();
+    c_3356_write
+        .send_sms(
+            "192.168.0.1",
+            "10010",
+            "CXLL",
+            Some(SimCardOption::Sim2),
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            1,
+            150,
+            false,
+            SystemTime::UNIX_EPOCH,
+            tz,
+        )
+        .await
+        .unwrap();
+    assert_eq!(*mu3356_ver_refreshes.lock().unwrap(), 0);
+    let bodies = mu3356_sms_bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].contains("sim_slot=11"));
+    assert!(bodies[1].contains("sim_slot=12"));
+
+    // 3. MU3353 read-auth failures (`DuplicateUser`, `BadPassword`, `LockedOut`), post-LOGIN version-refresh empty fallback,
+    //    and concurrent `fetch_overview` + `send_sms` cookie-preservation race
+    struct EdgeMu3353State {
+        login_result_code: String,
+        lock_time_seconds: String,
+        fail_post_ver_fetch: bool,
+        unlock_on_auth: bool,
+        pause_next_warm_overview_until_login: bool,
+        warm_overview_paused: bool,
+        active_zsidn: Option<String>,
+        login_count: usize,
+        loginfo_count: usize,
+        reset_cookies_count: usize,
+    }
+    struct EdgeMu3353Transport {
+        state: Arc<Mutex<EdgeMu3353State>>,
+    }
+    #[async_trait]
+    impl RouterHttpTransport for EdgeMu3353Transport {
+        async fn send(
+            &self,
+            request: RouterHttpRequest,
+            _is_write: bool,
+        ) -> Result<RouterHttpResponse, RouterTransportError> {
+            let q = request.query().to_string();
+            let cookie = request
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+
+            if request.method == "POST" {
+                let body = request
+                    .body
+                    .as_deref()
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or("")
+                    .to_string();
+                if body.contains("goformId=LOGIN") {
+                    let (code, tok) = {
+                        let mut st = self.state.lock().unwrap();
+                        st.login_count += 1;
+                        if st.login_result_code == "0" {
+                            let t = format!("EDGE_SID_{}", st.login_count);
+                            st.active_zsidn = Some(t.clone());
+                            ("0".to_string(), Some(t))
+                        } else {
+                            (st.login_result_code.clone(), None)
+                        }
+                    };
+                    let headers = match tok {
+                        Some(t) => vec![("Set-Cookie".to_string(), format!("zsidn={t}; HttpOnly"))],
+                        None => vec![],
+                    };
+                    return Ok(RouterHttpResponse {
+                        status_code: 200,
+                        headers,
+                        body: format!(r#"{{"result":"{code}"}}"#).into_bytes(),
+                    });
+                }
+                if body.contains("goformId=SEND_SMS") {
+                    let (has_valid_cookie, fail_ver) = {
+                        let st = self.state.lock().unwrap();
+                        let valid = st
+                            .active_zsidn
+                            .as_deref()
+                            .is_some_and(|tok| cookie.contains(&format!("zsidn={tok}")));
+                        (valid, st.fail_post_ver_fetch)
+                    };
+                    let expected_cr = if fail_ver { "" } else { "CR_CNMU3353V1.0.0B12" };
+                    let expected_ad = ZteCrypto::write_ad_signature(
+                        "BD_CNMU3353V1.0.0B12",
+                        expected_cr,
+                        "RD_EDGE",
+                    );
+                    let ok = has_valid_cookie && body.contains(&format!("AD={expected_ad}"));
+                    return Ok(RouterHttpResponse::ok_json(if ok {
+                        r#"{"result":"success"}"#
+                    } else {
+                        r#"{"result":"failure"}"#
+                    }));
+                }
+            }
+
+            if q.contains("cmd=LD") {
+                return Ok(RouterHttpResponse::ok_json(r#"{"LD":"LD_EDGE"}"#));
+            }
+            if q.contains("cmd=RD") {
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                let has_valid_cookie = {
+                    let st = self.state.lock().unwrap();
+                    st.active_zsidn
+                        .as_deref()
+                        .is_some_and(|tok| cookie.contains(&format!("zsidn={tok}")))
+                };
+                return Ok(RouterHttpResponse::ok_json(if has_valid_cookie {
+                    r#"{"RD":"RD_EDGE"}"#
+                } else {
+                    r#"{"RD":""}"#
+                }));
+            }
+            if q == "isTest=false&cmd=wa_inner_version,cr_version&multi_data=1" {
+                let fail_ver = self.state.lock().unwrap().fail_post_ver_fetch;
+                if fail_ver {
+                    return Ok(RouterHttpResponse::ok_json(
+                        r#"{"wa_inner_version":"","cr_version":""}"#,
+                    ));
+                }
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{"wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12"}"#,
+                ));
+            }
+            if q.contains("psw_fail_num_str") && !q.contains("loginfo") {
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{"psw_fail_num_str":"4","login_lock_time":"0"}"#,
+                ));
+            }
+            if q.contains("loginfo") {
+                let (lt, is_authed) = {
+                    let mut st = self.state.lock().unwrap();
+                    st.loginfo_count += 1;
+                    let authed = st
+                        .active_zsidn
+                        .as_deref()
+                        .is_some_and(|tok| cookie.contains(&format!("zsidn={tok}")));
+                    (st.lock_time_seconds.clone(), authed)
+                };
+                let cr = if is_authed { "CR_CNMU3353V1.0.0B12" } else { "" };
+                let log = if is_authed { "ok" } else { "no" };
+                return Ok(RouterHttpResponse::ok_json(format!(
+                    r#"{{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"{cr}","loginfo":"{log}","login_lock_time":"{lt}","psw_fail_num_str":"5"}}"#
+                )));
+            }
+            if q.contains("sms_cmd_status_info") {
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{"sms_cmd_status_result":"3"}"#,
+                ));
+            }
+
+            let should_pause = {
+                let mut st = self.state.lock().unwrap();
+                if st.pause_next_warm_overview_until_login && q.contains("Z5g_rsrp") {
+                    st.pause_next_warm_overview_until_login = false;
+                    st.warm_overview_paused = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_pause {
+                for _ in 0..200 {
+                    if self.state.lock().unwrap().active_zsidn.is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+
+            let is_authed = {
+                let st = self.state.lock().unwrap();
+                st.unlock_on_auth
+                    && st
+                        .active_zsidn
+                        .as_deref()
+                        .is_some_and(|tok| cookie.contains(&format!("zsidn={tok}")))
+            };
+            if q.contains("device_market_name") {
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{"model_name":"MU3353","device_market_name":"F50 Pro","wa_inner_version":"BD_CNMU3353V1.0.0B12","hardware_version":"MU3353HW1.0"}"#,
+                ));
+            }
+            if is_authed {
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12","network_type":"SA","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","sim_slot":"11","flux_monthly_rx_bytes":"800000","flux_monthly_tx_bytes":"100000"}"#,
+                ));
+            }
+            Ok(RouterHttpResponse::ok_json(
+                r#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"","network_type":"SA","network_signalbar":"5","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","Z5g_rsrp":"-91","sim_slot":"","flux_monthly_rx_bytes":"","flux_monthly_tx_bytes":""}"#,
+            ))
+        }
+
+        fn reset_cookies(&self) {
+            let mut st = self.state.lock().unwrap();
+            st.reset_cookies_count += 1;
+            st.active_zsidn = None;
+        }
+    }
+
+    let edge_state = Arc::new(Mutex::new(EdgeMu3353State {
+        login_result_code: "2".to_string(),
+        lock_time_seconds: "0".to_string(),
+        fail_post_ver_fetch: false,
+        unlock_on_auth: true,
+        pause_next_warm_overview_until_login: false,
+        warm_overview_paused: false,
+        active_zsidn: None,
+        login_count: 0,
+        loginfo_count: 0,
+        reset_cookies_count: 0,
+    }));
+    let edge_transport = Arc::new(EdgeMu3353Transport {
+        state: edge_state.clone(),
+    });
+    let ok_tok = mock_input("mu3353_ok");
+    let edge_creds = Arc::new(InMemoryCredentialStore::with_initial([(
+        "192.168.0.1",
+        ok_tok.as_str(),
+    )]));
+    let edge_client = RouterClient::new(edge_transport, edge_creds.clone(), 1_000_000);
+
+    // 3a. `DuplicateUser` ("2") keeps MU3353 online (no Err) and latches so subsequent 2.5s polls send 0 LOGIN & 0 loginfo
+    let dup1 = edge_client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert_eq!(dup1.snapshot.rsrp, Some(-91.0));
+    assert_eq!(edge_state.lock().unwrap().login_count, 1);
+    assert_eq!(edge_state.lock().unwrap().loginfo_count, 1);
+    let _ = edge_client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert_eq!(edge_state.lock().unwrap().login_count, 1);
+    assert_eq!(edge_state.lock().unwrap().loginfo_count, 1);
+
+    edge_state.lock().unwrap().login_result_code = "0".to_string();
+    edge_client.clear_read_auth_latch(Some("192.168.0.1"));
+    let recovered = edge_client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert_eq!(recovered.snapshot.active_sim, Some(SimCardOption::Sim1));
+    assert_eq!(edge_state.lock().unwrap().login_count, 2);
+
+    // 3b. Concurrent `fetch_overview` (with expired `SID_2`) + `send_sms` (acquiring `SID_3` mid-flight):
+    //     `maybe_unlock_mu3353_overview` MUST NOT wipe `SID_3` via `reset_cookies()`, completing both with 1 single LOGIN!
+    {
+        let mut st = edge_state.lock().unwrap();
+        st.active_zsidn = None;
+        st.pause_next_warm_overview_until_login = true;
+        st.warm_overview_paused = false;
+        st.reset_cookies_count = 0;
+    }
+    let client_for_poll = edge_client.clone();
+    let racing_overview = tokio::spawn(async move {
+        client_for_poll.fetch_overview("192.168.0.1", true).await
+    });
+    wait_until(Duration::from_secs(2), Duration::from_millis(1), || {
+        edge_state.lock().unwrap().warm_overview_paused
+    })
+    .await;
+    edge_client
+        .send_sms(
+            "192.168.0.1",
+            "10086",
+            "CXLL",
+            None,
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            0,
+            150,
+            false,
+            SystemTime::UNIX_EPOCH,
+            tz,
+        )
+        .await
+        .unwrap();
+    let race_result = racing_overview.await.unwrap().unwrap();
+    assert_eq!(race_result.snapshot.active_sim, Some(SimCardOption::Sim1));
+    assert_eq!(edge_state.lock().unwrap().reset_cookies_count, 0);
+    assert_eq!(edge_state.lock().unwrap().login_count, 3);
+
+    // 3c. Post-LOGIN `wa_inner_version,cr_version` returning empty strings never clobbers pre-login `wa_inner_version`
+    edge_client.reset_session();
+    {
+        let mut st = edge_state.lock().unwrap();
+        st.fail_post_ver_fetch = true;
+        st.login_count = 0;
+    }
+    edge_client
+        .send_sms(
+            "192.168.0.1",
+            "10086",
+            "CXLL",
+            None,
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            0,
+            150,
+            false,
+            SystemTime::UNIX_EPOCH,
+            tz,
+        )
+        .await
+        .unwrap();
+    assert_eq!(edge_state.lock().unwrap().login_count, 1);
+    edge_state.lock().unwrap().fail_post_ver_fetch = false;
+
+    // 3d. Wrong password ("3") latches and locally blocks repeated LOGIN even after `clear_read_auth_latch` (lockout defense!)
+    edge_client.reset_session();
+    let bad_tok = mock_input("mu3353_bad");
+    edge_creds.save_password(&bad_tok, "192.168.0.1").unwrap();
+    {
+        let mut st = edge_state.lock().unwrap();
+        st.login_result_code = "3".to_string();
+        st.login_count = 0;
+    }
+    let bad1 = edge_client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert!(bad1.snapshot.is_connected);
+    assert_eq!(edge_state.lock().unwrap().login_count, 1);
+    edge_client.clear_read_auth_latch(Some("192.168.0.1"));
+    let bad2 = edge_client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert!(bad2.snapshot.is_connected);
+    assert_eq!(edge_state.lock().unwrap().login_count, 1);
+
+    // 3e. `LockedOut` (`login_lock_time > 0`) stays online with 0 LOGIN POSTs
+    edge_client.reset_session();
+    edge_client.clear_rejected_latch("192.168.0.1");
+    edge_creds.save_password(&ok_tok, "192.168.0.1").unwrap();
+    {
+        let mut st = edge_state.lock().unwrap();
+        st.login_result_code = "0".to_string();
+        st.lock_time_seconds = "120".to_string();
+        st.login_count = 0;
+    }
+    let locked_snap = edge_client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert_eq!(locked_snap.snapshot.rsrp, Some(-91.0));
+    assert_eq!(edge_state.lock().unwrap().login_count, 0);
+    edge_state.lock().unwrap().lock_time_seconds = "0".to_string();
+
+    // 4. `MiFiViewModel` full lifecycle when MU3353 telemetry stays empty post-LOGIN (`unlock_on_auth == false`):
+    //    latch holds across `save_and_test_connection` (trailing `refresh_after_write` + no-password test), `refresh_now`, and `popover_did_close`/`popover_did_open`!
+    edge_client.reset_session();
+    edge_client.clear_rejected_latch("192.168.0.1");
+    edge_creds.delete_password("192.168.0.1");
+    {
+        let mut st = edge_state.lock().unwrap();
+        st.unlock_on_auth = false;
+        st.login_count = 0;
+    }
+    let prefs = Arc::new(InMemoryPreferencesStore::new());
+    let monitor = GatewayRouteMonitor::new(
+        Some(Arc::new(|| vec!["192.168.0.1".to_string()])),
+        Some(Arc::new(|ip| ip == "192.168.0.1")),
+    );
+    let ledger = TrafficLedgerStore::with_defaults(prefs.clone());
+    let vm = MiFiViewModel::new(
+        prefs,
+        edge_creds,
+        edge_client,
+        ledger,
+        MiFiViewModelOptions {
+            route_monitor: monitor,
+            background_sampling: BackgroundSamplingConfig::new(false, 60.0, 1, 0, 0),
+            ..Default::default()
+        },
+    );
+
+    let vm_tok = mock_input("mu3353_vm");
+    assert!(
+        vm.save_and_test_connection("192.168.0.1", Some(&vm_tok))
+            .await
+    );
+    assert!(vm.is_online());
+    assert_eq!(edge_state.lock().unwrap().login_count, 1);
+
+    vm.refresh_now().await;
+    assert_eq!(edge_state.lock().unwrap().login_count, 1);
+
+    vm.popover_did_open();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    vm.popover_did_close();
+    assert_eq!(edge_state.lock().unwrap().login_count, 1);
+
+    assert!(vm.save_and_test_connection("192.168.0.1", None).await);
+    assert_eq!(edge_state.lock().unwrap().login_count, 1);
+}

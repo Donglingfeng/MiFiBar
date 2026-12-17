@@ -4,7 +4,8 @@ use crate::crypto_validate::{
 };
 use crate::models::{
     BlockedDevice, ConnectedDevice, FlexibleScalar, LocalNetworkIdentity, MacAddressHelper,
-    SimCardOption, SimSlotScheme, SmsItem, WriteSupportTier, ZteDeviceFamily, ZteDeviceProfile,
+    OverviewSnapshot, SimCardOption, SimSlotScheme, SmsItem, WriteSupportTier, ZteDeviceFamily,
+    ZteDeviceProfile,
 };
 use crate::parser::{
     AclWireResponse, ParseError, ParsedOverviewResult, RawStationEntry, TelemetryParser,
@@ -493,6 +494,7 @@ struct ClientState {
     cached_profile_by_ip: HashMap<String, ZteDeviceProfile>,
     session_cookie_header_by_ip: HashMap<String, String>,
     has_active_read_session_by_ip: HashMap<String, bool>,
+    mu3353_post_auth_telemetry_empty_by_ip: HashMap<String, bool>,
     read_auth_error_latch_by_ip: HashMap<String, String>,
     rejected_password_digest_by_ip: HashMap<String, String>,
     in_flight_auth_by_ip: HashMap<String, InFlightAuthEntry>,
@@ -568,6 +570,9 @@ impl RouterClient {
                 .has_active_read_session_by_ip
                 .retain(|k, _| k == keep_ip);
             guard
+                .mu3353_post_auth_telemetry_empty_by_ip
+                .retain(|k, _| k == keep_ip);
+            guard
                 .read_auth_error_latch_by_ip
                 .retain(|k, _| k == keep_ip);
             let removed_keys: Vec<String> = guard
@@ -597,6 +602,7 @@ impl RouterClient {
         guard.cached_profile_by_ip.clear();
         guard.session_cookie_header_by_ip.clear();
         guard.has_active_read_session_by_ip.clear();
+        guard.mu3353_post_auth_telemetry_empty_by_ip.clear();
         guard.read_auth_error_latch_by_ip.clear();
         drop(guard);
 
@@ -805,6 +811,15 @@ impl RouterClient {
         );
     }
 
+    fn evict_cached_device_state(&self, ip: &str) {
+        let mut guard = self.inner.state.lock().unwrap();
+        guard.cached_profile_by_ip.remove(ip);
+        guard.session_cookie_header_by_ip.remove(ip);
+        guard.has_active_read_session_by_ip.remove(ip);
+        guard.mu3353_post_auth_telemetry_empty_by_ip.remove(ip);
+        guard.read_auth_error_latch_by_ip.remove(ip);
+    }
+
     fn parse_overview_or_evict(
         &self,
         ip: &str,
@@ -814,15 +829,241 @@ impl RouterClient {
         match TelemetryParser::parse_overview(data, expected) {
             Ok(res) => Ok(res),
             Err(ParseError::ModelMismatch { found }) => {
-                self.inner
-                    .state
-                    .lock()
-                    .unwrap()
-                    .cached_profile_by_ip
-                    .remove(ip);
+                self.evict_cached_device_state(ip);
                 Err(RouterClientError::NotF50Pro { found })
             }
             Err(e) => Err(RouterClientError::NetworkFailure(e.to_string())),
+        }
+    }
+
+    fn is_mu3353_model(snapshot: &OverviewSnapshot, profile: Option<&ZteDeviceProfile>) -> bool {
+        let family = profile.map(|p| p.family).unwrap_or(snapshot.device_family);
+        if family != ZteDeviceFamily::F50Pro {
+            return false;
+        }
+        if snapshot.model_name.eq_ignore_ascii_case("MU3353") {
+            return true;
+        }
+        if profile
+            .and_then(|p| p.probed_model_name.as_deref())
+            .is_some_and(|m| m.eq_ignore_ascii_case("MU3353"))
+        {
+            return true;
+        }
+        snapshot
+            .firmware_version
+            .to_ascii_uppercase()
+            .contains("MU3353")
+    }
+
+    fn is_mu3353_partial_read_locked(
+        parsed: &ParsedOverviewResult,
+        profile: Option<&ZteDeviceProfile>,
+    ) -> bool {
+        Self::is_mu3353_model(&parsed.snapshot, profile)
+            && parsed.snapshot.active_sim.is_none()
+            && parsed.rx_bytes.is_none()
+            && parsed.tx_bytes.is_none()
+            && parsed.snapshot.cr_version.is_empty()
+    }
+
+    async fn fetch_mu3353_post_auth_overview(
+        &self,
+        ip: &str,
+        profile: ZteDeviceProfile,
+        gen_before_auth: u64,
+    ) -> Result<ParsedOverviewResult, RouterClientError> {
+        let query = format!(
+            "isTest=false&cmd={}&multi_data=1",
+            TelemetryParser::T760_GENERIC_CMD_LIST
+        );
+        let retry_data = self.send_get(ip, &query, false).await?;
+        let mut refined_profile = profile;
+        let mut retry_parsed =
+            self.parse_overview_or_evict(ip, &retry_data, Some(&refined_profile))?;
+
+        let still_empty =
+            Self::is_mu3353_partial_read_locked(&retry_parsed, Some(&refined_profile));
+        if !still_empty {
+            let missing_hw = refined_profile
+                .cached_hardware_version
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty);
+            if missing_hw {
+                let probe_query = format!(
+                    "isTest=false&cmd={}&multi_data=1",
+                    TelemetryParser::PROBE_CMD_LIST
+                );
+                if let Some(probe_data) = self
+                    .optional_get_propagating_cancel(ip, &probe_query)
+                    .await?
+                {
+                    if let Ok(probed) = TelemetryParser::identify_profile(
+                        &probe_data,
+                        false,
+                        Some(&refined_profile),
+                    ) {
+                        refined_profile = probed;
+                        if let Ok(reparsed) =
+                            TelemetryParser::parse_overview(&retry_data, Some(&refined_profile))
+                        {
+                            retry_parsed = reparsed;
+                        }
+                    }
+                }
+            }
+            let same_gen = {
+                let mut guard = self.inner.state.lock().unwrap();
+                let ok = guard.session_generation == gen_before_auth;
+                if ok {
+                    guard
+                        .has_active_read_session_by_ip
+                        .insert(ip.to_string(), true);
+                    guard.mu3353_post_auth_telemetry_empty_by_ip.remove(ip);
+                    guard.read_auth_error_latch_by_ip.remove(ip);
+                }
+                ok
+            };
+            if same_gen {
+                self.update_cached_profile_from_snapshot(
+                    ip,
+                    &retry_parsed,
+                    refined_profile.probed_model_name.clone(),
+                );
+            }
+        } else {
+            let same_gen = {
+                let mut guard = self.inner.state.lock().unwrap();
+                let ok = guard.session_generation == gen_before_auth;
+                if ok {
+                    guard
+                        .has_active_read_session_by_ip
+                        .insert(ip.to_string(), false);
+                    guard
+                        .mu3353_post_auth_telemetry_empty_by_ip
+                        .insert(ip.to_string(), true);
+                }
+                ok
+            };
+            if same_gen {
+                self.update_cached_profile_from_snapshot(
+                    ip,
+                    &retry_parsed,
+                    refined_profile.probed_model_name.clone(),
+                );
+            }
+        }
+        Ok(retry_parsed)
+    }
+
+    async fn maybe_unlock_mu3353_overview(
+        &self,
+        ip: &str,
+        parsed: ParsedOverviewResult,
+        profile: ZteDeviceProfile,
+        allow_session_auth: bool,
+        used_cookie_header: Option<String>,
+    ) -> Result<ParsedOverviewResult, RouterClientError> {
+        if !allow_session_auth || !Self::is_mu3353_partial_read_locked(&parsed, Some(&profile)) {
+            return Ok(parsed);
+        }
+
+        enum CookieDisposition {
+            SkipLatched,
+            ReuseFreshCookie(u64),
+            Authenticate { reset_stale_cookies: bool, gen_before_auth: u64 },
+        }
+
+        let has_saved_pwd = self
+            .inner
+            .credentials
+            .read_password(ip)
+            .is_some_and(|p| !p.is_empty());
+
+        let disposition = {
+            let mut guard = self.inner.state.lock().unwrap();
+            let gen_now = guard.session_generation;
+            let latched_err = guard.read_auth_error_latch_by_ip.contains_key(ip);
+            let post_auth_empty = guard
+                .mu3353_post_auth_telemetry_empty_by_ip
+                .get(ip)
+                .copied()
+                .unwrap_or(false);
+            if latched_err || post_auth_empty || !has_saved_pwd {
+                CookieDisposition::SkipLatched
+            } else {
+                let serial_locked = guard
+                    .ip_auth_serial_locks
+                    .get(ip)
+                    .is_some_and(|m| m.try_lock().is_err());
+                let auth_in_flight =
+                    guard.in_flight_auth_by_ip.contains_key(ip) || serial_locked;
+                let current_cookie = guard.session_cookie_header_by_ip.get(ip).cloned();
+
+                if !auth_in_flight
+                    && current_cookie
+                        .as_deref()
+                        .is_some_and(|c| !c.is_empty())
+                    && current_cookie != used_cookie_header
+                {
+                    CookieDisposition::ReuseFreshCookie(gen_now)
+                } else {
+                    let had_active = guard
+                        .has_active_read_session_by_ip
+                        .get(ip)
+                        .copied()
+                        .unwrap_or(false);
+                    let should_reset = !auth_in_flight
+                        && current_cookie == used_cookie_header
+                        && (had_active || current_cookie.is_some());
+                    if should_reset {
+                        guard
+                            .has_active_read_session_by_ip
+                            .insert(ip.to_string(), false);
+                        guard.session_cookie_header_by_ip.remove(ip);
+                    }
+                    CookieDisposition::Authenticate {
+                        reset_stale_cookies: should_reset,
+                        gen_before_auth: gen_now,
+                    }
+                }
+            }
+        };
+
+        let gen_before_auth = match disposition {
+            CookieDisposition::SkipLatched => return Ok(parsed),
+            CookieDisposition::ReuseFreshCookie(gen_now) => {
+                return self
+                    .fetch_mu3353_post_auth_overview(ip, profile, gen_now)
+                    .await;
+            }
+            CookieDisposition::Authenticate {
+                reset_stale_cookies,
+                gen_before_auth,
+            } => {
+                if reset_stale_cookies {
+                    self.inner.transport.reset_cookies();
+                }
+                gen_before_auth
+            }
+        };
+
+        match self.ensure_authenticated(ip, None, false).await {
+            Ok(_) => {
+                self.fetch_mu3353_post_auth_overview(ip, profile, gen_before_auth)
+                    .await
+            }
+            Err(auth_err) if auth_err.is_non_fatal_read_auth_error() => {
+                let mut guard = self.inner.state.lock().unwrap();
+                if guard.session_generation == gen_before_auth {
+                    guard
+                        .read_auth_error_latch_by_ip
+                        .insert(ip.to_string(), auth_err.to_string());
+                }
+                Ok(parsed)
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -837,14 +1078,13 @@ impl RouterClient {
             return Err(RouterClientError::InvalidGatewayIP);
         }
 
-        let cached_opt = self
-            .inner
-            .state
-            .lock()
-            .unwrap()
-            .cached_profile_by_ip
-            .get(ip)
-            .cloned();
+        let (cached_opt, warm_used_cookie) = {
+            let guard = self.inner.state.lock().unwrap();
+            (
+                guard.cached_profile_by_ip.get(ip).cloned(),
+                guard.session_cookie_header_by_ip.get(ip).cloned(),
+            )
+        };
 
         if let Some(cached) = cached_opt {
             if cached.family == ZteDeviceFamily::F40RedCap {
@@ -864,7 +1104,7 @@ impl RouterClient {
                         .probed_model_name
                         .as_deref()
                         .is_some_and(|m| m.eq_ignore_ascii_case("MU3353"));
-                    let cur_is_3353 = parsed.snapshot.model_name.eq_ignore_ascii_case("MU3353");
+                    let cur_is_3353 = Self::is_mu3353_model(&parsed.snapshot, None);
                     let cur_is_3356 = parsed.snapshot.model_name.eq_ignore_ascii_case("MU3356");
                     !(cur_is_3353 && !prev_is_3353) && !(cur_is_3356 && prev_is_3353)
                 });
@@ -874,14 +1114,29 @@ impl RouterClient {
                     &parsed,
                     cached.probed_model_name.clone(),
                 );
+                let updated_profile = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap()
+                    .cached_profile_by_ip
+                    .get(ip)
+                    .cloned()
+                    .unwrap_or(cached);
+                if Self::is_mu3353_model(&parsed.snapshot, Some(&updated_profile)) {
+                    return self
+                        .maybe_unlock_mu3353_overview(
+                            ip,
+                            parsed,
+                            updated_profile,
+                            allow_session_auth,
+                            warm_used_cookie,
+                        )
+                        .await;
+                }
                 return Ok(parsed);
             }
-            self.inner
-                .state
-                .lock()
-                .unwrap()
-                .cached_profile_by_ip
-                .remove(ip);
+            self.evict_cached_device_state(ip);
         }
 
         // Cold-start first GET: always send 37-field `OVERVIEW_CMD_LIST` (1-RTT fast path for MU3356)
@@ -978,6 +1233,14 @@ impl RouterClient {
             }
         }
 
+        let second_used_cookie = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .session_cookie_header_by_ip
+            .get(ip)
+            .cloned();
         let second_query = format!(
             "isTest=false&cmd={}&multi_data=1",
             Self::cmd_list_for_profile(&resolved_profile)
@@ -989,6 +1252,26 @@ impl RouterClient {
             &parsed,
             resolved_profile.probed_model_name.clone(),
         );
+        let updated_profile = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .cached_profile_by_ip
+            .get(ip)
+            .cloned()
+            .unwrap_or(resolved_profile);
+        if Self::is_mu3353_model(&parsed.snapshot, Some(&updated_profile)) {
+            return self
+                .maybe_unlock_mu3353_overview(
+                    ip,
+                    parsed,
+                    updated_profile,
+                    allow_session_auth,
+                    second_used_cookie,
+                )
+                .await;
+        }
         Ok(parsed)
     }
 
@@ -1259,11 +1542,26 @@ impl RouterClient {
         let has_explicit = explicit_password.is_some_and(|p| !p.is_empty());
         let overview = self.fetch_overview(ip, !has_explicit).await?;
         if let Some(pwd) = explicit_password.filter(|p| !p.is_empty()) {
+            let gen_before_auth = self.inner.state.lock().unwrap().session_generation;
             self.ensure_authenticated(ip, Some(pwd), allow_unverified_writes)
                 .await?;
-            self.clear_read_auth_latch(Some(ip));
+            let profile_opt = {
+                let mut guard = self.inner.state.lock().unwrap();
+                if guard.session_generation == gen_before_auth {
+                    guard.read_auth_error_latch_by_ip.remove(ip.trim());
+                    guard.mu3353_post_auth_telemetry_empty_by_ip.remove(ip.trim());
+                }
+                guard.cached_profile_by_ip.get(ip).cloned()
+            };
             if overview.snapshot.is_locked_awaiting_read_password {
                 return self.fetch_overview(ip, true).await;
+            }
+            if Self::is_mu3353_partial_read_locked(&overview, profile_opt.as_ref()) {
+                if let Some(profile) = profile_opt {
+                    return self
+                        .fetch_mu3353_post_auth_overview(ip, profile, gen_before_auth)
+                        .await;
+                }
             }
         }
         Ok(overview)
@@ -1719,6 +2017,7 @@ impl RouterClient {
                     let mut guard = self.inner.state.lock().unwrap();
                     guard.rejected_password_digest_by_ip.remove(ip);
                     if guard.session_generation == expected_gen {
+                        guard.read_auth_error_latch_by_ip.remove(ip);
                         if let Some(zsidn) = zsidn_opt {
                             guard
                                 .session_cookie_header_by_ip
@@ -1731,7 +2030,7 @@ impl RouterClient {
                         }
                     }
                 }
-                if wa.is_empty() {
+                if wa.is_empty() || cr.is_empty() {
                     #[derive(Deserialize)]
                     struct VerWire {
                         wa_inner_version: Option<FlexibleScalar>,
@@ -1742,14 +2041,20 @@ impl RouterClient {
                         .await
                     {
                         if let Ok(vw) = serde_json::from_slice::<VerWire>(&ver_data) {
-                            wa = vw
+                            let refreshed_wa = vw
                                 .wa_inner_version
                                 .map(|s| s.trimmed().to_string())
                                 .unwrap_or_default();
-                            cr = vw
+                            let refreshed_cr = vw
                                 .cr_version
                                 .map(|s| s.trimmed().to_string())
                                 .unwrap_or_default();
+                            if !refreshed_wa.is_empty() {
+                                wa = refreshed_wa;
+                            }
+                            if !refreshed_cr.is_empty() {
+                                cr = refreshed_cr;
+                            }
                         }
                     }
                 }
@@ -2208,9 +2513,11 @@ impl RouterClient {
         } else {
             active_sim
         };
-        let Some(sim) = effective_sim.filter(|s| !s.is_built_in_esim_for(scheme)) else {
-            return Err(RouterClientError::EsimSmsDisabled);
-        };
+        if let Some(sim) = effective_sim {
+            if sim.is_built_in_esim_for(scheme) {
+                return Err(RouterClientError::EsimSmsDisabled);
+            }
+        }
 
         let clean_to = recipient.trim();
         if !SmsComposerHelper::is_valid_recipient(clean_to) {
@@ -2243,7 +2550,7 @@ impl RouterClient {
             ("ID", "-1"),
             ("encode_type", "UNICODE"),
         ];
-        if let Some(wire_slot) = sim.wire_slot_value(scheme) {
+        if let Some(wire_slot) = effective_sim.and_then(|sim| sim.wire_slot_value(scheme)) {
             pairs.push(("sim_slot", wire_slot));
         }
 

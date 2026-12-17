@@ -16,6 +16,46 @@ public struct RawStationEntry: Decodable, Equatable, Sendable {
     public var mac_addr: FlexibleScalar?
     public var hostname: FlexibleScalar?
     public var ip_addr: FlexibleScalar?
+
+    public init(
+        mac_addr: FlexibleScalar? = nil,
+        hostname: FlexibleScalar? = nil,
+        ip_addr: FlexibleScalar? = nil
+    ) {
+        self.mac_addr = mac_addr
+        self.hostname = hostname
+        self.ip_addr = ip_addr
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case mac_addr, mac
+        case hostname, host_name, device_name
+        case ip_addr, ip
+    }
+
+    private static func firstNonEmpty(_ candidates: FlexibleScalar?...) -> FlexibleScalar? {
+        for item in candidates {
+            if let item, !item.trimmed.isEmpty {
+                return item
+            }
+        }
+        return candidates.compactMap { $0 }.first
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let primaryMac = try? c.decodeIfPresent(FlexibleScalar.self, forKey: .mac_addr)
+        let altMac = try? c.decodeIfPresent(FlexibleScalar.self, forKey: .mac)
+        let primaryHost = try? c.decodeIfPresent(FlexibleScalar.self, forKey: .hostname)
+        let altHost1 = try? c.decodeIfPresent(FlexibleScalar.self, forKey: .host_name)
+        let altHost2 = try? c.decodeIfPresent(FlexibleScalar.self, forKey: .device_name)
+        let primaryIp = try? c.decodeIfPresent(FlexibleScalar.self, forKey: .ip_addr)
+        let altIp = try? c.decodeIfPresent(FlexibleScalar.self, forKey: .ip)
+
+        self.mac_addr = Self.firstNonEmpty(primaryMac, altMac)
+        self.hostname = Self.firstNonEmpty(primaryHost, altHost1, altHost2)
+        self.ip_addr = Self.firstNonEmpty(primaryIp, altIp)
+    }
 }
 
 /// Parses unauthenticated GET payloads from ZTE F50 Pro (`MU3356` / `F50ProV1.0.0B28`).
@@ -207,7 +247,7 @@ public enum TelemetryParser {
         "modem_temp"
     ].joined(separator: ",")
 
-    /// Diagnostic-only supplementary SIM slot, eSIM, thermal, and daily/total traffic fields (`25` fields, `<= 400` bytes).
+    /// Diagnostic-only supplementary SIM slot, eSIM, thermal, auth-state, and daily/total traffic fields (`26` fields, `<= 420` bytes).
     public static let diagnosticSimExtraCmdList: String = [
         "cur_sim_slot",
         "sim_select",
@@ -233,7 +273,8 @@ public enum TelemetryParser {
         "thermal_temp",
         "flux_daily_rx_bytes",
         "flux_daily_tx_bytes",
-        "flux_monthly_total_bytes"
+        "flux_monthly_total_bytes",
+        "loginfo"
     ].joined(separator: ",")
 
     internal struct OverviewWirePayload: Decodable {
@@ -2006,13 +2047,29 @@ public enum TelemetryParser {
         return tokens.contains(where: { redactedExactTokens.contains($0) })
     }
 
+    private static func emptyPlaceholderIfRedactedValueEmpty(_ value: Any) -> Any? {
+        if value is NSNull {
+            return NSNull()
+        }
+        if let str = value as? String {
+            return str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : nil
+        }
+        if let arr = value as? [Any], arr.isEmpty {
+            return arr
+        }
+        if let dict = value as? [String: Any], dict.isEmpty {
+            return dict
+        }
+        return nil
+    }
+
     private static func redactJSONNode(_ node: Any) -> Any {
         if let dict = node as? [String: Any] {
             var out: [String: Any] = [:]
             out.reserveCapacity(dict.count)
             for (k, v) in dict {
                 if shouldRedactDiagnosticKey(k) {
-                    out[k] = "<redacted>"
+                    out[k] = emptyPlaceholderIfRedactedValueEmpty(v) ?? "<redacted>"
                 } else {
                     out[k] = redactJSONNode(v)
                 }

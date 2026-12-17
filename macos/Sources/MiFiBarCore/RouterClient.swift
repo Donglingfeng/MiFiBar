@@ -212,6 +212,7 @@ public actor RouterClient {
     private var cachedProfileByIP: [String: ZteDeviceProfile] = [:]
     private var sessionCookieHeaderByIP: [String: String] = [:]
     private var hasActiveReadSessionByIP: [String: Bool] = [:]
+    private var mu3353PostAuthTelemetryEmptyByIP: [String: Bool] = [:]
     private var inFlightAuthTaskByIP: [String: Task<(waVersion: String, crVersion: String), Error>] = [:]
     private var activeAuthBarrierByIP: [String: Task<Void, Never>] = [:]
     private var sessionGeneration: UInt64 = 0
@@ -260,6 +261,9 @@ public actor RouterClient {
             for key in Array(hasActiveReadSessionByIP.keys) where key != keepIP {
                 hasActiveReadSessionByIP.removeValue(forKey: key)
             }
+            for key in Array(mu3353PostAuthTelemetryEmptyByIP.keys) where key != keepIP {
+                mu3353PostAuthTelemetryEmptyByIP.removeValue(forKey: key)
+            }
             for key in Array(latchedReadAuthErrorByIP.keys) where key != keepIP {
                 latchedReadAuthErrorByIP.removeValue(forKey: key)
             }
@@ -279,6 +283,7 @@ public actor RouterClient {
         cachedProfileByIP.removeAll()
         sessionCookieHeaderByIP.removeAll()
         hasActiveReadSessionByIP.removeAll()
+        mu3353PostAuthTelemetryEmptyByIP.removeAll()
         latchedReadAuthErrorByIP.removeAll()
     }
 
@@ -688,11 +693,142 @@ public actor RouterClient {
         }
     }
 
+    private func evictCachedDeviceState(for ip: String) {
+        cachedProfileByIP.removeValue(forKey: ip)
+        sessionCookieHeaderByIP.removeValue(forKey: ip)
+        hasActiveReadSessionByIP.removeValue(forKey: ip)
+        mu3353PostAuthTelemetryEmptyByIP.removeValue(forKey: ip)
+        latchedReadAuthErrorByIP.removeValue(forKey: ip)
+    }
+
+    private static func isMU3353Model(_ snapshot: OverviewSnapshot, profile: ZteDeviceProfile? = nil) -> Bool {
+        guard (profile?.family ?? snapshot.deviceFamily) == .f50Pro else { return false }
+        if snapshot.modelName.uppercased() == "MU3353" { return true }
+        if profile?.probedModelName?.uppercased() == "MU3353" { return true }
+        return snapshot.firmwareVersion.uppercased().contains("MU3353")
+    }
+
+    private static func isMU3353PartialReadLocked(
+        _ parsed: ParsedOverviewResult,
+        profile: ZteDeviceProfile? = nil
+    ) -> Bool {
+        isMU3353Model(parsed.snapshot, profile: profile)
+            && parsed.snapshot.activeSim == nil
+            && parsed.rxBytes == nil
+            && parsed.txBytes == nil
+            && parsed.snapshot.crVersion.isEmpty
+    }
+
+    private func fetchMU3353PostAuthOverview(
+        ip: String,
+        profile: ZteDeviceProfile,
+        genBeforeAuth: UInt64
+    ) async throws -> ParsedOverviewResult {
+        let retryData = try await sendGet(ip: ip, query: "isTest=false&cmd=\(TelemetryParser.t760GenericCmdList)&multi_data=1")
+        let retryWire: TelemetryParser.OverviewWirePayload
+        do {
+            retryWire = try TelemetryParser.decodeOverviewWire(data: retryData, decoder: jsonDecoder)
+        } catch {
+            throw RouterClientError.networkFailure(error.localizedDescription)
+        }
+        var refinedProfile = profile
+        var retryParsed: ParsedOverviewResult
+        do {
+            retryParsed = try TelemetryParser.parseOverview(wire: retryWire, expectedProfile: refinedProfile)
+        } catch TelemetryParser.ParseError.modelMismatch(let found) {
+            evictCachedDeviceState(for: ip)
+            throw RouterClientError.notF50Pro(found: found)
+        } catch {
+            throw RouterClientError.networkFailure(error.localizedDescription)
+        }
+
+        let stillEmpty = Self.isMU3353PartialReadLocked(retryParsed, profile: refinedProfile)
+        if !stillEmpty {
+            // If pre-login responses hid SIM capability flags or hardware_version, do one post-auth probe to recover them.
+            if (refinedProfile.hardwareVersion ?? "").isEmpty,
+               let probeData = try await optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=\(TelemetryParser.probeCmdList)&multi_data=1"),
+               let probeWire = try? TelemetryParser.decodeOverviewWire(data: probeData, decoder: jsonDecoder),
+               let probed = try? TelemetryParser.identifyProfile(from: probeWire, fallbackProfile: refinedProfile) {
+                refinedProfile = probed
+                if let reparsed = try? TelemetryParser.parseOverview(wire: retryWire, expectedProfile: refinedProfile) {
+                    retryParsed = reparsed
+                }
+            }
+            if genBeforeAuth == sessionGeneration {
+                hasActiveReadSessionByIP[ip] = true
+                mu3353PostAuthTelemetryEmptyByIP.removeValue(forKey: ip)
+                latchedReadAuthErrorByIP.removeValue(forKey: ip)
+                cachedProfileByIP[ip] = Self.makeUpdatedProfile(from: retryParsed, previous: refinedProfile)
+            }
+        } else if genBeforeAuth == sessionGeneration {
+            // Even after LOGIN, MU3353 still returned empty slot/traffic/cr_version: latch for this session to avoid repeated LOGINs.
+            hasActiveReadSessionByIP[ip] = false
+            mu3353PostAuthTelemetryEmptyByIP[ip] = true
+            cachedProfileByIP[ip] = Self.makeUpdatedProfile(from: retryParsed, previous: refinedProfile)
+        }
+        return retryParsed
+    }
+
+    /// Opportunistic single-shot session read strictly scoped to `MU3353` (F50 Pro Refresh).
+    /// NEVER triggers on `MU3356`, closed-popover background polling (`allowSessionAuth == false`), or without a saved password.
+    private func maybeUnlockMU3353Overview(
+        ip: String,
+        parsed: ParsedOverviewResult,
+        profile: ZteDeviceProfile,
+        allowSessionAuth: Bool,
+        usedCookieHeader: String?
+    ) async throws -> ParsedOverviewResult {
+        guard allowSessionAuth,
+              Self.isMU3353PartialReadLocked(parsed, profile: profile) else {
+            return parsed
+        }
+        if latchedReadAuthErrorByIP[ip] != nil || mu3353PostAuthTelemetryEmptyByIP[ip] == true {
+            return parsed
+        }
+        guard let savedPwd = credentials.readPassword(for: ip), !savedPwd.isEmpty else {
+            return parsed
+        }
+
+        let currentCookie = sessionCookieHeaderByIP[ip]
+        let authInFlight = (inFlightAuthTaskByIP[ip] != nil || activeAuthBarrierByIP[ip] != nil)
+
+        // If a concurrent task (e.g. a write action or overlapping refresh) already installed a fresh `zsidn`
+        // cookie while our `GET` was in flight, reuse it directly without wiping the active write cookie.
+        if !authInFlight, let currentCookie, !currentCookie.isEmpty, currentCookie != usedCookieHeader {
+            return try await fetchMU3353PostAuthOverview(
+                ip: ip,
+                profile: profile,
+                genBeforeAuth: sessionGeneration
+            )
+        }
+
+        if !authInFlight, currentCookie == usedCookieHeader,
+           (hasActiveReadSessionByIP[ip] == true || currentCookie != nil) {
+            hasActiveReadSessionByIP[ip] = false
+            sessionCookieHeaderByIP.removeValue(forKey: ip)
+            transport.resetCookies()
+        }
+
+        let genBeforeAuth = sessionGeneration
+        do {
+            _ = try await ensureAuthenticated(ip: ip)
+        } catch let authErr as RouterClientError where Self.isNonFatalReadAuthError(authErr) {
+            let errMsg = authErr.errorDescription ?? authErr.localizedDescription
+            if genBeforeAuth == sessionGeneration {
+                latchedReadAuthErrorByIP[ip] = errMsg
+            }
+            return parsed
+        }
+
+        return try await fetchMU3353PostAuthOverview(ip: ip, profile: profile, genBeforeAuth: genBeforeAuth)
+    }
+
     public func fetchOverview(ip: String, allowSessionAuth: Bool = true) async throws -> ParsedOverviewResult {
         if let cached = cachedProfileByIP[ip] {
             if cached.family == .f40RedCap {
                 return try await fetchF40Overview(ip: ip, profile: cached, allowSessionAuth: allowSessionAuth)
             }
+            let usedCookieHeader = sessionCookieHeaderByIP[ip]
             let query = "isTest=false&cmd=\(cmdList(for: cached))&multi_data=1"
             let data = try await sendGet(ip: ip, query: query)
             do {
@@ -701,20 +837,31 @@ public actor RouterClient {
                     guard parsed.snapshot.deviceFamily == cached.family else { return false }
                     if cached.family == .f50Pro {
                         let prevIs3353 = (cached.probedModelName?.uppercased() == "MU3353")
+                        let curIs3353 = Self.isMU3353Model(parsed.snapshot)
                         let curUpper = parsed.snapshot.modelName.uppercased()
-                        if curUpper == "MU3353" && !prevIs3353 { return false }
+                        if curIs3353 && !prevIs3353 { return false }
                         if curUpper == "MU3356" && prevIs3353 { return false }
                     }
                     return true
                 }()
                 if sameCmdRoute {
-                    cachedProfileByIP[ip] = Self.makeUpdatedProfile(from: parsed, previous: cached)
+                    let updatedProfile = Self.makeUpdatedProfile(from: parsed, previous: cached)
+                    cachedProfileByIP[ip] = updatedProfile
+                    if Self.isMU3353Model(parsed.snapshot, profile: updatedProfile) {
+                        return try await maybeUnlockMU3353Overview(
+                            ip: ip,
+                            parsed: parsed,
+                            profile: updatedProfile,
+                            allowSessionAuth: allowSessionAuth,
+                            usedCookieHeader: usedCookieHeader
+                        )
+                    }
                     return parsed
                 }
                 // Device at `ip` changed to a different ZTE family or cmd-list variant: invalidate cache and fall through to re-identify
-                cachedProfileByIP.removeValue(forKey: ip)
+                evictCachedDeviceState(for: ip)
             } catch TelemetryParser.ParseError.modelMismatch(let found) {
-                cachedProfileByIP.removeValue(forKey: ip)
+                evictCachedDeviceState(for: ip)
                 throw RouterClientError.notF50Pro(found: found)
             } catch {
                 throw RouterClientError.networkFailure(error.localizedDescription)
@@ -783,18 +930,30 @@ public actor RouterClient {
             )
         }
 
+        let usedCookieHeader = sessionCookieHeaderByIP[ip]
         let secondQuery = "isTest=false&cmd=\(cmdList(for: resolvedProfile))&multi_data=1"
         let secondData = try await sendGet(ip: ip, query: secondQuery)
+        let parsed: ParsedOverviewResult
         do {
-            let parsed = try parseOverviewUsingDecoder(data: secondData, expectedProfile: resolvedProfile)
-            cachedProfileByIP[ip] = Self.makeUpdatedProfile(from: parsed, previous: resolvedProfile)
-            return parsed
+            parsed = try parseOverviewUsingDecoder(data: secondData, expectedProfile: resolvedProfile)
         } catch TelemetryParser.ParseError.modelMismatch(let found) {
-            cachedProfileByIP.removeValue(forKey: ip)
+            evictCachedDeviceState(for: ip)
             throw RouterClientError.notF50Pro(found: found)
         } catch {
             throw RouterClientError.networkFailure(error.localizedDescription)
         }
+        let updatedProfile = Self.makeUpdatedProfile(from: parsed, previous: resolvedProfile)
+        cachedProfileByIP[ip] = updatedProfile
+        if Self.isMU3353Model(parsed.snapshot, profile: updatedProfile) {
+            return try await maybeUnlockMU3353Overview(
+                ip: ip,
+                parsed: parsed,
+                profile: updatedProfile,
+                allowSessionAuth: allowSessionAuth,
+                usedCookieHeader: usedCookieHeader
+            )
+        }
+        return parsed
     }
 
     public func fetchDevicesAndAcl(
@@ -967,14 +1126,26 @@ public actor RouterClient {
         let hasExplicit = !(explicitPassword ?? "").isEmpty
         let overview = try await fetchOverview(ip: ip, allowSessionAuth: !hasExplicit)
         if let pwd = explicitPassword, !pwd.isEmpty {
+            let genBeforeAuth = sessionGeneration
             _ = try await ensureAuthenticated(
                 ip: ip,
                 overridePassword: pwd,
                 allowUnverifiedWrites: allowUnverifiedWrites
             )
-            latchedReadAuthErrorByIP.removeValue(forKey: ip)
+            if genBeforeAuth == sessionGeneration {
+                latchedReadAuthErrorByIP.removeValue(forKey: ip)
+                mu3353PostAuthTelemetryEmptyByIP.removeValue(forKey: ip)
+            }
             if overview.snapshot.isLockedAwaitingReadPassword {
                 return try await fetchOverview(ip: ip)
+            }
+            if Self.isMU3353PartialReadLocked(overview, profile: cachedProfileByIP[ip]),
+               let profile = cachedProfileByIP[ip] {
+                return try await fetchMU3353PostAuthOverview(
+                    ip: ip,
+                    profile: profile,
+                    genBeforeAuth: genBeforeAuth
+                )
             }
         }
         return overview
@@ -1124,8 +1295,8 @@ public actor RouterClient {
         switch res {
         case "0", "4":
             rejectedPasswordDigestByIP.removeValue(forKey: ip)
-            latchedReadAuthErrorByIP.removeValue(forKey: ip)
             if expectedGen == sessionGeneration {
+                latchedReadAuthErrorByIP.removeValue(forKey: ip)
                 if let zsidn = Self.extractZsidnCookie(from: loginHttpResp) {
                     sessionCookieHeaderByIP[ip] = zsidn
                 }
@@ -1133,11 +1304,17 @@ public actor RouterClient {
                     hasActiveReadSessionByIP[ip] = true
                 }
             }
-            if wa.isEmpty,
+            if (wa.isEmpty || cr.isEmpty),
                let postVerData = try? await sendGet(ip: ip, query: "isTest=false&cmd=wa_inner_version,cr_version&multi_data=1", isWriteContext: true),
                let postVer = try? jsonDecoder.decode(PreAuthCheckResponse.self, from: postVerData) {
-                wa = postVer.wa_inner_version?.trimmed ?? ""
-                cr = postVer.cr_version?.trimmed ?? ""
+                let refreshedWa = postVer.wa_inner_version?.trimmed ?? ""
+                let refreshedCr = postVer.cr_version?.trimmed ?? ""
+                if !refreshedWa.isEmpty {
+                    wa = refreshedWa
+                }
+                if !refreshedCr.isEmpty {
+                    cr = refreshedCr
+                }
             }
             return (wa, cr)
         case "3":
@@ -1453,7 +1630,7 @@ public actor RouterClient {
         now: Date = Date()
     ) async throws {
         let effectiveSim: SimCardOption? = (scheme == .singlePhysical) ? (activeSim ?? .sim1) : activeSim
-        guard let sim = effectiveSim, !sim.isBuiltInESIM(for: scheme) else {
+        if let sim = effectiveSim, sim.isBuiltInESIM(for: scheme) {
             throw RouterClientError.esimSmsDisabled
         }
         let cleanTo = recipient.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1484,8 +1661,9 @@ public actor RouterClient {
             ("ID", "-1"),
             ("encode_type", "UNICODE")
         ]
-        // Single-SIM `.singlePhysical` units omit `sim_slot`; multi-SIM schemes pass the mapped wire slot value (`11`/`12` or `0`/`1`).
-        if let wireSlot = sim.wireSlotValue(for: scheme) {
+        // Single-SIM `.singlePhysical` or firmwares omitting `sim_slot` (`effectiveSim == nil`) omit `sim_slot`;
+        // multi-SIM schemes with known physical slot pass the mapped wire slot value (`11`/`12` or `0`/`1`).
+        if let wireSlot = effectiveSim?.wireSlotValue(for: scheme) {
             pairs.append(("sim_slot", wireSlot))
         }
 
