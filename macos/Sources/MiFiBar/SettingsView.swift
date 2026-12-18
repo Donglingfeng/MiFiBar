@@ -1036,14 +1036,28 @@ struct SettingsView: View {
 
                     Spacer(minLength: 4)
 
-                    MagpieHoverFillButton(kind: .ghost(cornerRadius: 6)) {
-                        viewModel.openUpdateReleasePage(release.htmlURL)
-                    } label: { isHovered in
-                        Text("发布页 ›")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(isHovered ? theme.text : theme.muted)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
+                    HStack(spacing: 2) {
+                        MagpieHoverFillButton(kind: .ghost(cornerRadius: 6)) {
+                            Task { await viewModel.checkForUpdates() }
+                        } label: { isHovered in
+                            Text("重新检查")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(isHovered ? theme.text : theme.muted)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+
+                        MagpieHoverFillButton(kind: .ghost(cornerRadius: 6)) {
+                            viewModel.openUpdateReleasePage(release.htmlURL)
+                        } label: { isHovered in
+                            Text("发布页 ›")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(isHovered ? theme.text : theme.muted)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                     }
                 }
 
@@ -1195,16 +1209,16 @@ struct SettingsView: View {
                         }
                         .disabled(viewModel.isWriteLocked)
                         .opacity(viewModel.isWriteLocked ? 0.5 : 1.0)
-                    } else if fallbackRelease == nil {
-                        MagpieHoverFillButton(kind: .card(cornerRadius: 7)) {
-                            Task { await viewModel.checkForUpdates() }
-                        } label: { _ in
-                            Text("重试检查")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(theme.text)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4.5)
-                        }
+                    }
+
+                    MagpieHoverFillButton(kind: .card(cornerRadius: 7)) {
+                        Task { await viewModel.checkForUpdates() }
+                    } label: { _ in
+                        Text(fallbackRelease == nil ? "重试检查" : "重新检查")
+                            .font(.system(size: 11.5, weight: fallbackRelease == nil ? .medium : .regular))
+                            .foregroundColor(theme.text)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4.5)
                     }
 
                     MagpieHoverFillButton(kind: .card(cornerRadius: 7)) {

@@ -2884,9 +2884,9 @@ public final class MiFiViewModel: ObservableObject {
         guard autoCheckUpdates, autoUpdateCheckTask == nil else { return }
 
         switch updateState {
-        case .checking, .available, .downloading, .verifying, .installing, .failed(_, .some):
+        case .checking, .downloading, .verifying, .installing:
             return
-        case .idle, .upToDate, .failed(_, .none):
+        case .idle, .upToDate, .available, .failed:
             break
         }
 
@@ -2912,8 +2912,31 @@ public final class MiFiViewModel: ObservableObject {
                 self.hasCompletedLaunchUpdateCheck = true
                 self.lastSilentUpdateFailureAt = nil
                 self.defaults.set(self.nowProvider().timeIntervalSince1970, forKey: Keys.lastUpdateCheckTimestamp)
-                if let release = candidate, (self.includePrereleaseUpdates || !release.isPrerelease) {
-                    self.updateState = .available(release)
+
+                switch self.updateState {
+                case .checking, .downloading, .verifying, .installing:
+                    return
+                case .idle, .upToDate, .failed(_, .none):
+                    if let release = candidate, (self.includePrereleaseUpdates || !release.isPrerelease) {
+                        self.updateState = .available(release)
+                    }
+                case .available(let existing):
+                    if let release = candidate, (self.includePrereleaseUpdates || !release.isPrerelease) {
+                        if AppUpdater.shouldAdoptRefreshedRelease(release, over: existing) {
+                            self.updateState = .available(release)
+                        }
+                    } else if candidate == nil, AppUpdater.hasMutableDownloadURL(existing) {
+                        self.updateState = .idle
+                    }
+                case .failed(_, let .some(existing)):
+                    if let release = candidate, (self.includePrereleaseUpdates || !release.isPrerelease) {
+                        if AppUpdater.shouldAdoptRefreshedRelease(release, over: existing),
+                           release != existing {
+                            self.updateState = .available(release)
+                        }
+                    } else if candidate == nil, AppUpdater.hasMutableDownloadURL(existing) {
+                        self.updateState = .idle
+                    }
                 }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -2971,12 +2994,12 @@ public final class MiFiViewModel: ObservableObject {
     }
 
     public func installAvailableUpdate() async {
-        let targetRelease: AvailableRelease
+        let initialRelease: AvailableRelease
         switch updateState {
         case .available(let rel):
-            targetRelease = rel
+            initialRelease = rel
         case .failed(_, let .some(rel)):
-            targetRelease = rel
+            initialRelease = rel
         default:
             return
         }
@@ -2989,22 +3012,53 @@ public final class MiFiViewModel: ObservableObject {
         guard appUpdater.canUpdateInPlace else {
             updateState = .failed(
                 message: AppUpdateError.bundleNotWritable.localizedDescription,
-                fallbackRelease: targetRelease
+                fallbackRelease: initialRelease
             )
             return
         }
 
+        autoUpdateCheckTask?.cancel()
+        autoUpdateCheckTask = nil
         updateActionTask?.cancel()
         updateActionGeneration &+= 1
         let generation = updateActionGeneration
-        updateState = .downloading(targetRelease, progress: 0.0)
+        updateState = .downloading(initialRelease, progress: 0.0)
         let updater = appUpdater
+        let includePrerelease = includePrereleaseUpdates
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            var activeRelease = initialRelease
             do {
+                // Re-fetch latest manifest before downloading so stale cached releases
+                // (especially CNB's mutable unversioned package URLs) seamlessly upgrade.
+                do {
+                    let refreshed = try await updater.checkForUpdates(includePrerelease: includePrerelease)
+                    guard !Task.isCancelled, self.updateActionGeneration == generation else { return }
+                    self.hasCompletedLaunchUpdateCheck = true
+                    self.lastSilentUpdateFailureAt = nil
+                    self.defaults.set(self.nowProvider().timeIntervalSince1970, forKey: Keys.lastUpdateCheckTimestamp)
+
+                    if let fresh = refreshed,
+                       (self.includePrereleaseUpdates || !fresh.isPrerelease),
+                       AppUpdater.shouldAdoptRefreshedRelease(fresh, over: activeRelease) {
+                        activeRelease = fresh
+                        self.updateState = .downloading(activeRelease, progress: 0.0)
+                    } else if refreshed == nil, AppUpdater.hasMutableDownloadURL(activeRelease) {
+                        self.updateState = .upToDate(checkedVersion: updater.currentVersion)
+                        return
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // Metadata endpoint transiently failed; still attempt installing `activeRelease`
+                    // (integrity remains enforced by mandatory SHA-256 + bundle verification).
+                }
+
+                guard !Task.isCancelled, self.updateActionGeneration == generation else { return }
                 try await updater.downloadVerifyAndInstall(
-                    release: targetRelease,
+                    release: activeRelease,
+                    includePrerelease: self.includePrereleaseUpdates,
                     canProceedBeforeTerminate: { [weak self] in
                         guard let self, self.updateActionGeneration == generation else { return false }
                         return !self.isWriteLocked
@@ -3013,17 +3067,23 @@ public final class MiFiViewModel: ObservableObject {
                         guard let self,
                               !Task.isCancelled,
                               self.updateActionGeneration == generation else { return }
+                        switch stage {
+                        case .downloading(let rel, _), .verifying(let rel), .installing(let rel):
+                            activeRelease = rel
+                        default:
+                            break
+                        }
                         self.updateState = stage
                     }
                 )
             } catch is CancellationError {
                 if self.updateActionGeneration == generation {
-                    self.updateState = .available(targetRelease)
+                    self.updateState = .available(activeRelease)
                 }
             } catch {
                 guard !Task.isCancelled, self.updateActionGeneration == generation else { return }
                 let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                self.updateState = .failed(message: msg, fallbackRelease: targetRelease)
+                self.updateState = .failed(message: msg, fallbackRelease: activeRelease)
             }
         }
         updateActionTask = task

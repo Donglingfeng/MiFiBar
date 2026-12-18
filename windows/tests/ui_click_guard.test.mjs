@@ -723,4 +723,19 @@ test("IPC ordering, DTO-dedup local renderApp(), and window.blur composing clean
     openCalibCase[0],
     /openSettingsWithFreshDrafts\(\);[\s\S]*?settingsUi\.selectedQuotaSim\s*=\s*targetCard;[\s\S]*?settingsUi\.isCalibrateOpen\s*=\s*true;[\s\S]*?renderApp\(\);/,
   );
+
+  // 7. Software update card exposes `重新检查` (`data-action="check-updates"`) in BOTH `available` and `failed` states
+  //    so users are never trapped on a stale discovered release when a newer version is published.
+  const availableBlock = settingsTs.match(
+    /else if \(up\.kind === "available" && up\.release\) \{[\s\S]*?else if \(up\.kind === "downloading"/,
+  );
+  assert.ok(availableBlock, "available update block found");
+  assert.match(availableBlock[0], /data-action="check-updates"[^>]*>重新检查<\/button>/);
+
+  const failedBlock = settingsTs.match(
+    /else if \(up\.kind === "failed"\) \{[\s\S]*?return `/,
+  );
+  assert.ok(failedBlock, "failed update block found");
+  assert.match(failedBlock[0], /data-action="check-updates"[\s\S]*?重新检查/);
+  assert.doesNotMatch(failedBlock[0], /:\s*!hasRel\s*\?[\s\S]*?data-action="check-updates"/);
 });

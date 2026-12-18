@@ -9483,3 +9483,458 @@ async fn t54_mu3353_red_team_edge_cases_lockout_latch_concurrent_cookie_race_and
     assert!(vm.save_and_test_connection("192.168.0.1", None).await);
     assert_eq!(edge_state.lock().unwrap().login_count, 1);
 }
+
+// ============================================================================
+// 55. Stale discovered release refresh before install, mid-download CNB replacement,
+//     preview->stable promotion, and 24h auto-check upgrade
+// ============================================================================
+#[tokio::test]
+async fn stale_update_refreshes_before_install_mid_download_and_on_24h_auto_check() {
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(bytes);
+        format!("{:x}", h.finalize())
+    }
+
+    fn make_pe(tag: &[u8]) -> Vec<u8> {
+        let mut buf = b"MZ".to_vec();
+        buf.extend_from_slice(tag);
+        buf
+    }
+
+    fn manifest_json(tag: &str, prerelease: bool, exe_url: &str, sha: &str, size: usize) -> String {
+        format!(
+            r#"{{
+              "tag_name": "{tag}",
+              "prerelease": {},
+              "release_notes": "Notes for {tag}",
+              "html_url": "https://cnb.cool/xxooioo/MiFiBar/-/releases/tag/{tag}",
+              "exe_url": "{exe_url}",
+              "sha256": "{sha}",
+              "size": {size}
+            }}"#,
+            if prerelease { "true" } else { "false" }
+        )
+    }
+
+    let exe_v115 = make_pe(b"MIFIBAR-EXE-V115");
+    let exe_v115_len = exe_v115.len();
+    let sha_v115 = sha256_hex(&exe_v115);
+    let exe_v116 = make_pe(b"MIFIBAR-EXE-V116-NEW-LONGER-PAYLOAD");
+    let exe_v116_len = exe_v116.len();
+    let sha_v116 = sha256_hex(&exe_v116);
+    let exe_v117 = make_pe(b"MIFIBAR-EXE-V117-STABLE-PROMOTED-PAYLOAD");
+    let exe_v117_len = exe_v117.len();
+    let sha_v117 = sha256_hex(&exe_v117);
+
+    let stable_exe_url =
+        "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/MiFiBar-Windows-x64-setup.exe";
+    let preview_exe_url =
+        "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/MiFiBar-Windows-x64-setup-preview.exe";
+
+    #[derive(Default)]
+    struct MutableCnbState {
+        stable_manifest: Option<(u16, String)>,
+        preview_manifest: Option<(u16, String)>,
+        stable_exe_bytes: Option<Vec<u8>>,
+        preview_exe_bytes: Option<Vec<u8>>,
+        github_list_json: Option<(u16, String)>,
+        download_requests: Vec<String>,
+        manifest_requests: usize,
+    }
+
+    #[derive(Clone)]
+    struct MutableCnbTransport {
+        state: Arc<Mutex<MutableCnbState>>,
+    }
+
+    #[async_trait]
+    impl UpdaterHttpTransport for MutableCnbTransport {
+        async fn get_data(
+            &self,
+            url: &str,
+            _accept: Option<&str>,
+        ) -> Result<UpdaterHttpResponse, AppUpdateError> {
+            let hit = {
+                let mut st = self.state.lock().unwrap();
+                if url == AppUpdater::CNB_MANIFEST_URL {
+                    st.manifest_requests += 1;
+                    st.stable_manifest.clone()
+                } else if url == AppUpdater::CNB_PREVIEW_MANIFEST_URL {
+                    st.manifest_requests += 1;
+                    st.preview_manifest.clone()
+                } else if url.contains("api.github.com") && url.contains("/releases?per_page=10") {
+                    st.github_list_json.clone()
+                } else {
+                    None
+                }
+            };
+            let Some((code, body)) = hit else {
+                return Err(AppUpdateError::NetworkFailed(format!("unreachable {url}")));
+            };
+            Ok(UpdaterHttpResponse {
+                status_code: code,
+                body: body.into_bytes(),
+            })
+        }
+
+        async fn download_file(
+            &self,
+            url: &str,
+            destination_path: &Path,
+            on_progress: &(dyn Fn(f64) + Send + Sync),
+        ) -> Result<u16, AppUpdateError> {
+            let bytes = {
+                let mut st = self.state.lock().unwrap();
+                st.download_requests.push(url.to_string());
+                if url.ends_with("MiFiBar-Windows-x64-setup-preview.exe") {
+                    st.preview_exe_bytes.clone()
+                } else if url.ends_with("MiFiBar-Windows-x64-setup.exe") {
+                    st.stable_exe_bytes.clone()
+                } else {
+                    None
+                }
+            };
+            let Some(payload) = bytes else {
+                return Ok(404);
+            };
+            on_progress(0.5);
+            std::fs::write(destination_path, &payload)
+                .map_err(|e| AppUpdateError::NetworkFailed(e.to_string()))?;
+            on_progress(1.0);
+            Ok(200)
+        }
+    }
+
+    struct RecordingVerifier {
+        verified_versions: Mutex<Vec<String>>,
+    }
+
+    impl PackageVerifying for RecordingVerifier {
+        fn verify_package(
+            &self,
+            installer_path: &Path,
+            _staging_directory: &Path,
+            _expected_app_id: &str,
+            expected_version: &str,
+        ) -> Result<PathBuf, AppUpdateError> {
+            self.verified_versions
+                .lock()
+                .unwrap()
+                .push(expected_version.to_string());
+            Ok(installer_path.to_path_buf())
+        }
+    }
+
+    struct MockInstallEnv {
+        writable: Mutex<bool>,
+        install_count: Mutex<usize>,
+        terminate_count: Mutex<usize>,
+    }
+
+    impl UpdateEnvironmentProviding for MockInstallEnv {
+        fn current_version(&self) -> &str {
+            "1.1.3"
+        }
+        fn current_app_id(&self) -> &str {
+            "com.mifibar.app"
+        }
+        fn current_install_path(&self) -> PathBuf {
+            PathBuf::from("C:\\MiFiBar\\MiFiBar.exe")
+        }
+        fn can_update_in_place(&self) -> bool {
+            *self.writable.lock().unwrap()
+        }
+        fn launch_detached_installer_and_relaunch(
+            &self,
+            _staged: &Path,
+            _target: &Path,
+            staging_dir: &Path,
+        ) -> Result<(), AppUpdateError> {
+            *self.install_count.lock().unwrap() += 1;
+            let _ = std::fs::remove_dir_all(staging_dir);
+            Ok(())
+        }
+        fn terminate_current_app(&self) {
+            *self.terminate_count.lock().unwrap() += 1;
+        }
+    }
+
+    let cnb_state = Arc::new(Mutex::new(MutableCnbState {
+        stable_manifest: Some((
+            200,
+            manifest_json("v1.1.3", false, stable_exe_url, &sha_v115, exe_v115_len),
+        )),
+        preview_manifest: Some((
+            200,
+            manifest_json("v1.1.5", true, preview_exe_url, &sha_v115, exe_v115_len),
+        )),
+        stable_exe_bytes: Some(exe_v115.clone()),
+        preview_exe_bytes: Some(exe_v115),
+        ..Default::default()
+    }));
+    let transport = Arc::new(MutableCnbTransport {
+        state: cnb_state.clone(),
+    });
+    let verifier = Arc::new(RecordingVerifier {
+        verified_versions: Mutex::new(Vec::new()),
+    });
+    let env = Arc::new(MockInstallEnv {
+        writable: Mutex::new(true),
+        install_count: Mutex::new(0),
+        terminate_count: Mutex::new(0),
+    });
+
+    let clock = Arc::new(Mutex::new(
+        UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+    ));
+    let updater = AppUpdater::new(
+        AppUpdater::default_sources(),
+        Some(transport.clone()),
+        verifier.clone(),
+        env.clone(),
+    );
+    let make_vm = || {
+        let prefs = Arc::new(InMemoryPreferencesStore::new());
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let client = RouterClient::new(Arc::new(MockTransport::new()), creds.clone(), 1_000_000);
+        let ledger = TrafficLedgerStore::with_defaults(prefs.clone());
+        let clock_ref = clock.clone();
+        MiFiViewModel::new(
+            prefs,
+            creds,
+            client,
+            ledger,
+            MiFiViewModelOptions {
+                app_updater: updater.clone(),
+                now_provider: Arc::new(move || *clock_ref.lock().unwrap()),
+                ..MiFiViewModelOptions::default()
+            },
+        )
+    };
+    let vm = make_vm();
+
+    // 1. Auto-check discovers preview v1.1.5 while user leaves it uninstalled.
+    vm.set_include_prerelease_updates(true);
+    vm.set_auto_check_updates(true);
+    wait_until(Duration::from_secs(3), Duration::from_millis(5), || {
+        matches!(vm.update_state(), AppUpdateState::Available(ref r) if r.version == "1.1.5")
+    })
+    .await;
+    let cached_v115 = match vm.update_state() {
+        AppUpdateState::Available(rel) => rel,
+        other => panic!("expected Available(1.1.5), got {other:?}"),
+    };
+
+    // 2. Developer publishes v1.1.6 overwriting the same mutable CNB preview URL & manifest.
+    //    `install_available_update()` refreshes manifest first and installs v1.1.6 in 1 download!
+    {
+        let mut st = cnb_state.lock().unwrap();
+        st.preview_manifest = Some((
+            200,
+            manifest_json("v1.1.6", true, preview_exe_url, &sha_v116, exe_v116_len),
+        ));
+        st.preview_exe_bytes = Some(exe_v116.clone());
+        st.download_requests.clear();
+    }
+    vm.install_available_update().await;
+    assert_eq!(
+        *verifier.verified_versions.lock().unwrap(),
+        vec!["1.1.6".to_string()]
+    );
+    assert_eq!(cnb_state.lock().unwrap().download_requests.len(), 1);
+    assert_eq!(*env.install_count.lock().unwrap(), 1);
+    assert_eq!(*env.terminate_count.lock().unwrap(), 1);
+
+    // 3. Direct `AppUpdater::download_verify_and_install_with_options` with stale v1.1.5 while CNB
+    //    already swapped to v1.1.6 (simulates mid-download race): refreshes & retries cleanly!
+    let seen_versions = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_cb = seen_versions.clone();
+    cnb_state.lock().unwrap().download_requests.clear();
+    updater
+        .download_verify_and_install_with_options(
+            &cached_v115,
+            true,
+            None,
+            &move |stage| match stage {
+                AppUpdateState::Downloading { release, .. }
+                | AppUpdateState::Verifying(release)
+                | AppUpdateState::Installing(release) => {
+                    seen_cb.lock().unwrap().push(release.version);
+                }
+                _ => {}
+            },
+        )
+        .await
+        .expect("mid-download stale release should self-heal to v1.1.6");
+    assert!(seen_versions.lock().unwrap().iter().any(|v| v == "1.1.5"));
+    assert!(seen_versions.lock().unwrap().iter().any(|v| v == "1.1.6"));
+    assert_eq!(
+        verifier.verified_versions.lock().unwrap().last().map(String::as_str),
+        Some("1.1.6")
+    );
+    assert_eq!(cnb_state.lock().unwrap().download_requests.len(), 2);
+
+    // 3b. Paired negative check: unchanged feed + tampered payload MUST still fail ChecksumMismatch!
+    let tampered = make_pe(b"CORRUPTED-SAME-LENGTH-AS-V116-XXXXX");
+    assert_eq!(tampered.len(), exe_v116_len);
+    {
+        let mut st = cnb_state.lock().unwrap();
+        st.preview_exe_bytes = Some(tampered);
+        st.download_requests.clear();
+    }
+    let fresh_v116 = updater
+        .check_for_updates(true)
+        .await
+        .unwrap()
+        .expect("expected fresh v1.1.6");
+    let tamper_err = updater
+        .download_verify_and_install_with_options(&fresh_v116, true, None, &|_| {})
+        .await
+        .expect_err("tampered payload with unchanged manifest must fail");
+    assert_eq!(tamper_err, AppUpdateError::ChecksumMismatch);
+    assert_eq!(cnb_state.lock().unwrap().download_requests.len(), 1);
+
+    // 4. Preview-to-stable promotion (CNB removes `-preview.exe` -> 404, points both manifests to stable `.exe`)
+    //    and 24h auto-check upgrades `.failed(_, Some(1.1.6))` -> `.available(1.1.7 stable)`!
+    let vm2 = make_vm();
+    vm2.set_include_prerelease_updates(true);
+    vm2.set_auto_check_updates(true);
+    cnb_state.lock().unwrap().preview_exe_bytes = Some(exe_v116);
+    vm2.check_for_updates().await;
+    *env.writable.lock().unwrap() = false;
+    vm2.install_available_update().await;
+    assert!(matches!(
+        vm2.update_state(),
+        AppUpdateState::Failed {
+            fallback_release: Some(ref r),
+            ..
+        } if r.version == "1.1.6"
+    ));
+
+    {
+        let mut st = cnb_state.lock().unwrap();
+        st.preview_exe_bytes = None;
+        st.stable_exe_bytes = Some(exe_v117);
+        let stable_117 = manifest_json("v1.1.7", false, stable_exe_url, &sha_v117, exe_v117_len);
+        st.stable_manifest = Some((200, stable_117.clone()));
+        st.preview_manifest = Some((200, stable_117));
+    }
+
+    *clock.lock().unwrap() +=
+        Duration::from_secs(MiFiViewModel::AUTO_UPDATE_CHECK_INTERVAL as u64 + 30);
+    vm2.popover_did_open();
+    wait_until(Duration::from_secs(3), Duration::from_millis(5), || {
+        !vm2.is_auto_update_check_in_flight()
+            && matches!(
+                vm2.update_state(),
+                AppUpdateState::Available(ref r) if r.version == "1.1.7" && !r.is_prerelease
+            )
+    })
+    .await;
+    vm2.popover_did_close();
+
+    // Unchanged remote v1.1.7 preserves `.failed(_, Some(1.1.7))` on next 24h tick
+    vm2.install_available_update().await;
+    let reqs_before = cnb_state.lock().unwrap().manifest_requests;
+    *clock.lock().unwrap() +=
+        Duration::from_secs(MiFiViewModel::AUTO_UPDATE_CHECK_INTERVAL as u64 + 30);
+    vm2.popover_did_open();
+    wait_until(Duration::from_secs(3), Duration::from_millis(5), || {
+        cnb_state.lock().unwrap().manifest_requests > reqs_before
+            && !vm2.is_auto_update_check_in_flight()
+    })
+    .await;
+    vm2.popover_did_close();
+    assert!(matches!(
+        vm2.update_state(),
+        AppUpdateState::Failed {
+            fallback_release: Some(ref r),
+            ..
+        } if r.version == "1.1.7"
+    ));
+
+    *env.writable.lock().unwrap() = true;
+    vm2.install_available_update().await;
+    assert_eq!(
+        verifier.verified_versions.lock().unwrap().last().map(String::as_str),
+        Some("1.1.7")
+    );
+    vm2.set_auto_check_updates(false);
+
+    // 5. GitHub `fetch_release_by_version(..., include_prerelease: true)` matches a promoted stable tag (`prerelease: false`)
+    cnb_state.lock().unwrap().github_list_json = Some((
+        200,
+        format!(
+            r#"[{{
+              "tag_name": "v1.1.5",
+              "body": "Promoted stable",
+              "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/v1.1.5",
+              "draft": false,
+              "prerelease": false,
+              "assets": [{{
+                "name": "MiFiBar-Windows-x64-setup.exe",
+                "size": {},
+                "digest": "sha256:{}",
+                "browser_download_url": "https://github.com/xxooioo/MiFiBar/releases/download/v1.1.5/MiFiBar-Windows-x64-setup.exe"
+              }}]
+            }}]"#,
+            exe_v115_len,
+            sha_v115
+        ),
+    ));
+    let gh = GitHubReleaseSource::with_platform(
+        "xxooioo",
+        "MiFiBar",
+        "GitHub",
+        UpdaterPlatform::WindowsX64,
+    );
+    let promoted_match = gh
+        .fetch_release_by_version(transport.as_ref(), "1.1.5", true)
+        .await
+        .unwrap()
+        .expect("promoted stable tag should match when include_prerelease=true");
+    assert_eq!(promoted_match.version, "1.1.5");
+    assert!(!promoted_match.is_prerelease);
+
+    // 6. Lagging mirror helper never downgrades higher GitHub release, while CNB rollback to currentVersion becomes UpToDate
+    let gh_higher = AvailableRelease {
+        version: "1.1.8".to_string(),
+        tag_name: "v1.1.8".to_string(),
+        release_notes: String::new(),
+        html_url: "https://github.com/xxooioo/MiFiBar/releases/tag/v1.1.8".to_string(),
+        download_urls: vec![
+            "https://github.com/xxooioo/MiFiBar/releases/download/v1.1.8/MiFiBar-Windows-x64-setup.exe"
+                .to_string(),
+        ],
+        sha256_download_urls: Vec::new(),
+        expected_size: Some(exe_v117_len as u64),
+        inline_sha256_hex: Some(sha_v117),
+        is_prerelease: false,
+    };
+    assert!(!AppUpdater::should_adopt_refreshed_release(
+        &fresh_v116,
+        &gh_higher
+    ));
+    assert!(!AppUpdater::has_mutable_download_url(&gh_higher));
+    assert!(AppUpdater::has_mutable_download_url(&fresh_v116));
+
+    let vm3 = make_vm();
+    vm3.check_for_updates().await;
+    {
+        let mut st = cnb_state.lock().unwrap();
+        let rolled_back = manifest_json("v1.1.3", false, stable_exe_url, &sha_v115, exe_v115_len);
+        st.stable_manifest = Some((200, rolled_back.clone()));
+        st.preview_manifest = Some((200, rolled_back));
+    }
+    vm3.install_available_update().await;
+    assert_eq!(
+        vm3.update_state(),
+        AppUpdateState::UpToDate {
+            checked_version: "1.1.3".to_string(),
+        }
+    );
+
+    vm.set_auto_check_updates(false);
+}

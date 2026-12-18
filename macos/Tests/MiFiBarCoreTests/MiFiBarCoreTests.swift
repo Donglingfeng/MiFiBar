@@ -6014,4 +6014,370 @@ struct MiFiBarCoreTests {
         #expect(retestNoPwdOk == true)
         #expect(edgeTransport.lock.withLock { edgeTransport.loginCount } == 1)
     }
+
+    @Test("Stale discovered release refreshes before install, self-heals mid-download CNB replacement & preview promotion, and allows 24h auto-check upgrade")
+    @MainActor
+    func staleUpdateRefreshesBeforeInstallMidDownloadAndOn24hAutoCheck() async throws {
+        let zipV115 = Data("MIFIBAR-ZIP-V115".utf8)
+        let shaV115 = SHA256.hash(data: zipV115).map { String(format: "%02x", $0) }.joined()
+        let zipV116 = Data("MIFIBAR-ZIP-V116-NEW-LONGER-PAYLOAD".utf8)
+        let shaV116 = SHA256.hash(data: zipV116).map { String(format: "%02x", $0) }.joined()
+        let zipV117 = Data("MIFIBAR-ZIP-V117-STABLE-PROMOTED-PAYLOAD".utf8)
+        let shaV117 = SHA256.hash(data: zipV117).map { String(format: "%02x", $0) }.joined()
+
+        final class MutableCnbTransport: UpdaterHTTPTransport, @unchecked Sendable {
+            let lock = NSLock()
+            var stableManifest: (Int, String)?
+            var previewManifest: (Int, String)?
+            var stableZipBytes: Data?
+            var previewZipBytes: Data?
+            var githubListJSON: (Int, String)?
+            var downloadRequests: [String] = []
+            var manifestRequests: Int = 0
+
+            func getData(from url: URL, accept: String?) async throws -> (Data, HTTPURLResponse) {
+                let s = url.absoluteString
+                let hit: (Int, String)? = lock.withLock {
+                    if s == AppUpdater.cnbManifestURL.absoluteString {
+                        manifestRequests += 1
+                        return stableManifest
+                    }
+                    if s == AppUpdater.cnbPreviewManifestURL.absoluteString {
+                        manifestRequests += 1
+                        return previewManifest
+                    }
+                    if s.contains("api.github.com") && s.contains("/releases?per_page=10") {
+                        return githubListJSON
+                    }
+                    return nil
+                }
+                guard let (code, body) = hit else {
+                    throw AppUpdateError.networkFailed("unreachable \(s)")
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: code, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (Data(body.utf8), resp)
+            }
+
+            func downloadFile(
+                from url: URL,
+                to destinationURL: URL,
+                onProgress: @escaping @Sendable (Double) -> Void
+            ) async throws -> HTTPURLResponse {
+                let s = url.absoluteString
+                let bytes: Data? = lock.withLock {
+                    downloadRequests.append(s)
+                    if s.hasSuffix("MiFiBar-macOS-universal-preview.zip") {
+                        return previewZipBytes
+                    }
+                    if s.hasSuffix("MiFiBar-macOS-universal.zip") {
+                        return stableZipBytes
+                    }
+                    return nil
+                }
+                guard let payload = bytes else {
+                    return HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+                }
+                onProgress(0.5)
+                try payload.write(to: destinationURL)
+                onProgress(1.0)
+                return HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            }
+        }
+
+        final class RecordingVerifier: BundlePackageVerifying, @unchecked Sendable {
+            let lock = NSLock()
+            var verifiedVersions: [String] = []
+
+            func unpackAndVerify(
+                zipURL: URL,
+                stagingDirectory: URL,
+                expectedBundleID: String,
+                expectedVersion: String
+            ) throws -> URL {
+                lock.withLock { verifiedVersions.append(expectedVersion) }
+                let staged = stagingDirectory.appendingPathComponent("MiFiBar.app", isDirectory: true)
+                try FileManager.default.createDirectory(at: staged, withIntermediateDirectories: true)
+                return staged
+            }
+        }
+
+        final class MockInstallEnv: UpdateEnvironmentProviding, @unchecked Sendable {
+            let currentVersion = "1.1.3"
+            let currentBundleID = "com.mifibar.app"
+            let currentBundleURL = URL(fileURLWithPath: "/Applications/MiFiBar.app")
+            let lock = NSLock()
+            var writable = true
+            var installCount = 0
+            var terminateCount = 0
+
+            var canUpdateInPlace: Bool { lock.withLock { writable } }
+
+            func launchDetachedSwapAndRelaunch(stagedAppURL: URL, targetAppURL: URL, stagingDirectory: URL) throws {
+                lock.withLock { installCount += 1 }
+                try? FileManager.default.removeItem(at: stagingDirectory)
+            }
+
+            @MainActor func terminateCurrentApp() {
+                lock.withLock { terminateCount += 1 }
+            }
+        }
+
+        final class ClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var now: Date
+            init(_ start: Date) { self.now = start }
+            func get() -> Date { lock.withLock { now } }
+            func advance(_ sec: TimeInterval) { lock.withLock { now = now.addingTimeInterval(sec) } }
+        }
+
+        func manifestJSON(tag: String, prerelease: Bool, zipURL: String, sha: String, size: Int) -> String {
+            """
+            {
+              "tag_name": "\(tag)",
+              "prerelease": \(prerelease ? "true" : "false"),
+              "release_notes": "Notes for \(tag)",
+              "html_url": "https://cnb.cool/xxooioo/MiFiBar/-/releases/tag/\(tag)",
+              "zip_url": "\(zipURL)",
+              "sha256": "\(sha)",
+              "size": \(size)
+            }
+            """
+        }
+
+        let stableZipURL = "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/MiFiBar-macOS-universal.zip"
+        let previewZipURL = "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/MiFiBar-macOS-universal-preview.zip"
+
+        let transport = MutableCnbTransport()
+        transport.stableManifest = (200, manifestJSON(tag: "v1.1.3", prerelease: false, zipURL: stableZipURL, sha: shaV115, size: zipV115.count))
+        transport.previewManifest = (200, manifestJSON(tag: "v1.1.5", prerelease: true, zipURL: previewZipURL, sha: shaV115, size: zipV115.count))
+        transport.previewZipBytes = zipV115
+        transport.stableZipBytes = zipV115
+
+        let verifier = RecordingVerifier()
+        let env = MockInstallEnv()
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_800_000_000))
+        let updater = AppUpdater(
+            sources: AppUpdater.defaultSources,
+            transport: transport,
+            verifier: verifier,
+            environment: env
+        )
+
+        let suiteName = "com.mifibar.tests.staleupdate.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suiteName)!
+        defer { defs.removePersistentDomain(forName: suiteName) }
+
+        let vm = MiFiViewModel(
+            defaults: defs,
+            credentials: InMemoryCredentialStore(),
+            routerClient: RouterClient(transport: MockTransport(), credentials: InMemoryCredentialStore()),
+            ledgerStore: TrafficLedgerStore(defaults: defs, storageKey: "ledger"),
+            routeMonitor: GatewayRouteMonitor(routerIPsOverride: { [] }, reachableOverride: { _ in false }),
+            appUpdater: updater,
+            nowProvider: { clock.get() }
+        )
+
+        // 1. Auto-check discovers preview v1.1.5 while user leaves it uninstalled.
+        vm.setIncludePrereleaseUpdates(true)
+        vm.setAutoCheckUpdates(true)
+        try await waitUntil {
+            if case .available(let rel) = vm.updateState { return rel.version == "1.1.5" }
+            return false
+        }
+        guard case .available(let cachedV115) = vm.updateState else {
+            Issue.record("Expected .available(v1.1.5), got \(vm.updateState)")
+            return
+        }
+
+        // 2. Developer publishes v1.1.6 overwriting the same mutable CNB preview URL & manifest.
+        //    Clicking `installAvailableUpdate()` refreshes manifest first and installs v1.1.6 in 1 download!
+        transport.lock.withLock {
+            transport.previewManifest = (200, manifestJSON(tag: "v1.1.6", prerelease: true, zipURL: previewZipURL, sha: shaV116, size: zipV116.count))
+            transport.previewZipBytes = zipV116
+            transport.downloadRequests.removeAll()
+        }
+        await vm.installAvailableUpdate()
+        #expect(verifier.lock.withLock { verifier.verifiedVersions } == ["1.1.6"])
+        #expect(transport.lock.withLock { transport.downloadRequests.count } == 1)
+        #expect(env.lock.withLock { env.installCount } == 1)
+        #expect(env.lock.withLock { env.terminateCount } == 1)
+
+        // 3. Direct `AppUpdater.downloadVerifyAndInstall` with stale v1.1.5 while CNB already swapped to v1.1.6
+        //    (simulates mid-download replacement race): attempt 0 hits sizeMismatch -> refreshes -> retries & installs v1.1.6!
+        var seenStageVersions: [String] = []
+        transport.lock.withLock { transport.downloadRequests.removeAll() }
+        try await updater.downloadVerifyAndInstall(
+            release: cachedV115,
+            includePrerelease: true,
+            onStageChange: { stage in
+                switch stage {
+                case .downloading(let rel, _), .verifying(let rel), .installing(let rel):
+                    seenStageVersions.append(rel.version)
+                default:
+                    break
+                }
+            }
+        )
+        #expect(seenStageVersions.contains("1.1.5"))
+        #expect(seenStageVersions.contains("1.1.6"))
+        #expect(verifier.lock.withLock { verifier.verifiedVersions.last } == "1.1.6")
+        #expect(transport.lock.withLock { transport.downloadRequests.count } == 2)
+
+        // 3b. Paired negative check: if feed metadata is UNCHANGED while bytes are tampered, MUST still fail checksumMismatch!
+        let tamperedBytes = Data("CORRUPTED-SAME-LENGTH-AS-V116-XXXXX".utf8)
+        #expect(tamperedBytes.count == zipV116.count)
+        transport.lock.withLock {
+            transport.previewZipBytes = tamperedBytes
+            transport.downloadRequests.removeAll()
+        }
+        let freshV116 = try await updater.checkForUpdates(includePrerelease: true)!
+        do {
+            try await updater.downloadVerifyAndInstall(
+                release: freshV116,
+                includePrerelease: true,
+                onStageChange: { _ in }
+            )
+            Issue.record("Expected checksumMismatch when feed is unchanged and payload is tampered")
+        } catch AppUpdateError.checksumMismatch {
+            #expect(transport.lock.withLock { transport.downloadRequests.count } == 1)
+        }
+
+        // 4. Preview-to-stable promotion (CNB deletes `-preview.zip` -> 404, points both manifests to stable `.zip`):
+        //    even if a fresh VM holds stale `.failed(..., fallbackRelease: v1.1.6 preview)`,
+        //    24h auto-check refreshes it to stable v1.1.7, and `installAvailableUpdate()` succeeds cleanly!
+        let suiteName2 = "com.mifibar.tests.staleupdate2.\(UUID().uuidString)"
+        let defs2 = UserDefaults(suiteName: suiteName2)!
+        defer { defs2.removePersistentDomain(forName: suiteName2) }
+        let vm2 = MiFiViewModel(
+            defaults: defs2,
+            credentials: InMemoryCredentialStore(),
+            routerClient: RouterClient(transport: MockTransport(), credentials: InMemoryCredentialStore()),
+            ledgerStore: TrafficLedgerStore(defaults: defs2, storageKey: "ledger"),
+            routeMonitor: GatewayRouteMonitor(routerIPsOverride: { [] }, reachableOverride: { _ in false }),
+            appUpdater: updater,
+            nowProvider: { clock.get() }
+        )
+        vm2.setIncludePrereleaseUpdates(true)
+        vm2.setAutoCheckUpdates(true)
+        transport.lock.withLock {
+            transport.previewZipBytes = zipV116
+        }
+        await vm2.checkForUpdates()
+        guard case .available(let preV116) = vm2.updateState else {
+            Issue.record("Expected .available(v1.1.6), got \(vm2.updateState)")
+            return
+        }
+        #expect(preV116.isPrerelease == true)
+
+        // Simulate earlier failed install (read-only) leaving `.failed(..., fallbackRelease: v1.1.6 preview)`
+        env.lock.withLock { env.writable = false }
+        await vm2.installAvailableUpdate()
+        guard case .failed(_, let fb116) = vm2.updateState, fb116?.version == "1.1.6" else {
+            Issue.record("Expected .failed with fallback v1.1.6, got \(vm2.updateState)")
+            return
+        }
+
+        // Server promotes v1.1.7 stable and removes `-preview.zip` (404)
+        transport.lock.withLock {
+            transport.previewZipBytes = nil
+            transport.stableZipBytes = zipV117
+            let stable117 = manifestJSON(tag: "v1.1.7", prerelease: false, zipURL: stableZipURL, sha: shaV117, size: zipV117.count)
+            transport.stableManifest = (200, stable117)
+            transport.previewManifest = (200, stable117)
+        }
+
+        // After >= 24h, silent auto-check is NO LONGER blocked by `.failed(_, .some)` / `.available` and promotes to v1.1.7!
+        clock.advance(MiFiViewModel.autoUpdateCheckInterval + 30)
+        vm2.popoverDidOpen()
+        try await waitUntil {
+            if case .available(let rel) = vm2.updateState {
+                return rel.version == "1.1.7" && !rel.isPrerelease && !vm2.isAutoUpdateCheckInFlight
+            }
+            return false
+        }
+        vm2.popoverDidClose()
+
+        // Same-version `.failed(..., v1.1.7)` is preserved if remote v1.1.7 did not change on next 24h tick
+        await vm2.installAvailableUpdate() // still read-only -> `.failed(bundleNotWritable, v1.1.7)`
+        clock.advance(MiFiViewModel.autoUpdateCheckInterval + 30)
+        let reqsBefore = transport.lock.withLock { transport.manifestRequests }
+        vm2.popoverDidOpen()
+        try await waitUntil {
+            transport.lock.withLock { transport.manifestRequests } > reqsBefore && !vm2.isAutoUpdateCheckInFlight
+        }
+        vm2.popoverDidClose()
+        guard case .failed(_, let still117) = vm2.updateState, still117?.version == "1.1.7" else {
+            Issue.record("Expected unchanged .failed(v1.1.7) to remain intact, got \(vm2.updateState)")
+            return
+        }
+
+        // Once writable again, clicking install succeeds cleanly on v1.1.7 stable!
+        env.lock.withLock { env.writable = true }
+        await vm2.installAvailableUpdate()
+        #expect(verifier.lock.withLock { verifier.verifiedVersions.last } == "1.1.7")
+        vm2.setAutoCheckUpdates(false)
+
+        // 5. GitHub `fetchRelease(matchingVersion:includePrerelease: true)` matches a tag promoted to stable (`prerelease: false`)
+        transport.lock.withLock {
+            transport.githubListJSON = (200, """
+            [
+              {
+                "tag_name": "v1.1.5",
+                "body": "Promoted stable",
+                "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/v1.1.5",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                  {
+                    "name": "MiFiBar-macOS-universal.zip",
+                    "size": \(zipV115.count),
+                    "digest": "sha256:\(shaV115)",
+                    "browser_download_url": "https://github.com/xxooioo/MiFiBar/releases/download/v1.1.5/MiFiBar-macOS-universal.zip"
+                  }
+                ]
+              }
+            ]
+            """)
+        }
+        let gh = GitHubReleaseSource(owner: "xxooioo", repo: "MiFiBar", name: "GitHub")
+        let promotedMatch = try await gh.fetchRelease(matchingVersion: "1.1.5", using: transport, includePrerelease: true)
+        #expect(promotedMatch?.version == "1.1.5")
+        #expect(promotedMatch?.isPrerelease == false)
+
+        // 6. Lagging mirror helper never downgrades higher GitHub release, while CNB rollback to currentVersion becomes `.upToDate`
+        let ghHigher = AvailableRelease(
+            version: "1.1.8",
+            tagName: "v1.1.8",
+            releaseNotes: "",
+            htmlURL: URL(string: "https://github.com/xxooioo/MiFiBar/releases/tag/v1.1.8")!,
+            zipDownloadURLs: [URL(string: "https://github.com/xxooioo/MiFiBar/releases/download/v1.1.8/MiFiBar-macOS-universal.zip")!],
+            inlineSHA256Hex: shaV117
+        )
+        #expect(AppUpdater.shouldAdoptRefreshedRelease(freshV116, over: ghHigher) == false)
+        #expect(AppUpdater.hasMutableDownloadURL(ghHigher) == false)
+        #expect(AppUpdater.hasMutableDownloadURL(freshV116) == true)
+
+        let suiteName3 = "com.mifibar.tests.staleupdate3.\(UUID().uuidString)"
+        let defs3 = UserDefaults(suiteName: suiteName3)!
+        defer { defs3.removePersistentDomain(forName: suiteName3) }
+        let vm3 = MiFiViewModel(
+            defaults: defs3,
+            credentials: InMemoryCredentialStore(),
+            routerClient: RouterClient(transport: MockTransport(), credentials: InMemoryCredentialStore()),
+            ledgerStore: TrafficLedgerStore(defaults: defs3, storageKey: "ledger"),
+            routeMonitor: GatewayRouteMonitor(routerIPsOverride: { [] }, reachableOverride: { _ in false }),
+            appUpdater: updater,
+            nowProvider: { clock.get() }
+        )
+        await vm3.checkForUpdates()
+        transport.lock.withLock {
+            let rolledBack = manifestJSON(tag: "v1.1.3", prerelease: false, zipURL: stableZipURL, sha: shaV115, size: zipV115.count)
+            transport.stableManifest = (200, rolledBack)
+            transport.previewManifest = (200, rolledBack)
+        }
+        await vm3.installAvailableUpdate()
+        #expect(vm3.updateState == .upToDate(checkedVersion: "1.1.3"))
+
+        vm.setAutoCheckUpdates(false)
+    }
 }

@@ -314,15 +314,19 @@ public struct GitHubReleaseSource: UpdateFeedSource {
         for wire in list {
             let wireIsPre = (wire.prerelease == true)
             guard wire.draft != true,
-                  wireIsPre == includePrerelease,
+                  (includePrerelease || !wireIsPre),
                   let normalizedTag = Self.normalizeMacVersionTag(wire.tag_name),
                   let semver = SemanticVersion(normalizedTag),
                   semver == targetSemver else {
                 continue
             }
             if let candidate = try? Self.makeAvailableRelease(from: wire, semver: semver, isPrerelease: wireIsPre) {
-                matched = candidate
-                break
+                if !candidate.isPrerelease {
+                    return candidate
+                }
+                if matched == nil {
+                    matched = candidate
+                }
             }
         }
         return matched
@@ -572,7 +576,7 @@ public struct StaticManifestUpdateSource: UpdateFeedSource {
 public final class URLSessionUpdaterTransport: UpdaterHTTPTransport {
     private let userAgent: String
 
-    public init(appVersion: String = "1.1.6") {
+    public init(appVersion: String = "1.1.7") {
         self.userAgent = "MiFiBar/\(appVersion)"
     }
 
@@ -596,6 +600,7 @@ public final class URLSessionUpdaterTransport: UpdaterHTTPTransport {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         if let accept {
             req.setValue(accept, forHTTPHeaderField: "Accept")
         }
@@ -632,6 +637,7 @@ public final class URLSessionUpdaterTransport: UpdaterHTTPTransport {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
 
         let task = session.downloadTask(with: req)
         return try await withTaskCancellationHandler {
@@ -869,7 +875,7 @@ public struct SystemUpdateEnvironment: UpdateEnvironmentProviding {
     public static let expectedBundleID = "com.mifibar.app"
     public let fallbackVersion: String
 
-    public init(fallbackVersion: String = "1.1.6") {
+    public init(fallbackVersion: String = "1.1.7") {
         self.fallbackVersion = fallbackVersion
     }
 
@@ -1039,9 +1045,60 @@ public final class AppUpdater {
         return nil
     }
 
+    /// Determines whether a freshly fetched release should supersede an older cached release snapshot.
+    /// Always adopts equal-or-newer versions (newer release, preview->stable promotion, or re-uploaded asset),
+    /// and also adopts an older version when it shares the exact same mutable download URL (e.g. rollback on CNB `releases`).
+    nonisolated public static func shouldAdoptRefreshedRelease(
+        _ fresh: AvailableRelease,
+        over cached: AvailableRelease
+    ) -> Bool {
+        if let freshVer = SemanticVersion(fresh.version),
+           let cachedVer = SemanticVersion(cached.version),
+           freshVer >= cachedVer {
+            return true
+        }
+        return !fresh.zipDownloadURLs.isEmpty && fresh.zipDownloadURLs == cached.zipDownloadURLs
+    }
+
+    /// True when the release points to a mutable unversioned raw branch path (CNB `/-/git/raw/releases/...`)
+    /// whose binary is overwritten or deleted in place whenever a subsequent release ships.
+    nonisolated public static func hasMutableDownloadURL(_ release: AvailableRelease) -> Bool {
+        release.zipDownloadURLs.contains { url in
+            url.absoluteString.contains("/-/git/raw/releases/")
+        }
+    }
+
+    nonisolated private static func hasMateriallyDifferentPackage(
+        _ fresh: AvailableRelease,
+        from current: AvailableRelease
+    ) -> Bool {
+        fresh.version != current.version
+            || fresh.tagName != current.tagName
+            || fresh.inlineSHA256Hex != current.inlineSHA256Hex
+            || fresh.expectedSize != current.expectedSize
+            || fresh.zipDownloadURLs != current.zipDownloadURLs
+            || fresh.sha256DownloadURLs != current.sha256DownloadURLs
+            || fresh.isPrerelease != current.isPrerelease
+    }
+
+    nonisolated private static func isLikelyStalePackageError(_ error: Error) -> Bool {
+        guard let updErr = error as? AppUpdateError else { return false }
+        switch updErr {
+        case .sizeMismatch, .checksumMismatch, .invalidAppBundle, .missingDownloadAsset:
+            return true
+        case .networkFailed(let detail):
+            return detail.contains("HTTP 404") || detail.contains("HTTP 410")
+        default:
+            return false
+        }
+    }
+
     /// Downloads, verifies SHA-256 + bundle signature, spawns the atomic swap helper, and terminates current app.
+    /// If the remote package was replaced mid-flight (size/SHA/version mismatch or 404), refreshes the feed once
+    /// and retries only when the feed reports materially updated release metadata.
     public func downloadVerifyAndInstall(
         release: AvailableRelease,
+        includePrerelease: Bool? = nil,
         canProceedBeforeTerminate: (@MainActor () -> Bool)? = nil,
         onStageChange: @escaping @MainActor (AppUpdateState) -> Void
     ) async throws {
@@ -1049,6 +1106,43 @@ public final class AppUpdater {
             throw AppUpdateError.bundleNotWritable
         }
 
+        let effectiveIncludePrerelease = includePrerelease ?? release.isPrerelease
+        var activeRelease = release
+        var didRefreshAfterStaleError = false
+
+        while true {
+            do {
+                try await performDownloadVerifyAndInstall(
+                    release: activeRelease,
+                    canProceedBeforeTerminate: canProceedBeforeTerminate,
+                    onStageChange: onStageChange
+                )
+                return
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                guard !didRefreshAfterStaleError,
+                      Self.isLikelyStalePackageError(error) else {
+                    throw error
+                }
+                didRefreshAfterStaleError = true
+                if let refreshed = try? await checkForUpdates(includePrerelease: effectiveIncludePrerelease),
+                   (effectiveIncludePrerelease || !refreshed.isPrerelease),
+                   Self.shouldAdoptRefreshedRelease(refreshed, over: activeRelease),
+                   Self.hasMateriallyDifferentPackage(refreshed, from: activeRelease) {
+                    activeRelease = refreshed
+                    continue
+                }
+                throw error
+            }
+        }
+    }
+
+    private func performDownloadVerifyAndInstall(
+        release: AvailableRelease,
+        canProceedBeforeTerminate: (@MainActor () -> Bool)?,
+        onStageChange: @escaping @MainActor (AppUpdateState) -> Void
+    ) async throws {
         let fm = FileManager.default
         let stagingDir = fm.temporaryDirectory.appendingPathComponent(
             "mifibar-update-\(UUID().uuidString)",

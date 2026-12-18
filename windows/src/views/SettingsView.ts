@@ -153,11 +153,14 @@ function renderUpdateCard(state: AppViewStateDto): string {
     topHtml = `
       <div style="display:flex;flex-direction:column;gap:8px">
         <div class="card-header-row">
-          <div style="display:flex;align-items:center;gap:6px">
-            <span class="tabular" style="font-size:12px;font-weight:600;color:var(--accent)">发现新版本 v${escapeHtml(rel.version)}</span>
+          <div style="display:flex;align-items:center;gap:6px;min-width:0">
+            <span class="tabular" style="font-size:12px;font-weight:600;color:var(--accent);white-space:nowrap">发现新版本 v${escapeHtml(rel.version)}</span>
             ${rel.isPrerelease ? '<span class="preview-pill">预览版</span>' : ""}
           </div>
-          <button type="button" class="link-btn" data-action="open-release-page" data-url="${escapeHtml(rel.htmlUrl)}" style="font-size:11px">发布页 ›</button>
+          <div style="display:flex;align-items:center;gap:2px;flex-shrink:0">
+            <button type="button" class="link-btn" data-action="check-updates" style="font-size:11px;white-space:nowrap">重新检查</button>
+            <button type="button" class="link-btn" data-action="open-release-page" data-url="${escapeHtml(rel.htmlUrl)}" style="font-size:11px;white-space:nowrap">发布页 ›</button>
+          </div>
         </div>
         ${
           notesText
@@ -219,14 +222,13 @@ function renderUpdateCard(state: AppViewStateDto): string {
           ${up.release ? `<span class="tabular" style="font-size:11px;color:var(--muted)">目标 v${escapeHtml(up.release.version)}</span>` : ""}
         </div>
         <div class="inline-banner warn">${escapeHtml(up.message || "检查更新失败")}</div>
-        <div style="display:flex;gap:8px;justify-content:flex-start">
+        <div style="display:flex;gap:8px;justify-content:flex-start;flex-wrap:wrap">
           ${
             canRetryInPlace
               ? `<button type="button" class="btn btn-primary" data-action="install-update" style="padding:4px 10px;font-size:11.5px" ${state.isWriteBusy ? "disabled" : ""}>重试更新</button>`
-              : !hasRel
-                ? `<button type="button" class="btn btn-card" data-action="check-updates" style="padding:4px 10px;font-size:11.5px;font-weight:400">重试检查</button>`
-                : ""
+              : ""
           }
+          <button type="button" class="btn btn-card" data-action="check-updates" style="padding:4px 10px;font-size:11.5px;font-weight:${hasRel ? "400" : "500"}">${hasRel ? "重新检查" : "重试检查"}</button>
           <button type="button" class="btn btn-card" data-action="open-release-page" data-url="${escapeHtml(relUrl)}" style="padding:4px 10px;font-size:11.5px;font-weight:400">浏览器下载</button>
         </div>
       </div>

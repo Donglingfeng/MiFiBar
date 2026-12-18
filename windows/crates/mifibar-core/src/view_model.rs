@@ -4779,20 +4779,13 @@ impl MiFiViewModel {
             }
             match g.update_state {
                 AppUpdateState::Checking
-                | AppUpdateState::Available(_)
                 | AppUpdateState::Downloading { .. }
                 | AppUpdateState::Verifying(_)
-                | AppUpdateState::Installing(_)
-                | AppUpdateState::Failed {
-                    fallback_release: Some(_),
-                    ..
-                } => return,
+                | AppUpdateState::Installing(_) => return,
                 AppUpdateState::Idle
                 | AppUpdateState::UpToDate { .. }
-                | AppUpdateState::Failed {
-                    fallback_release: None,
-                    ..
-                } => {}
+                | AppUpdateState::Available(_)
+                | AppUpdateState::Failed { .. } => {}
             }
             if g.has_completed_launch_update_check
                 && last_checked > 0.0
@@ -4833,10 +4826,52 @@ impl MiFiViewModel {
                         g.has_completed_launch_update_check = true;
                         g.last_silent_update_failure_at = None;
                         persist_ts = true;
-                        if let Some(rel) = candidate {
-                            if g.include_prerelease_updates || !rel.is_prerelease {
-                                g.update_state = AppUpdateState::Available(rel);
+                        let allow_pre = g.include_prerelease_updates;
+                        let current_state = g.update_state.clone();
+                        match current_state {
+                            AppUpdateState::Checking
+                            | AppUpdateState::Downloading { .. }
+                            | AppUpdateState::Verifying(_)
+                            | AppUpdateState::Installing(_) => {}
+                            AppUpdateState::Idle
+                            | AppUpdateState::UpToDate { .. }
+                            | AppUpdateState::Failed {
+                                fallback_release: None,
+                                ..
+                            } => {
+                                if let Some(rel) =
+                                    candidate.filter(|r| allow_pre || !r.is_prerelease)
+                                {
+                                    g.update_state = AppUpdateState::Available(rel);
+                                }
                             }
+                            AppUpdateState::Available(existing) => match candidate {
+                                Some(rel) if allow_pre || !rel.is_prerelease => {
+                                    if AppUpdater::should_adopt_refreshed_release(&rel, &existing) {
+                                        g.update_state = AppUpdateState::Available(rel);
+                                    }
+                                }
+                                None if AppUpdater::has_mutable_download_url(&existing) => {
+                                    g.update_state = AppUpdateState::Idle;
+                                }
+                                _ => {}
+                            },
+                            AppUpdateState::Failed {
+                                fallback_release: Some(existing),
+                                ..
+                            } => match candidate {
+                                Some(rel) if allow_pre || !rel.is_prerelease => {
+                                    if AppUpdater::should_adopt_refreshed_release(&rel, &existing)
+                                        && rel != existing
+                                    {
+                                        g.update_state = AppUpdateState::Available(rel);
+                                    }
+                                }
+                                None if AppUpdater::has_mutable_download_url(&existing) => {
+                                    g.update_state = AppUpdateState::Idle;
+                                }
+                                _ => {}
+                            },
                         }
                     }
                     Err(AppUpdateError::Cancelled) => {}
@@ -4985,8 +5020,11 @@ impl MiFiViewModel {
             return;
         }
 
-        let (uid, action_gen) = {
+        let (uid, action_gen, include_pre) = {
             let mut g = self.inner.state.lock().unwrap();
+            if let Some((_, ah)) = g.auto_update_check_abort.take() {
+                ah.abort();
+            }
             if let Some((_, ah)) = g.update_action_abort.take() {
                 ah.abort();
             }
@@ -4996,50 +5034,167 @@ impl MiFiViewModel {
                 release: target_release.clone(),
                 progress: 0.0,
             };
-            (Self::alloc_id(&mut g), action_gen)
+            (Self::alloc_id(&mut g), action_gen, g.include_prerelease_updates)
         };
         self.notify_changed();
 
         let updater = self.inner.app_updater.clone();
         let vm = self.clone();
-        let rel_clone = target_release.clone();
+        let active_release = Arc::new(Mutex::new(target_release));
         let handle = tokio::spawn(async move {
+            // Re-fetch latest manifest before downloading so stale cached releases
+            // (especially CNB's mutable unversioned package URLs) seamlessly upgrade.
+            match updater.check_for_updates(include_pre).await {
+                Ok(refreshed) => {
+                    let now_unix = vm
+                        .now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs_f64();
+                    let mut should_notify_refresh = false;
+                    let mut became_up_to_date = false;
+                    let current_cached = active_release.lock().unwrap().clone();
+                    let mut replacement_release: Option<AvailableRelease> = None;
+                    {
+                        let mut g = vm.inner.state.lock().unwrap();
+                        if g.update_action_generation != action_gen {
+                            if g.update_action_abort.as_ref().map(|(id, _)| *id) == Some(uid) {
+                                g.update_action_abort = None;
+                            }
+                            return;
+                        }
+                        g.has_completed_launch_update_check = true;
+                        g.last_silent_update_failure_at = None;
+                        let allow_pre = g.include_prerelease_updates;
+                        match refreshed {
+                            Some(fresh)
+                                if (allow_pre || !fresh.is_prerelease)
+                                    && AppUpdater::should_adopt_refreshed_release(
+                                        &fresh,
+                                        &current_cached,
+                                    ) =>
+                            {
+                                replacement_release = Some(fresh.clone());
+                                g.update_state = AppUpdateState::Downloading {
+                                    release: fresh,
+                                    progress: 0.0,
+                                };
+                                should_notify_refresh = true;
+                            }
+                            None if AppUpdater::has_mutable_download_url(&current_cached) => {
+                                if g.update_action_abort.as_ref().map(|(id, _)| *id) == Some(uid) {
+                                    g.update_action_abort = None;
+                                }
+                                g.update_state = AppUpdateState::UpToDate {
+                                    checked_version: updater.current_version().to_string(),
+                                };
+                                became_up_to_date = true;
+                                should_notify_refresh = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(fresh) = replacement_release {
+                        *active_release.lock().unwrap() = fresh;
+                    }
+                    vm.inner
+                        .prefs
+                        .set_f64(pref_keys::LAST_UPDATE_CHECK_TIMESTAMP, now_unix);
+                    if should_notify_refresh {
+                        vm.notify_changed();
+                    }
+                    if became_up_to_date {
+                        return;
+                    }
+                }
+                Err(AppUpdateError::Cancelled) => {
+                    let fallback = active_release.lock().unwrap().clone();
+                    let should_notify = {
+                        let mut g = vm.inner.state.lock().unwrap();
+                        if g.update_action_abort.as_ref().map(|(id, _)| *id) == Some(uid) {
+                            g.update_action_abort = None;
+                        }
+                        if g.update_action_generation == action_gen {
+                            g.update_state = AppUpdateState::Available(fallback);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_notify {
+                        vm.notify_changed();
+                    }
+                    return;
+                }
+                Err(_) => {
+                    // Metadata endpoint transiently failed; still attempt installing `active_release`
+                    // (integrity remains enforced by mandatory SHA-256 + package verification).
+                }
+            }
+
+            let effective_include_pre = {
+                let g = vm.inner.state.lock().unwrap();
+                if g.update_action_generation != action_gen {
+                    return;
+                }
+                g.include_prerelease_updates
+            };
+            let release_to_install = active_release.lock().unwrap().clone();
+
             let vm_guard = vm.clone();
             let can_proceed = move || {
                 let g = vm_guard.inner.state.lock().unwrap();
                 g.update_action_generation == action_gen && !g.is_write_busy
             };
             let vm_stage = vm.clone();
-            let last_prog = Arc::new(Mutex::new((-1.0f64, Instant::now())));
+            let active_release_cb = active_release.clone();
+            let last_prog = Arc::new(Mutex::new((String::new(), -1.0f64, Instant::now())));
             let res = updater
-                .download_verify_and_install_with_guard(
-                    &rel_clone,
+                .download_verify_and_install_with_options(
+                    &release_to_install,
+                    effective_include_pre,
                     Some(&can_proceed),
                     &move |stage| {
-                        if let AppUpdateState::Downloading { progress, .. } = &stage {
+                        if let AppUpdateState::Downloading { release, progress } = &stage {
                             let mut lp = last_prog.lock().unwrap();
                             let now = Instant::now();
-                            let should_emit = lp.0 < 0.0
+                            let should_emit = lp.1 < 0.0
+                                || lp.0 != release.version
                                 || *progress >= 1.0
-                                || (*progress - lp.0).abs() >= 0.01
-                                || now.duration_since(lp.1) >= Duration::from_millis(80);
+                                || (*progress - lp.1).abs() >= 0.01
+                                || now.duration_since(lp.2) >= Duration::from_millis(80);
                             if !should_emit {
                                 return;
                             }
-                            *lp = (*progress, now);
+                            *lp = (release.version.clone(), *progress, now);
                         }
-                        {
+                        let stage_release = match &stage {
+                            AppUpdateState::Downloading { release, .. }
+                            | AppUpdateState::Verifying(release)
+                            | AppUpdateState::Installing(release) => Some(release.clone()),
+                            _ => None,
+                        };
+                        let accepted = {
                             let mut g = vm_stage.inner.state.lock().unwrap();
                             if g.update_action_generation != action_gen {
-                                return;
+                                false
+                            } else {
+                                g.update_state = stage;
+                                true
                             }
-                            g.update_state = stage;
+                        };
+                        if !accepted {
+                            return;
+                        }
+                        if let Some(rel) = stage_release {
+                            *active_release_cb.lock().unwrap() = rel;
                         }
                         vm_stage.notify_changed();
                     },
                 )
                 .await;
 
+            let final_release = active_release.lock().unwrap().clone();
             let should_notify = {
                 let mut g = vm.inner.state.lock().unwrap();
                 if g.update_action_abort.as_ref().map(|(id, _)| *id) == Some(uid) {
@@ -5051,12 +5206,12 @@ impl MiFiViewModel {
                     match res {
                         Ok(()) => {}
                         Err(AppUpdateError::Cancelled) => {
-                            g.update_state = AppUpdateState::Available(rel_clone);
+                            g.update_state = AppUpdateState::Available(final_release);
                         }
                         Err(err) => {
                             g.update_state = AppUpdateState::Failed {
                                 message: err.to_string(),
-                                fallback_release: Some(rel_clone),
+                                fallback_release: Some(final_release),
                             };
                         }
                     }

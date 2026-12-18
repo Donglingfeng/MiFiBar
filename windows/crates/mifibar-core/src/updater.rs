@@ -660,7 +660,7 @@ impl UpdateFeedSource for GitHubReleaseSource {
         &self,
         transport: &dyn UpdaterHttpTransport,
         version: &str,
-        is_prerelease: bool,
+        include_prerelease: bool,
     ) -> Result<Option<AvailableRelease>, AppUpdateError> {
         let Some(target_ver) = SemanticVersion::parse(version) else {
             return Ok(None);
@@ -673,12 +673,13 @@ impl UpdateFeedSource for GitHubReleaseSource {
         }
         let list: Vec<WireRelease> = serde_json::from_slice(&resp.body)
             .map_err(|_| AppUpdateError::InvalidReleasePayload)?;
+        let mut matched: Option<AvailableRelease> = None;
         for wire in list {
             if wire.draft == Some(true) {
                 continue;
             }
             let wire_pre = wire.prerelease == Some(true);
-            if wire_pre != is_prerelease {
+            if !include_prerelease && wire_pre {
                 continue;
             }
             let Some(semver) = Self::parse_tag_for_platform(&wire.tag_name, self.platform) else {
@@ -688,10 +689,15 @@ impl UpdateFeedSource for GitHubReleaseSource {
                 continue;
             }
             if let Ok(rel) = self.make_available_release(wire, semver, wire_pre) {
-                return Ok(Some(rel));
+                if !rel.is_prerelease {
+                    return Ok(Some(rel));
+                }
+                if matched.is_none() {
+                    matched = Some(rel);
+                }
             }
         }
-        Ok(None)
+        Ok(matched)
     }
 }
 
@@ -864,7 +870,10 @@ impl UpdaterHttpTransport for ReqwestUpdaterHttpTransport {
         url: &str,
         accept: Option<&str>,
     ) -> Result<UpdaterHttpResponse, AppUpdateError> {
-        let mut req = self.meta_client.get(url);
+        let mut req = self
+            .meta_client
+            .get(url)
+            .header(reqwest::header::CACHE_CONTROL, "no-cache");
         if let Some(acc) = accept {
             req = req.header("Accept", acc);
         }
@@ -890,7 +899,13 @@ impl UpdaterHttpTransport for ReqwestUpdaterHttpTransport {
     ) -> Result<u16, AppUpdateError> {
         use tokio::io::AsyncWriteExt;
 
-        let mut resp = self.download_client.get(url).send().await.map_err(|_| {
+        let mut resp = self
+            .download_client
+            .get(url)
+            .header(reqwest::header::CACHE_CONTROL, "no-cache")
+            .send()
+            .await
+            .map_err(|_| {
             AppUpdateError::NetworkFailed(
                 "下载安装包中断或超时，请重试或改用浏览器下载".to_string(),
             )
@@ -1156,13 +1171,73 @@ impl AppUpdater {
         Ok(None)
     }
 
+    /// Determines whether a freshly fetched release should supersede an older cached release snapshot.
+    /// Always adopts equal-or-newer versions (newer release, preview->stable promotion, or re-uploaded asset),
+    /// and also adopts an older version when it shares the exact same mutable download URL (e.g. rollback on CNB `releases`).
+    pub fn should_adopt_refreshed_release(
+        fresh: &AvailableRelease,
+        cached: &AvailableRelease,
+    ) -> bool {
+        if matches!(
+            (
+                SemanticVersion::parse(&fresh.version),
+                SemanticVersion::parse(&cached.version),
+            ),
+            (Some(fresh_ver), Some(cached_ver)) if fresh_ver >= cached_ver
+        ) {
+            return true;
+        }
+        !fresh.download_urls.is_empty() && fresh.download_urls == cached.download_urls
+    }
+
+    /// True when the release points to a mutable unversioned raw branch path (CNB `/-/git/raw/releases/...`)
+    /// whose binary is overwritten or deleted in place whenever a subsequent release ships.
+    pub fn has_mutable_download_url(release: &AvailableRelease) -> bool {
+        release
+            .download_urls
+            .iter()
+            .any(|u| u.contains("/-/git/raw/releases/"))
+    }
+
+    fn has_materially_different_package(
+        fresh: &AvailableRelease,
+        current: &AvailableRelease,
+    ) -> bool {
+        fresh.version != current.version
+            || fresh.tag_name != current.tag_name
+            || fresh.inline_sha256_hex != current.inline_sha256_hex
+            || fresh.expected_size != current.expected_size
+            || fresh.download_urls != current.download_urls
+            || fresh.sha256_download_urls != current.sha256_download_urls
+            || fresh.is_prerelease != current.is_prerelease
+    }
+
+    fn is_likely_stale_package_error(err: &AppUpdateError) -> bool {
+        match err {
+            AppUpdateError::SizeMismatch { .. }
+            | AppUpdateError::ChecksumMismatch
+            | AppUpdateError::InvalidAppBundle(_)
+            | AppUpdateError::MissingDownloadAsset
+            | AppUpdateError::MissingDownloadAssetAtVersion(_) => true,
+            AppUpdateError::NetworkFailed(detail) => {
+                detail.contains("HTTP 404") || detail.contains("HTTP 410")
+            }
+            _ => false,
+        }
+    }
+
     pub async fn download_verify_and_install(
         &self,
         release: &AvailableRelease,
         on_stage_change: &(dyn Fn(AppUpdateState) + Send + Sync),
     ) -> Result<(), AppUpdateError> {
-        self.download_verify_and_install_with_guard(release, None, on_stage_change)
-            .await
+        self.download_verify_and_install_with_options(
+            release,
+            release.is_prerelease,
+            None,
+            on_stage_change,
+        )
+        .await
     }
 
     pub async fn download_verify_and_install_with_guard(
@@ -1171,10 +1246,68 @@ impl AppUpdater {
         can_proceed_before_terminate: Option<&(dyn Fn() -> bool + Send + Sync)>,
         on_stage_change: &(dyn Fn(AppUpdateState) + Send + Sync),
     ) -> Result<(), AppUpdateError> {
+        self.download_verify_and_install_with_options(
+            release,
+            release.is_prerelease,
+            can_proceed_before_terminate,
+            on_stage_change,
+        )
+        .await
+    }
+
+    pub async fn download_verify_and_install_with_options(
+        &self,
+        release: &AvailableRelease,
+        include_prerelease: bool,
+        can_proceed_before_terminate: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        on_stage_change: &(dyn Fn(AppUpdateState) + Send + Sync),
+    ) -> Result<(), AppUpdateError> {
         if !self.environment.can_update_in_place() {
             return Err(AppUpdateError::BundleNotWritable);
         }
 
+        let mut active_release = release.clone();
+        let mut did_refresh_after_stale_error = false;
+
+        loop {
+            match self
+                .perform_download_verify_and_install(
+                    &active_release,
+                    can_proceed_before_terminate,
+                    on_stage_change,
+                )
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(AppUpdateError::Cancelled) => return Err(AppUpdateError::Cancelled),
+                Err(err) => {
+                    if did_refresh_after_stale_error
+                        || !Self::is_likely_stale_package_error(&err)
+                    {
+                        return Err(err);
+                    }
+                    did_refresh_after_stale_error = true;
+                    if let Ok(Some(refreshed)) = self.check_for_updates(include_prerelease).await {
+                        let can_switch = (include_prerelease || !refreshed.is_prerelease)
+                            && Self::should_adopt_refreshed_release(&refreshed, &active_release)
+                            && Self::has_materially_different_package(&refreshed, &active_release);
+                        if can_switch {
+                            active_release = refreshed;
+                            continue;
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    async fn perform_download_verify_and_install(
+        &self,
+        release: &AvailableRelease,
+        can_proceed_before_terminate: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        on_stage_change: &(dyn Fn(AppUpdateState) + Send + Sync),
+    ) -> Result<(), AppUpdateError> {
         let staging_dir = std::env::temp_dir().join(format!("mifibar-update-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&staging_dir).map_err(|_| AppUpdateError::UnpackFailed)?;
 
