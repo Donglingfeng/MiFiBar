@@ -9,7 +9,7 @@ use crate::models::{
 };
 use crate::parser::{ParsedOverviewResult, RawStationEntry, TelemetryParser};
 use crate::router_client::{CredentialStoring, RouterClient, RouterClientError};
-use crate::updater::{AppUpdateError, AppUpdateState, AppUpdater};
+use crate::updater::{AppUpdateError, AppUpdateState, AppUpdater, AvailableRelease};
 use chrono::Duration as ChronoDuration;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
