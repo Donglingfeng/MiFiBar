@@ -592,9 +592,9 @@ impl TelemetryParser {
     /// ASR1903 5G RedCap (`F40` / `MU3650` / `U25S`) command list (`38` fields, `584` bytes).
     pub const F40_REDCAP_CMD_LIST: &'static str = "model_name,device_market_name,wa_inner_version,cr_version,dual_sim_support,imei,network_information,network_type,ppp_status,network_signalbar,network_provider_fullname,wan_active_band,Z5g_rsrp,Z5g_rsrq,Z5g_SINR,lte_rsrp,lte_rsrq,lte_snr,flux_realtime_rx_thrpt,flux_realtime_tx_thrpt,realtime_rx_thrpt,realtime_tx_thrpt,flux_monthly_rx_bytes,flux_monthly_tx_bytes,flux_monthly_time,monthly_rx_bytes,monthly_tx_bytes,monthly_time,sim_slot,sim_iccid,mc_modem_main_state,modem_main_state,sms_unread_num,cpu_temperature,battery_exist,battery_charging,battery_value,station_list";
 
-    /// F50 Pro Refresh (`MU3353` / `ufi/MU3353` `USE_NEW_NV` + `IS_SUPPORT_RED_ENCRYPT`) command list (`38` fields, `630` bytes <= 680 budget).
-    /// Queries `simcard_active_slot_temp_web`, `usim_esim_type`, `ThermSensorTemp_0`, `sms_dev_unread_num`, `sms_sim_unread_num`, `network_Z5g_CELLINFO_band`, `bandwidth`, `nr5g_nsa_bandwidth`, `network_lte_rsrp`, and `ppp_5g_*_qam`.
-    pub const MU3353_CMD_LIST: &'static str = "model_name,wa_inner_version,cr_version,hardware_version,network_type,ppp_status,mc_modem_main_state,network_signalbar,network_provider_fullname,simcard_active_slot_temp_web,usim_esim_type,sim_smart_switch_enabled,sim_iccid,ThermSensorTemp_0,flux_realtime_rx_thrpt,flux_realtime_tx_thrpt,flux_monthly_rx_bytes,flux_monthly_tx_bytes,flux_monthly_time,sms_unread_num,sms_dev_unread_num,sms_sim_unread_num,Z5g_rsrp,Z5g_rsrq,Z5g_SINR,network_Z5g_CELLINFO_band,network_Z5g_CELL_ID,nr_multi_ca_scell_info,bandwidth,nr5g_nsa_bandwidth,network_lte_rsrp,lte_rsrq,network_sinr,wan_active_band,ppp_qci,ppp_5g_dl_qam,ppp_5g_ul_qam,user_ip_addr";
+    /// F50 Pro Refresh (`MU3353` / `ufi/MU3353` `USE_NEW_NV` + `IS_SUPPORT_RED_ENCRYPT`) command list (`38` fields, `624` bytes <= 680 budget).
+    /// Queries `Operator`, `simcard_active_slot_temp_web`, `usim_esim_type`, `ThermSensorTemp_0`, `sms_dev_unread_num`, `sms_sim_unread_num`, `network_Z5g_CELLINFO_band`, `bandwidth`, `nr5g_nsa_bandwidth`, `network_lte_rsrp`, and `ppp_5g_*_qam`.
+    pub const MU3353_CMD_LIST: &'static str = "model_name,wa_inner_version,cr_version,hardware_version,network_type,ppp_status,mc_modem_main_state,network_signalbar,network_provider_fullname,Operator,simcard_active_slot_temp_web,usim_esim_type,sim_smart_switch_enabled,sim_iccid,ThermSensorTemp_0,flux_realtime_rx_thrpt,flux_realtime_tx_thrpt,flux_monthly_rx_bytes,flux_monthly_tx_bytes,flux_monthly_time,sms_dev_unread_num,sms_sim_unread_num,Z5g_rsrp,Z5g_rsrq,Z5g_SINR,network_Z5g_CELLINFO_band,network_Z5g_CELL_ID,nr_multi_ca_scell_info,bandwidth,nr5g_nsa_bandwidth,network_lte_rsrp,lte_rsrq,network_sinr,wan_active_band,ppp_qci,ppp_5g_dl_qam,ppp_5g_ul_qam,user_ip_addr";
 
     /// Diagnostic-only supplementary radio, traffic, and thermal fields (`34` fields, `<= 580` bytes).
     /// NEVER request top-level `nr_rsrp`, `nr_rsrq`, or `Nr_snr` here (old F50 signal-blanking guard).
@@ -1421,13 +1421,10 @@ impl TelemetryParser {
             });
         }
 
-        let carrier_primary = Self::clean_metric_token_str(wire.string("network_provider_fullname"));
-        let carrier_raw = if !carrier_primary.is_empty() {
-            carrier_primary
-        } else {
-            Self::clean_metric_token_str(wire.string("Operator"))
-        };
-        let carrier_name = Self::normalize_carrier_name(carrier_raw);
+        let carrier_name = Self::resolve_carrier_name(
+            wire.string("network_provider_fullname"),
+            wire.string("Operator"),
+        );
         let (is_connected, ppp_text) =
             Self::format_ppp_status(&wire.string("ppp_status").to_lowercase());
         let radio = Self::parse_radio_metrics(&wire, false);
@@ -2719,19 +2716,122 @@ impl TelemetryParser {
         band.to_string()
     }
 
-    /// Maps ZTE firmware carrier short codes (`CT` / `CTCC` / `CMCC` / `CUCC` / `CBN` as used by `MU3353` `util.js`)
+    /// Resolves the carrier display name from `network_provider_fullname` and `Operator`.
+    /// Maps known Chinese mainland carrier codes/names (including trailing radio-tech suffixes like `5G` / `4G LTE` / `5G-A`)
+    /// to standard Chinese names, falling back to `Operator` (matching `MU3353` `/js/util.js`) while leaving other/overseas carriers untouched.
+    fn resolve_carrier_name(provider: &str, operator_name: &str) -> String {
+        let provider_clean = Self::clean_metric_token_str(provider);
+        let operator_clean = Self::clean_metric_token_str(operator_name);
+        if let Some(mapped) = Self::map_known_chinese_carrier(provider_clean) {
+            return mapped.to_string();
+        }
+        if let Some(mapped) = Self::map_known_chinese_carrier(operator_clean) {
+            return mapped.to_string();
+        }
+        if !provider_clean.is_empty() {
+            return provider_clean.to_string();
+        }
+        if !operator_clean.is_empty() {
+            return operator_clean.to_string();
+        }
+        "未注册运营商".to_string()
+    }
+
+    /// Maps ZTE firmware carrier codes/names (`CT` / `CTCC` / `TELECOM` / `CMCC` / `MOBILE` / `CUCC` / `UNICOM` / `CBN` / `BROADNET` / PLMNs)
     /// to standard Chinese carrier display names while leaving other carriers untouched.
     fn normalize_carrier_name(raw: &str) -> String {
         let cleaned = Self::clean_metric_token_str(raw);
         if cleaned.is_empty() {
             return "未注册运营商".to_string();
         }
-        match cleaned.to_ascii_uppercase().as_str() {
-            "CT" | "CTCC" | "CHN-CT" | "CHINA TELECOM" => "中国电信".to_string(),
-            "CMCC" | "CM" | "CHN-CMCC" | "CHINA MOBILE" => "中国移动".to_string(),
-            "CUCC" | "CU" | "CHN-UNICOM" | "CHINA UNICOM" => "中国联通".to_string(),
-            "CBN" | "CHN-CBN" | "CHINA BROADNET" => "中国广电".to_string(),
-            _ => cleaned.to_string(),
+        Self::map_known_chinese_carrier(cleaned)
+            .unwrap_or(cleaned)
+            .to_string()
+    }
+
+    fn map_known_chinese_carrier(raw: &str) -> Option<&'static str> {
+        let cleaned = Self::clean_metric_token_str(raw);
+        if cleaned.is_empty() {
+            return None;
+        }
+
+        let upper = cleaned.to_ascii_uppercase();
+        let mut tokens: Vec<&str> = upper
+            .split(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '/' | '·'))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return None;
+        }
+
+        while !tokens.is_empty() {
+            if tokens.len() >= 2
+                && tokens[tokens.len() - 1] == "A"
+                && tokens[tokens.len() - 2].ends_with("5G")
+            {
+                if tokens[tokens.len() - 2] == "5G" {
+                    tokens.truncate(tokens.len() - 2);
+                } else {
+                    tokens.pop();
+                }
+            } else if matches!(
+                tokens.last().copied(),
+                Some(
+                    "5G" | "5G+"
+                        | "5GA"
+                        | "4G"
+                        | "4G+"
+                        | "3G"
+                        | "2G"
+                        | "LTE"
+                        | "LTE+"
+                        | "NR"
+                        | "SA"
+                        | "NSA"
+                        | "GSM"
+                        | "WCDMA"
+                        | "CDMA"
+                        | "VOLTE"
+                )
+            ) {
+                tokens.pop();
+            } else {
+                break;
+            }
+        }
+        if tokens.is_empty() {
+            return None;
+        }
+
+        let mut compact = tokens.concat();
+        const ATTACHED_RADIO_SUFFIXES: [&str; 7] = ["5GA", "5G+", "5G", "4G+", "4G", "3G", "2G"];
+        loop {
+            let mut stripped = false;
+            for suffix in ATTACHED_RADIO_SUFFIXES {
+                if compact.len() > suffix.len() && compact.ends_with(suffix) {
+                    compact.truncate(compact.len() - suffix.len());
+                    stripped = true;
+                    break;
+                }
+            }
+            if !stripped || compact.is_empty() {
+                break;
+            }
+        }
+
+        match compact.as_str() {
+            "CT" | "CTCC" | "CHNCT" | "CHNCTCC" | "CHNTELECOM" | "CHINATELECOM" | "TELECOM"
+            | "中国电信" | "中國電信" | "46003" | "46005" | "46011" | "46012" | "46059" => {
+                Some("中国电信")
+            }
+            "CM" | "CMCC" | "CHNCM" | "CHNCMCC" | "CHNMOBILE" | "CHINAMOBILE" | "MOBILE"
+            | "中国移动" | "中國移動" | "46000" | "46002" | "46004" | "46007" | "46008"
+            | "46013" => Some("中国移动"),
+            "CU" | "CUCC" | "CHNCU" | "CHNCUCC" | "CHNUNICOM" | "CHINAUNICOM" | "UNICOM"
+            | "中国联通" | "中國聯通" | "46001" | "46006" | "46009" => Some("中国联通"),
+            "CBN" | "CHNCBN" | "CHNBROADNET" | "CHINABROADNET" | "BROADNET" | "中国广电"
+            | "中國廣電" | "46015" => Some("中国广电"),
+            _ => None,
         }
     }
 

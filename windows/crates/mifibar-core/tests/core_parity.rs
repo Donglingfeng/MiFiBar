@@ -12926,3 +12926,129 @@ fn t63_parser_audit_fixes_cmd_budget_psim_lte_bw_collision_5427_alphanumeric_and
     assert!(!plain_fail);
     assert_eq!(plain_items[0].body, "吧");
 }
+
+// ============================================================================
+// 64. Full 4-carrier normalization (UNICOM/MOBILE/TELECOM/BROADNET/PLMN/5G
+//     suffixes) & MU3353 Operator query
+// ============================================================================
+#[test]
+fn t64_carrier_normalization_all_four_chinese_carriers_and_operator_fallback() {
+    // 1. Verify `MU3353_CMD_LIST` includes `Operator` within <=38 fields & <=680 bytes and leaves `OVERVIEW_CMD_LIST` untouched
+    let mu3353_fields: Vec<&str> = TelemetryParser::MU3353_CMD_LIST.split(',').collect();
+    let mu3353_field_set: HashSet<&str> = mu3353_fields.iter().copied().collect();
+    assert!(mu3353_fields.len() <= 38);
+    assert!(TelemetryParser::MU3353_CMD_LIST.len() <= 680);
+    assert!(mu3353_field_set.contains("Operator"));
+    assert!(mu3353_field_set.contains("network_provider_fullname"));
+    assert!(mu3353_field_set.contains("sms_dev_unread_num"));
+    assert!(mu3353_field_set.contains("sms_sim_unread_num"));
+    assert!(!mu3353_field_set.contains("nr_rsrp"));
+    assert!(!mu3353_field_set.contains("nr_rsrq"));
+    assert!(!mu3353_field_set.contains("Nr_snr"));
+    assert_eq!(TelemetryParser::OVERVIEW_CMD_LIST.split(',').count(), 37);
+    assert_eq!(TelemetryParser::OVERVIEW_CMD_LIST.len(), 556);
+
+    // 2. All 4 Chinese carriers (variants, radio-tech suffixes, PLMNs) + overseas non-corruption
+    let cases: [(&str, &str, &str); 58] = [
+        // China Unicom
+        ("UNICOM", "", "中国联通"),
+        ("unicom", "", "中国联通"),
+        ("UNICOM 5G", "", "中国联通"),
+        ("UNICOM-5G", "", "中国联通"),
+        ("UNICOM_4G", "", "中国联通"),
+        ("UNICOM5G", "", "中国联通"),
+        ("UNICOM 5G-A", "", "中国联通"),
+        ("UNICOM5G-A", "", "中国联通"),
+        ("UNICOM 5G SA", "", "中国联通"),
+        ("UNI-COM", "", "中国联通"),
+        ("CHINAUNICOM", "", "中国联通"),
+        ("CHINA UNICOM 4G LTE", "", "中国联通"),
+        ("CHN-CU", "", "中国联通"),
+        ("CHN-CUCC", "", "中国联通"),
+        ("CU-GSM", "", "中国联通"),
+        ("46001", "", "中国联通"),
+        ("460 06", "", "中国联通"),
+        ("中国联通 5G", "", "中国联通"),
+        // China Mobile
+        ("MOBILE", "", "中国移动"),
+        ("CMCC 5G", "", "中国移动"),
+        ("CMCC5G", "", "中国移动"),
+        ("CMCC 5G-A", "", "中国移动"),
+        ("CHINA MOBILE 5G", "", "中国移动"),
+        ("CHINAMOBILE", "", "中国移动"),
+        ("CHN-CM", "", "中国移动"),
+        ("CHN-CMCC", "", "中国移动"),
+        ("CHN-MOBILE", "", "中国移动"),
+        ("46000", "", "中国移动"),
+        ("460-02", "", "中国移动"),
+        ("中国移动5G", "", "中国移动"),
+        // China Telecom
+        ("TELECOM", "", "中国电信"),
+        ("TELECOM 5G", "", "中国电信"),
+        ("CT5G", "", "中国电信"),
+        ("CTCC 4G+", "", "中国电信"),
+        ("CHINATELECOM", "", "中国电信"),
+        ("CHN-CTCC", "", "中国电信"),
+        ("CT-VOLTE", "", "中国电信"),
+        ("46011", "", "中国电信"),
+        ("460 03", "", "中国电信"),
+        ("中国电信 5G-A", "", "中国电信"),
+        // China Broadnet
+        ("BROADNET", "", "中国广电"),
+        ("BROADNET 5G", "", "中国广电"),
+        ("CHINABROADNET", "", "中国广电"),
+        ("CBN 5G", "", "中国广电"),
+        ("CBN5G", "", "中国广电"),
+        ("CHN-CBN", "", "中国广电"),
+        ("46015", "", "中国广电"),
+        ("中国广电5G", "", "中国广电"),
+        // Operator fallback when network_provider_fullname is unknown or placeholder
+        ("UNKN-U", "CUCC", "中国联通"),
+        ("--", "CMCC", "中国移动"),
+        ("", "SoftBank", "SoftBank"),
+        ("--", "--", "未注册运营商"),
+        // Overseas / non-mainland carriers preserved verbatim (zero false positives)
+        ("T-Mobile 5G", "", "T-Mobile 5G"),
+        ("SoftBank 5G", "SoftBank", "SoftBank 5G"),
+        ("CMHK", "", "CMHK"),
+        ("China Mobile HK", "", "China Mobile HK"),
+        ("CUSA", "", "CUSA"),
+        ("5G-A", "", "5G-A"),
+    ];
+
+    for (provider, op, expected) in cases {
+        let json = format!(
+            r#"{{
+              "model_name": "MU3353",
+              "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+              "cr_version": "CR_CNMU3353V1.0.0B12",
+              "network_type": "LTE",
+              "ppp_status": "ipv4_ipv6_connected",
+              "mc_modem_main_state": "modem_init_complete",
+              "network_signalbar": "4",
+              "network_provider_fullname": "{provider}",
+              "Operator": "{op}",
+              "simcard_active_slot_temp_web": "4",
+              "usim_esim_type": "usim1_ct_cu_usim2"
+            }}"#
+        );
+        let parsed = TelemetryParser::parse_overview(json.as_bytes(), None).unwrap();
+        assert_eq!(
+            parsed.snapshot.carrier_name, expected,
+            "provider='{provider}' op='{op}'"
+        );
+    }
+
+    // 3. MU3356 fast path also normalizes UNICOM/MOBILE while preserving overseas names verbatim
+    for (raw, expected) in [
+        ("UNICOM", "中国联通"),
+        ("MOBILE 5G", "中国移动"),
+        ("T-Mobile 5G", "T-Mobile 5G"),
+    ] {
+        let fast_json = format!(
+            r#"{{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","network_type":"5G","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","sim_slot":"12","network_provider_fullname":"{raw}"}}"#
+        );
+        let parsed = TelemetryParser::parse_overview(fast_json.as_bytes(), None).unwrap();
+        assert_eq!(parsed.snapshot.carrier_name, expected);
+    }
+}

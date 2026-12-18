@@ -216,8 +216,8 @@ public enum TelemetryParser {
         "station_list"
     ].joined(separator: ",")
 
-    /// F50 Pro Refresh (`MU3353` / `ufi/MU3353` `USE_NEW_NV` + `IS_SUPPORT_RED_ENCRYPT`) command list (`38` fields, `630` bytes <= 680 budget).
-    /// Queries `simcard_active_slot_temp_web`, `usim_esim_type`, `ThermSensorTemp_0`, `sms_dev_unread_num`, `sms_sim_unread_num`, `network_Z5g_CELLINFO_band`, `bandwidth`, `nr5g_nsa_bandwidth`, `network_lte_rsrp`, and `ppp_5g_*_qam`.
+    /// F50 Pro Refresh (`MU3353` / `ufi/MU3353` `USE_NEW_NV` + `IS_SUPPORT_RED_ENCRYPT`) command list (`38` fields, `624` bytes <= 680 budget).
+    /// Queries `Operator`, `simcard_active_slot_temp_web`, `usim_esim_type`, `ThermSensorTemp_0`, `sms_dev_unread_num`, `sms_sim_unread_num`, `network_Z5g_CELLINFO_band`, `bandwidth`, `nr5g_nsa_bandwidth`, `network_lte_rsrp`, and `ppp_5g_*_qam`.
     public static let mu3353CmdList: String = [
         "model_name",
         "wa_inner_version",
@@ -228,6 +228,7 @@ public enum TelemetryParser {
         "mc_modem_main_state",
         "network_signalbar",
         "network_provider_fullname",
+        "Operator",
         "simcard_active_slot_temp_web",
         "usim_esim_type",
         "sim_smart_switch_enabled",
@@ -238,7 +239,6 @@ public enum TelemetryParser {
         "flux_monthly_rx_bytes",
         "flux_monthly_tx_bytes",
         "flux_monthly_time",
-        "sms_unread_num",
         "sms_dev_unread_num",
         "sms_sim_unread_num",
         "Z5g_rsrp",
@@ -1060,9 +1060,10 @@ public enum TelemetryParser {
             )
         }
 
-        let carrierPrimary = cleanMetricToken(wire.string("network_provider_fullname"))
-        let carrierRaw = !carrierPrimary.isEmpty ? carrierPrimary : cleanMetricToken(wire.string("Operator"))
-        let carrierName = normalizeCarrierName(carrierRaw)
+        let carrierName = resolveCarrierName(
+            provider: wire.string("network_provider_fullname"),
+            operatorName: wire.string("Operator")
+        )
 
         let pppLower = rawPppStatus.lowercased()
         let (isConnected, pppText) = formatPppStatus(pppLower)
@@ -1874,22 +1875,94 @@ public enum TelemetryParser {
         return nil
     }
 
-    /// Maps ZTE firmware carrier short codes (`CT` / `CTCC` / `CMCC` / `CUCC` / `CBN` as used by `MU3353` `util.js`)
+    /// Resolves the carrier display name from `network_provider_fullname` and `Operator`.
+    /// Maps known Chinese mainland carrier codes/names (including trailing radio-tech suffixes like `5G` / `4G LTE` / `5G-A`)
+    /// to standard Chinese names, falling back to `Operator` (matching `MU3353` `/js/util.js`) while leaving other/overseas carriers untouched.
+    private static func resolveCarrierName(provider: String, operatorName: String) -> String {
+        let providerClean = cleanMetricToken(provider)
+        let operatorClean = cleanMetricToken(operatorName)
+        if let mapped = mapKnownChineseCarrier(providerClean) {
+            return mapped
+        }
+        if let mapped = mapKnownChineseCarrier(operatorClean) {
+            return mapped
+        }
+        if !providerClean.isEmpty {
+            return providerClean
+        }
+        if !operatorClean.isEmpty {
+            return operatorClean
+        }
+        return "未注册运营商"
+    }
+
+    /// Maps ZTE firmware carrier codes/names (`CT` / `CTCC` / `TELECOM` / `CMCC` / `MOBILE` / `CUCC` / `UNICOM` / `CBN` / `BROADNET` / PLMNs)
     /// to standard Chinese carrier display names while leaving other carriers untouched.
     private static func normalizeCarrierName(_ raw: String) -> String {
         let cleaned = cleanMetricToken(raw)
         guard !cleaned.isEmpty else { return "未注册运营商" }
-        switch cleaned.uppercased() {
-        case "CT", "CTCC", "CHN-CT", "CHINA TELECOM":
+        return mapKnownChineseCarrier(cleaned) ?? cleaned
+    }
+
+    private static func mapKnownChineseCarrier(_ raw: String) -> String? {
+        let cleaned = cleanMetricToken(raw)
+        guard !cleaned.isEmpty else { return nil }
+
+        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-_/·"))
+        var tokens = cleaned
+            .uppercased()
+            .components(separatedBy: separators)
+            .filter { !$0.isEmpty }
+        guard !tokens.isEmpty else { return nil }
+
+        let radioSuffixTokens: Set<String> = [
+            "5G", "5G+", "5GA", "4G", "4G+", "3G", "2G",
+            "LTE", "LTE+", "NR", "SA", "NSA", "GSM", "WCDMA", "CDMA", "VOLTE"
+        ]
+        while !tokens.isEmpty {
+            if tokens.count >= 2 && tokens[tokens.count - 1] == "A" && tokens[tokens.count - 2].hasSuffix("5G") {
+                if tokens[tokens.count - 2] == "5G" {
+                    tokens.removeLast(2)
+                } else {
+                    tokens.removeLast()
+                }
+            } else if let last = tokens.last, radioSuffixTokens.contains(last) {
+                tokens.removeLast()
+            } else {
+                break
+            }
+        }
+        guard !tokens.isEmpty else { return nil }
+
+        var compact = tokens.joined()
+        let attachedRadioSuffixes = ["5GA", "5G+", "5G", "4G+", "4G", "3G", "2G"]
+        var strippedAttached = true
+        while strippedAttached && !compact.isEmpty {
+            strippedAttached = false
+            for suffix in attachedRadioSuffixes {
+                if compact.count > suffix.count && compact.hasSuffix(suffix) {
+                    compact.removeLast(suffix.count)
+                    strippedAttached = true
+                    break
+                }
+            }
+        }
+
+        switch compact {
+        case "CT", "CTCC", "CHNCT", "CHNCTCC", "CHNTELECOM", "CHINATELECOM", "TELECOM",
+             "中国电信", "中國電信", "46003", "46005", "46011", "46012", "46059":
             return "中国电信"
-        case "CMCC", "CM", "CHN-CMCC", "CHINA MOBILE":
+        case "CM", "CMCC", "CHNCM", "CHNCMCC", "CHNMOBILE", "CHINAMOBILE", "MOBILE",
+             "中国移动", "中國移動", "46000", "46002", "46004", "46007", "46008", "46013":
             return "中国移动"
-        case "CUCC", "CU", "CHN-UNICOM", "CHINA UNICOM":
+        case "CU", "CUCC", "CHNCU", "CHNCUCC", "CHNUNICOM", "CHINAUNICOM", "UNICOM",
+             "中国联通", "中國聯通", "46001", "46006", "46009":
             return "中国联通"
-        case "CBN", "CHN-CBN", "CHINA BROADNET":
+        case "CBN", "CHNCBN", "CHNBROADNET", "CHINABROADNET", "BROADNET",
+             "中国广电", "中國廣電", "46015":
             return "中国广电"
         default:
-            return cleaned
+            return nil
         }
     }
 
