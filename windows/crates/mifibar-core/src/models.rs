@@ -198,6 +198,21 @@ pub enum ZteDeviceFamily {
     GenericZte,
 }
 
+impl ZteDeviceFamily {
+    pub fn raw_value(self) -> &'static str {
+        match self {
+            Self::F50Pro => "f50Pro",
+            Self::U30Pro => "u30Pro",
+            Self::V50 => "v50",
+            Self::U30 => "u30",
+            Self::M3 => "m3",
+            Self::F40RedCap => "f40RedCap",
+            Self::F50 => "f50",
+            Self::GenericZte => "genericZte",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SimSlotScheme {
@@ -459,6 +474,29 @@ impl SimCardOption {
             SimSlotScheme::SinglePhysical => Some(Self::Sim1),
         }
     }
+
+    /// Maps `MU3353` (`USE_NEW_NV` / `simcard_active_slot_temp_web` & `SIM_SWITCH_SIMCARD` `card_index`) wire values:
+    /// `"0"` = physical SIM1, `"4"` = physical SIM2, `"1"` = Telecom eSIM (CT), `"2"` = Mobile eSIM (CM), `"3"` = Unicom eSIM (CU).
+    pub fn from_active_slot_temp_web(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "0" => Some(Self::Sim1),
+            "4" => Some(Self::Sim2),
+            "1" => Some(Self::EsimCT),
+            "2" => Some(Self::EsimCM),
+            "3" => Some(Self::EsimCU),
+            _ => None,
+        }
+    }
+
+    pub fn active_slot_temp_web_card_index(self) -> &'static str {
+        match self {
+            Self::Sim1 => "0",
+            Self::Sim2 => "4",
+            Self::EsimCT => "1",
+            Self::EsimCM => "2",
+            Self::EsimCU => "3",
+        }
+    }
 }
 
 impl Serialize for SimCardOption {
@@ -665,6 +703,8 @@ pub struct ConnectedDevice {
     pub id: String,
     pub display_mac: String,
     pub wire_mac: String,
+    #[serde(default)]
+    pub raw_wire_mac: String,
     pub name: String,
     pub ip: String,
     pub is_self: bool,
@@ -679,13 +719,28 @@ impl ConnectedDevice {
         ip: impl Into<String>,
         is_self: bool,
     ) -> Self {
+        let wire = wire_mac.into();
         Self {
             id: id.into(),
             display_mac: display_mac.into(),
-            wire_mac: wire_mac.into(),
+            raw_wire_mac: wire.clone(),
+            wire_mac: wire,
             name: name.into(),
             ip: ip.into(),
             is_self,
+        }
+    }
+
+    pub fn with_raw_wire_mac(mut self, raw_wire_mac: impl Into<String>) -> Self {
+        self.raw_wire_mac = raw_wire_mac.into();
+        self
+    }
+
+    pub fn effective_raw_wire_mac(&self) -> &str {
+        if self.raw_wire_mac.trim().is_empty() {
+            &self.wire_mac
+        } else {
+            &self.raw_wire_mac
         }
     }
 }
@@ -1088,5 +1143,28 @@ impl MacAddressHelper {
             wire_lower,
             display_upper,
         })
+    }
+
+    /// Validates a MAC address and returns colon-separated 2-digit octets while preserving original hex letter casing
+    /// (needed for ZTE `EDIT_HOSTNAME`, because Web UI `/js/wifi/station_info.js` compares `hostNameList.mac == station.mac_addr` case-sensitively).
+    pub fn normalize_preserving_case(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        Self::normalize(trimmed)?;
+        let sep = if trimmed.contains('-') { '-' } else { ':' };
+        let parts: Vec<&str> = trimmed.split(sep).collect();
+        if parts.len() != 6 {
+            return None;
+        }
+        let mut out = String::with_capacity(17);
+        for (idx, part) in parts.iter().enumerate() {
+            if idx > 0 {
+                out.push(':');
+            }
+            if part.len() == 1 {
+                out.push('0');
+            }
+            out.push_str(part);
+        }
+        Some(out)
     }
 }

@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import Security
 
 // MARK: - Validators
 
@@ -294,6 +295,230 @@ public enum ZteCrypto {
     public static func shortCardHash(_ iccid: String) -> String {
         let full = SHA256.hash(data: Data(iccid.utf8)).map { String(format: "%02x", $0) }.joined()
         return String(full.prefix(16))
+    }
+
+    /// Generates a 32-byte random AES-256 session key and its 64-character lowercase ASCII hex representation
+    /// for ZTE `IS_SUPPORT_RED_ENCRYPT` (`MU3353` `web_http_enstr_set`).
+    public static func generateRedEncryptSessionKey() -> (rawKey: Data, lowerHex: String) {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let rawKey: Data
+        if status == errSecSuccess {
+            rawKey = Data(bytes)
+        } else {
+            let fallback = SymmetricKey(size: .bits256)
+            rawKey = fallback.withUnsafeBytes { Data($0) }
+        }
+        let hex = rawKey.map { String(format: "%02x", $0) }.joined()
+        return (rawKey, hex)
+    }
+
+    /// RSAES-PKCS1-v1_5 encrypts UTF-8 bytes of `plaintextUTF8` using a PEM/Base64/Hex RSA public key (`web_crt_get`)
+    /// and returns standard Base64 (`web_enstr`), matching `JSEncrypt.encrypt` on `MU3353`.
+    public static func rsaEncryptPKCS1Base64(plaintextUTF8: String, publicKeyPEM: String) -> String? {
+        guard let derData = decodePemOrBase64OrHexDer(publicKeyPEM),
+              let secKey = makeRsaPublicSecKey(from: derData),
+              SecKeyIsAlgorithmSupported(secKey, .encrypt, .rsaEncryptionPKCS1) else {
+            return nil
+        }
+        let plainData = Data(plaintextUTF8.utf8)
+        guard let encrypted = SecKeyCreateEncryptedData(
+            secKey,
+            .rsaEncryptionPKCS1,
+            plainData as CFData,
+            nil
+        ) as Data? else {
+            return nil
+        }
+        return encrypted.base64EncodedString()
+    }
+
+    private static func decodeBase64LenientPadding(_ input: String) -> Data? {
+        let compact = String(input.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) })
+        guard !compact.isEmpty else { return nil }
+        if let direct = Data(base64Encoded: compact) {
+            return direct
+        }
+        let rem = compact.count % 4
+        if rem == 2 || rem == 3 {
+            let padded = compact + String(repeating: "=", count: 4 - rem)
+            return Data(base64Encoded: padded)
+        }
+        return nil
+    }
+
+    private static func decodePemOrBase64OrHexDer(_ raw: String) -> Data? {
+        // Normalize doubly-escaped newline sequences (e.g. `"-----BEGIN PUBLIC KEY-----\\nMII...\\n-----END PUBLIC KEY-----"`)
+        let normalized = raw
+            .replacingOccurrences(of: "\\r\\n", with: "\n")
+            .replacingOccurrences(of: "\\n", with: "\n")
+            .replacingOccurrences(of: "\\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return nil }
+
+        // Support single-line and multi-line PEM armor (matching `JSEncrypt`'s `v.unarmor` regex)
+        if let beginRange = normalized.range(of: "-----BEGIN") {
+            let afterBegin = normalized[beginRange.upperBound...]
+            guard let beginClose = afterBegin.range(of: "-----") else { return nil }
+            let rest = normalized[beginClose.upperBound...]
+            guard let endRange = rest.range(of: "-----END") else { return nil }
+            let afterEnd = rest[endRange.upperBound...]
+            guard afterEnd.contains("-----") else { return nil }
+            let body = String(rest[..<endRange.lowerBound])
+            return decodeBase64LenientPadding(body)
+        }
+        if normalized.contains("-----END") {
+            return nil
+        }
+
+        // Match `JSEncrypt.parseKey`: raw hex-encoded DER (at least 64 bytes -> 128 hex chars)
+        let compact = String(normalized.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) })
+        if compact.count >= 128,
+           compact.count.isMultiple(of: 2),
+           compact.allSatisfy(\.isHexDigit) {
+            var bytes = Data()
+            bytes.reserveCapacity(compact.count / 2)
+            var idx = compact.startIndex
+            while idx < compact.endIndex {
+                let next = compact.index(idx, offsetBy: 2)
+                guard let byte = UInt8(compact[idx..<next], radix: 16) else { return nil }
+                bytes.append(byte)
+                idx = next
+            }
+            return bytes
+        }
+
+        return decodeBase64LenientPadding(compact)
+    }
+
+    private static func derReadTLV(_ slice: ArraySlice<UInt8>) -> (tag: UInt8, value: ArraySlice<UInt8>, rest: ArraySlice<UInt8>)? {
+        guard slice.count >= 2 else { return nil }
+        let start = slice.startIndex
+        let tag = slice[start]
+        let lenB0 = slice[start + 1]
+        let len: Int
+        let hdrLen: Int
+        if (lenB0 & 0x80) == 0 {
+            len = Int(lenB0)
+            hdrLen = 2
+        } else {
+            let numOctets = Int(lenB0 & 0x7F)
+            guard numOctets >= 1, numOctets <= 4, slice.count >= 2 + numOctets else { return nil }
+            var acc = 0
+            for i in 0..<numOctets {
+                acc = (acc << 8) | Int(slice[start + 2 + i])
+            }
+            len = acc
+            hdrLen = 2 + numOctets
+        }
+        guard slice.count >= hdrLen + len else { return nil }
+        let valStart = start + hdrLen
+        let valEnd = valStart + len
+        return (tag, slice[valStart..<valEnd], slice[valEnd..<slice.endIndex])
+    }
+
+    /// Extracts inner PKCS#1 `RSAPublicKey` DER from an X.509 `SubjectPublicKeyInfo` (`rsaEncryption` OID `1.2.840.113549.1.1.1`).
+    private static func unwrapX509SpkiToPkcs1Der(_ der: Data) -> Data? {
+        let rsaOid: [UInt8] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
+        let bytes = Array(der)
+        guard let outer = derReadTLV(bytes[...]),
+              outer.tag == 0x30,
+              outer.rest.isEmpty,
+              let algSeq = derReadTLV(outer.value),
+              algSeq.tag == 0x30,
+              let oid = derReadTLV(algSeq.value),
+              oid.tag == 0x06,
+              Array(oid.value) == rsaOid,
+              let bitStr = derReadTLV(algSeq.rest),
+              bitStr.tag == 0x03,
+              bitStr.rest.isEmpty,
+              let unusedBits = bitStr.value.first,
+              unusedBits == 0x00 else {
+            return nil
+        }
+        let innerSlice = bitStr.value.dropFirst()
+        guard let innerSeq = derReadTLV(innerSlice),
+              innerSeq.tag == 0x30,
+              innerSeq.rest.isEmpty else {
+            return nil
+        }
+        return Data(innerSlice)
+    }
+
+    private static func makeRsaPublicSecKey(from derData: Data) -> SecKey? {
+        let attrs: [CFString: Any] = [
+            kSecAttrKeyType: kSecAttrKeyTypeRSA,
+            kSecAttrKeyClass: kSecAttrKeyClassPublic
+        ]
+        if let direct = SecKeyCreateWithData(derData as CFData, attrs as CFDictionary, nil) {
+            return direct
+        }
+        if let pkcs1Der = unwrapX509SpkiToPkcs1Der(derData),
+           let unwrapped = SecKeyCreateWithData(pkcs1Der as CFData, attrs as CFDictionary, nil) {
+            return unwrapped
+        }
+        if let cert = SecCertificateCreateWithData(nil, derData as CFData),
+           let certKey = SecCertificateCopyKey(cert) {
+            return certKey
+        }
+        return nil
+    }
+
+    /// AES-256-GCM encrypts `plaintext` into `Base64(12B_IV || 16B_TAG || CIPHERTEXT)`, matching `MU3353` `service.js` `l(e)`.
+    public static func aes256GcmRedEncrypt(_ plaintext: String, key: Data, iv: Data? = nil) -> String? {
+        guard key.count == 32 else { return nil }
+        let ivData: Data
+        if let iv {
+            guard iv.count == 12 else { return nil }
+            ivData = iv
+        } else {
+            var randomIV = [UInt8](repeating: 0, count: 12)
+            if SecRandomCopyBytes(kSecRandomDefault, randomIV.count, &randomIV) == errSecSuccess {
+                ivData = Data(randomIV)
+            } else {
+                ivData = Data(AES.GCM.Nonce())
+            }
+        }
+        guard let nonce = try? AES.GCM.Nonce(data: ivData),
+              let sealed = try? AES.GCM.seal(Data(plaintext.utf8), using: SymmetricKey(data: key), nonce: nonce) else {
+            return nil
+        }
+        var wire = Data(capacity: 28 + sealed.ciphertext.count)
+        wire.append(ivData)
+        wire.append(sealed.tag)
+        wire.append(sealed.ciphertext)
+        return wire.base64EncodedString()
+    }
+
+    /// AES-256-GCM decrypts `Base64(12B_IV || 16B_TAG || CIPHERTEXT)` from `MU3353` `service.js` `d(e)`.
+    public static func aes256GcmRedDecrypt(_ base64Wire: String, key: Data) -> String? {
+        guard key.count == 32 else { return nil }
+        let cleaned = base64Wire.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+
+        guard let raw = decodeBase64LenientPadding(cleaned), raw.count >= 28 else {
+            return nil
+        }
+        if raw.count == 28 {
+            // `service.js` `d(e)` returns `""` when `hex.length <= 56` (empty plaintext envelope)
+            let iv = raw.prefix(12)
+            let tag = raw.subdata(in: 12..<28)
+            guard let nonce = try? AES.GCM.Nonce(data: iv),
+                  let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: Data(), tag: tag),
+                  (try? AES.GCM.open(box, using: SymmetricKey(data: key))) != nil else {
+                return nil
+            }
+            return ""
+        }
+        let iv = raw.prefix(12)
+        let tag = raw.subdata(in: 12..<28)
+        let ciphertext = raw.dropFirst(28)
+        guard let nonce = try? AES.GCM.Nonce(data: iv),
+              let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag),
+              let plain = try? AES.GCM.open(box, using: SymmetricKey(data: key)) else {
+            return nil
+        }
+        return String(data: plain, encoding: .utf8)
     }
 }
 

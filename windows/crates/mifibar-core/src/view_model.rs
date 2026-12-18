@@ -1,4 +1,4 @@
-use crate::crypto_validate::{CivilTimeZone, DeviceNameValidator, GatewayIPValidator};
+use crate::crypto_validate::{CivilTimeZone, DeviceNameValidator, GatewayIPValidator, ZteCrypto};
 use crate::ledger::{
     time_interval_since, LedgerBatchSnapshot, PreferencesStore, TrafficLedgerStore,
 };
@@ -151,6 +151,7 @@ impl LoginItemControlling for InMemoryLoginItemController {
 pub type RouterIpsHook = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 pub type ReachableHook = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub type LocalIdentityHook = Arc<dyn Fn() -> LocalNetworkIdentity + Send + Sync>;
+pub type GatewayMacHook = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 pub type RouteEventCallback = Arc<dyn Fn() + Send + Sync>;
 
 struct RouteMonitorInner {
@@ -158,6 +159,7 @@ struct RouteMonitorInner {
     reachable_override: Option<ReachableHook>,
     local_identity_override: Option<LocalIdentityHook>,
     fresh_local_identity_override: Option<LocalIdentityHook>,
+    gateway_mac_override: Option<GatewayMacHook>,
     on_network_change: Option<RouteEventCallback>,
     on_will_sleep: Option<RouteEventCallback>,
     on_sleep_or_wake: Option<RouteEventCallback>,
@@ -179,6 +181,7 @@ impl GatewayRouteMonitor {
                 reachable_override,
                 local_identity_override: None,
                 fresh_local_identity_override: None,
+                gateway_mac_override: None,
                 on_network_change: None,
                 on_will_sleep: None,
                 on_sleep_or_wake: None,
@@ -200,6 +203,11 @@ impl GatewayRouteMonitor {
     ) -> Self {
         self.inner.lock().unwrap().fresh_local_identity_override =
             Some(fresh_local_identity_override);
+        self
+    }
+
+    pub fn with_gateway_mac_override(self, gateway_mac_override: GatewayMacHook) -> Self {
+        self.inner.lock().unwrap().gateway_mac_override = Some(gateway_mac_override);
         self
     }
 
@@ -288,6 +296,15 @@ impl GatewayRouteMonitor {
             return cb();
         }
         LocalNetworkIdentity::default()
+    }
+
+    /// Zero-packet OS ARP cache lookup for `gateway_ip` returning normalized lowercase MAC (`"5c:ff:a9:73:05:15"`).
+    pub fn lookup_gateway_mac(&self, gateway_ip: &str) -> Option<String> {
+        if !GatewayIPValidator::is_valid_rfc1918(gateway_ip) {
+            return None;
+        }
+        let cb = self.inner.lock().unwrap().gateway_mac_override.clone();
+        cb.and_then(|f| f(gateway_ip))
     }
 }
 
@@ -398,6 +415,7 @@ pub mod pref_keys {
     pub const SIM_SLOT_SCHEME: &str = "com.mifibar.pref.simSlotScheme";
     pub const CACHED_SNAPSHOT: &str = "com.mifibar.cache.snapshot";
     pub const CACHED_SNAPSHOT_IP: &str = "com.mifibar.cache.snapshotIP";
+    pub const CACHED_DEVICE_SCOPE: &str = "com.mifibar.cache.deviceScope";
     pub const SMS_DRAFT_RECIPIENT: &str = "com.mifibar.draft.smsRecipient";
     pub const SMS_DRAFT_BODY: &str = "com.mifibar.draft.smsBody";
 }
@@ -491,6 +509,7 @@ struct ViewModelState {
     last_raw_stations: Vec<RawStationEntry>,
     last_user_ip_addr: String,
     last_active_cell_radio: Option<ActiveCellRadioCache>,
+    last_device_scope_context: Option<(String, String, String)>,
     last_observed_router_ips: Vec<String>,
     session_epoch: u64,
     popover_close_generation: u64,
@@ -731,12 +750,29 @@ impl MiFiViewModel {
                 .map(|mut s| {
                     s.download_mbps = None;
                     s.upload_mbps = None;
+                    s.read_auth_error_message = None;
                     s
                 })
         } else {
             None
         };
         let last_persisted_cached_snapshot = snapshot.clone();
+        let mut last_device_scope_context: Option<(String, String, String)> = None;
+        if let Some(ref cached) = snapshot {
+            if let Some(saved_scope) = prefs
+                .get_string(pref_keys::CACHED_DEVICE_SCOPE)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                // View-only scope switch for offline display; NEVER claim `legacy_owner_device_scope` or probe ARP before real HTTP confirmation.
+                ledger_store.set_active_device_scope(Some(&saved_scope), false);
+                last_device_scope_context = Some((
+                    gateway_ip.clone(),
+                    Self::model_scope_token(cached),
+                    saved_scope,
+                ));
+            }
+        }
 
         let state = ViewModelState {
             appearance,
@@ -788,6 +824,7 @@ impl MiFiViewModel {
             last_raw_stations: Vec::new(),
             last_user_ip_addr: String::new(),
             last_active_cell_radio: None,
+            last_device_scope_context,
             last_observed_router_ips: Vec::new(),
             session_epoch: 0,
             popover_close_generation: 0,
@@ -1515,6 +1552,69 @@ impl MiFiViewModel {
             && a.requires_auth_for_read == b.requires_auth_for_read
             && a.is_locked_awaiting_read_password == b.is_locked_awaiting_read_password
             && a.battery_percent.is_some() == b.battery_percent.is_some()
+    }
+
+    fn is_mu3353_snapshot(snap: &OverviewSnapshot) -> bool {
+        snap.model_name.eq_ignore_ascii_case("MU3353")
+            || snap.firmware_version.to_ascii_uppercase().contains("MU3353")
+    }
+
+    fn model_scope_token(snap: &OverviewSnapshot) -> String {
+        let model_token = snap.model_name.trim().to_uppercase();
+        if model_token.is_empty() {
+            snap.device_family.raw_value().to_string()
+        } else {
+            model_token
+        }
+    }
+
+    fn sync_ledger_device_scope(&self, snap: &OverviewSnapshot, ip: &str) {
+        let model_token = Self::model_scope_token(snap);
+        let fallback_model_scope = format!("model:{model_token}@{ip}");
+        let scope = if let Some(hw_mac) = self
+            .inner
+            .route_monitor
+            .lookup_gateway_mac(ip)
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty())
+        {
+            let mac_scope = format!("mac:{}", ZteCrypto::short_card_hash(&hw_mac));
+            self.inner
+                .ledger_store
+                .migrate_device_scope_if_needed(&fallback_model_scope, &mac_scope);
+            mac_scope
+        } else {
+            let sticky_mac = self
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .last_device_scope_context
+                .as_ref()
+                .filter(|(prev_ip, prev_model, prev_scope)| {
+                    prev_ip == ip && prev_model == &model_token && prev_scope.starts_with("mac:")
+                })
+                .map(|(_, _, prev_scope)| prev_scope.clone());
+            sticky_mac.unwrap_or(fallback_model_scope)
+        };
+
+        self.inner.state.lock().unwrap().last_device_scope_context =
+            Some((ip.to_string(), model_token, scope.clone()));
+        let is_mu3353 = Self::is_mu3353_snapshot(snap);
+        self.inner
+            .ledger_store
+            .set_active_device_scope(Some(&scope), !is_mu3353);
+        if self
+            .inner
+            .prefs
+            .get_string(pref_keys::CACHED_DEVICE_SCOPE)
+            .as_deref()
+            != Some(scope.as_str())
+        {
+            self.inner
+                .prefs
+                .set_string(pref_keys::CACHED_DEVICE_SCOPE, &scope);
+        }
     }
 
     fn persist_snapshot_metadata_and_cache(
@@ -2296,6 +2396,7 @@ impl MiFiViewModel {
                                 m
                             };
 
+                            vm.sync_ledger_device_scope(&merged_snap, &ip);
                             vm.inner.ledger_store.ingest_reading(
                                 merged_snap.active_sim,
                                 &parsed.sim_iccid,
@@ -2502,8 +2603,10 @@ impl MiFiViewModel {
                 if !vm.is_popover_open() {
                     break;
                 }
-                let fetch_all = tick_index.is_multiple_of(2);
-                vm.perform_poll_cycle(fetch_all, false).await;
+                if !vm.is_write_busy() {
+                    let fetch_all = tick_index.is_multiple_of(2);
+                    vm.perform_poll_cycle(fetch_all, false).await;
+                }
                 tick_index = tick_index.wrapping_add(1);
             }
         });
@@ -2533,6 +2636,7 @@ impl MiFiViewModel {
         supersede_in_flight: bool,
     ) -> impl std::future::Future<Output = ()> {
         enum PollPlan {
+            Skip,
             WaitExisting {
                 rx: watch::Receiver<bool>,
                 existing_had_details: bool,
@@ -2546,65 +2650,70 @@ impl MiFiViewModel {
 
         let plan = {
             let mut g = self.inner.state.lock().unwrap();
-            if supersede_in_flight {
-                if let Some(p) = g.in_flight_poll.take() {
-                    p.abort_handle.abort();
-                    let _ = p.done_tx.send(true);
-                }
-                g.overview_request_seq = g.overview_request_seq.wrapping_add(1);
-                g.last_applied_overview_seq = g.overview_request_seq;
-            }
-            if let Some(existing) = g.in_flight_poll.as_ref() {
-                PollPlan::WaitExisting {
-                    rx: existing.done_rx.clone(),
-                    existing_had_details: existing.includes_details,
-                    epoch_at_wait: g.session_epoch,
-                    close_gen_at_wait: g.popover_close_generation,
-                }
+            if !supersede_in_flight && g.is_write_busy {
+                PollPlan::Skip
             } else {
-                g.overview_request_seq = g.overview_request_seq.wrapping_add(1);
-                let req_seq = g.overview_request_seq;
-                let close_gen = g.popover_close_generation;
-                let poll_id = Self::alloc_id(&mut g);
-                let (done_tx, done_rx) = watch::channel(false);
-
-                let vm_task = self.clone();
-                let tx_task = done_tx.clone();
-                let handle = tokio::spawn(async move {
-                    vm_task
-                        .execute_single_poll_cycle(
-                            include_tab_details,
-                            supersede_in_flight,
-                            req_seq,
-                            close_gen,
-                        )
-                        .await;
-                    {
-                        let mut g = vm_task.inner.state.lock().unwrap();
-                        if g.in_flight_poll.as_ref().map(|p| p.id) == Some(poll_id) {
-                            g.in_flight_poll = None;
-                        }
+                if supersede_in_flight {
+                    if let Some(p) = g.in_flight_poll.take() {
+                        p.abort_handle.abort();
+                        let _ = p.done_tx.send(true);
                     }
-                    let _ = tx_task.send(true);
-                });
-
-                if !*done_rx.borrow() {
-                    g.in_flight_poll = Some(InFlightPollEntry {
-                        id: poll_id,
-                        includes_details: include_tab_details,
-                        is_post_write: supersede_in_flight,
-                        abort_handle: handle.abort_handle(),
-                        done_rx: done_rx.clone(),
-                        done_tx,
-                    });
+                    g.overview_request_seq = g.overview_request_seq.wrapping_add(1);
+                    g.last_applied_overview_seq = g.overview_request_seq;
                 }
-                PollPlan::WaitNew { rx: done_rx }
+                if let Some(existing) = g.in_flight_poll.as_ref() {
+                    PollPlan::WaitExisting {
+                        rx: existing.done_rx.clone(),
+                        existing_had_details: existing.includes_details,
+                        epoch_at_wait: g.session_epoch,
+                        close_gen_at_wait: g.popover_close_generation,
+                    }
+                } else {
+                    g.overview_request_seq = g.overview_request_seq.wrapping_add(1);
+                    let req_seq = g.overview_request_seq;
+                    let close_gen = g.popover_close_generation;
+                    let poll_id = Self::alloc_id(&mut g);
+                    let (done_tx, done_rx) = watch::channel(false);
+
+                    let vm_task = self.clone();
+                    let tx_task = done_tx.clone();
+                    let handle = tokio::spawn(async move {
+                        vm_task
+                            .execute_single_poll_cycle(
+                                include_tab_details,
+                                supersede_in_flight,
+                                req_seq,
+                                close_gen,
+                            )
+                            .await;
+                        {
+                            let mut g = vm_task.inner.state.lock().unwrap();
+                            if g.in_flight_poll.as_ref().map(|p| p.id) == Some(poll_id) {
+                                g.in_flight_poll = None;
+                            }
+                        }
+                        let _ = tx_task.send(true);
+                    });
+
+                    if !*done_rx.borrow() {
+                        g.in_flight_poll = Some(InFlightPollEntry {
+                            id: poll_id,
+                            includes_details: include_tab_details,
+                            is_post_write: supersede_in_flight,
+                            abort_handle: handle.abort_handle(),
+                            done_rx: done_rx.clone(),
+                            done_tx,
+                        });
+                    }
+                    PollPlan::WaitNew { rx: done_rx }
+                }
             }
         };
 
         let vm = self.clone();
         async move {
             match plan {
+                PollPlan::Skip => {}
                 PollPlan::WaitExisting {
                     mut rx,
                     existing_had_details,
@@ -2620,6 +2729,7 @@ impl MiFiViewModel {
                         let details_ctx = {
                             let g = vm.inner.state.lock().unwrap();
                             if g.is_online
+                                && !g.is_write_busy
                                 && epoch_at_wait == g.session_epoch
                                 && close_gen_at_wait == g.popover_close_generation
                             {
@@ -2644,6 +2754,7 @@ impl MiFiViewModel {
                                 unread,
                                 true,
                                 true,
+                                false,
                                 epoch_at_wait,
                                 close_gen_at_wait,
                             )
@@ -2727,6 +2838,7 @@ impl MiFiViewModel {
                     return;
                 };
 
+                self.sync_ledger_device_scope(&merged_snap, &resolved_ip);
                 self.inner.ledger_store.ingest_reading(
                     merged_snap.active_sim,
                     &parsed.sim_iccid,
@@ -2785,6 +2897,7 @@ impl MiFiViewModel {
                         merged_snap.unread_sms_count,
                         include_tab_details,
                         stations_changed,
+                        is_post_write,
                         epoch,
                         close_gen,
                     )
@@ -2843,22 +2956,40 @@ impl MiFiViewModel {
         unread_sms_count: usize,
         include_tab_details: bool,
         stations_changed: bool,
+        is_post_write: bool,
         epoch: u64,
         close_gen: u64,
     ) {
-        let (fetch_devs, selected_tab, has_cached_devices) = {
+        let (fetch_devs, is_mu3353_without_inline_stations, selected_tab, has_cached_devices) = {
             let g = self.inner.state.lock().unwrap();
+            let is_mu3353 = g
+                .snapshot
+                .as_ref()
+                .is_some_and(Self::is_mu3353_snapshot);
+            let is_mu3353_read_locked = is_mu3353
+                && g.snapshot
+                    .as_ref()
+                    .and_then(|s| s.read_auth_error_message.as_deref())
+                    .is_some_and(|m| !m.is_empty());
             if epoch != g.session_epoch
                 || close_gen != g.popover_close_generation
+                || (!is_post_write && g.is_write_busy)
                 || g.snapshot
                     .as_ref()
                     .is_some_and(|s| s.is_locked_awaiting_read_password)
+                || is_mu3353_read_locked
             {
                 return;
             }
+            let mu3353_no_inline = is_mu3353 && raw_stations.is_empty();
             let fetch_devs = g.selected_tab == MainTab::Devices
-                || (include_tab_details && g.online_devices.is_empty());
-            (fetch_devs, g.selected_tab, !g.online_devices.is_empty())
+                || (include_tab_details && (g.online_devices.is_empty() || mu3353_no_inline));
+            (
+                fetch_devs,
+                mu3353_no_inline,
+                g.selected_tab,
+                !g.online_devices.is_empty(),
+            )
         };
 
         let mut any_changed = false;
@@ -2888,7 +3019,7 @@ impl MiFiViewModel {
                     }
                 }
             }
-        } else if stations_changed || !has_cached_devices {
+        } else if !is_mu3353_without_inline_stations && (stations_changed || !has_cached_devices) {
             let local_id = self.inner.route_monitor.active_local_identity();
             let mut g = self.inner.state.lock().unwrap();
             if epoch == g.session_epoch && close_gen == g.popover_close_generation {
@@ -3022,6 +3153,9 @@ impl MiFiViewModel {
                     };
                     if adopted {
                         self.inner
+                            .ledger_store
+                            .set_active_device_scope(None, false);
+                        self.inner
                             .router_client
                             .reset_session_preserving_ip(Some(&candidate));
                         self.inner
@@ -3061,6 +3195,7 @@ impl MiFiViewModel {
         g.last_raw_stations.clear();
         g.last_user_ip_addr.clear();
         g.last_active_cell_radio = None;
+        g.last_device_scope_context = None;
     }
 
     // MARK: - Same-Cell RRC-Idle Carry-Forward
@@ -3279,10 +3414,20 @@ impl MiFiViewModel {
     async fn refresh_active_tab_details(&self) {
         let (tid, ip, epoch, close_gen, tab, stations, user_ip) = {
             let mut g = self.inner.state.lock().unwrap();
+            let is_mu3353_read_locked = g
+                .snapshot
+                .as_ref()
+                .is_some_and(Self::is_mu3353_snapshot)
+                && g.snapshot
+                    .as_ref()
+                    .and_then(|s| s.read_auth_error_message.as_deref())
+                    .is_some_and(|m| !m.is_empty());
             if !g.is_online
+                || g.is_write_busy
                 || g.snapshot
                     .as_ref()
                     .is_some_and(|s| s.is_locked_awaiting_read_password)
+                || is_mu3353_read_locked
             {
                 return;
             }
@@ -3951,6 +4096,9 @@ impl MiFiViewModel {
         };
 
         if ip_changed {
+            self.inner
+                .ledger_store
+                .set_active_device_scope(None, false);
             self.inner.router_client.reset_session();
             let reach = self.inner.route_monitor.check_reachable(trimmed_ip);
             self.inner.state.lock().unwrap().is_on_target_network = reach;
@@ -4031,6 +4179,7 @@ impl MiFiViewModel {
             self.inner.router_client.clear_rejected_latch(trimmed_ip);
         }
 
+        self.sync_ledger_device_scope(&parsed.snapshot, trimmed_ip);
         self.persist_snapshot_metadata_and_cache(&parsed.snapshot, trimmed_ip, false, false);
 
         let is_open = {
@@ -4083,8 +4232,10 @@ impl MiFiViewModel {
             g.connection_feedback_text = None;
             g.connection_feedback_is_error = false;
             let is_cur = ip == g.gateway_ip;
-            let needs_auth =
-                is_cur && g.snapshot.as_ref().is_some_and(|s| s.requires_auth_for_read);
+            let needs_auth = is_cur
+                && g.snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.requires_auth_for_read || Self::is_mu3353_snapshot(s));
             (is_cur, needs_auth)
         };
 
@@ -4186,12 +4337,19 @@ impl MiFiViewModel {
         let allow_exp = self.allow_unverified_zte_writes();
         let client = self.inner.router_client.clone();
         let wire_mac = device.wire_mac.clone();
+        let raw_wire_mac = device.effective_raw_wire_mac().to_string();
         let v_clone = valid_name.clone();
 
         match self
             .run_protected_write(move || async move {
                 client
-                    .rename_device(&ip, &wire_mac, &v_clone, allow_exp)
+                    .rename_device_with_raw_mac(
+                        &ip,
+                        &wire_mac,
+                        Some(&raw_wire_mac),
+                        &v_clone,
+                        allow_exp,
+                    )
                     .await
             })
             .await

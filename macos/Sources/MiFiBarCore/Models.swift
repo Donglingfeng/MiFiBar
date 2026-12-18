@@ -301,6 +301,29 @@ public enum SimCardOption: String, CaseIterable, Identifiable, Codable, Sendable
             return .sim1
         }
     }
+
+    /// Maps `MU3353` (`USE_NEW_NV` / `simcard_active_slot_temp_web` & `SIM_SWITCH_SIMCARD` `card_index`) wire values:
+    /// `"0"` = physical SIM1, `"4"` = physical SIM2, `"1"` = Telecom eSIM (CT), `"2"` = Mobile eSIM (CM), `"3"` = Unicom eSIM (CU).
+    public static func fromActiveSlotTempWeb(_ raw: String) -> SimCardOption? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "0": return .sim1
+        case "4": return .sim2
+        case "1": return .esimCT
+        case "2": return .esimCM
+        case "3": return .esimCU
+        default: return nil
+        }
+    }
+
+    public var activeSlotTempWebCardIndex: String {
+        switch self {
+        case .sim1: return "0"
+        case .sim2: return "4"
+        case .esimCT: return "1"
+        case .esimCM: return "2"
+        case .esimCU: return "3"
+        }
+    }
 }
 
 public struct OverviewSnapshot: Codable, Equatable, Sendable {
@@ -540,6 +563,7 @@ public struct ConnectedDevice: Identifiable, Equatable, Sendable {
     public var id: String
     public var displayMac: String
     public var wireMac: String
+    public var rawWireMac: String
     public var name: String
     public var ip: String
     public var isSelf: Bool
@@ -548,6 +572,7 @@ public struct ConnectedDevice: Identifiable, Equatable, Sendable {
         id: String,
         displayMac: String,
         wireMac: String,
+        rawWireMac: String? = nil,
         name: String,
         ip: String,
         isSelf: Bool
@@ -555,6 +580,7 @@ public struct ConnectedDevice: Identifiable, Equatable, Sendable {
         self.id = id
         self.displayMac = displayMac
         self.wireMac = wireMac
+        self.rawWireMac = rawWireMac ?? wireMac
         self.name = name
         self.ip = ip
         self.isSelf = isSelf
@@ -805,5 +831,18 @@ public enum MacAddressHelper {
         let lower = bytes.map { String(format: "%02x", $0) }.joined(separator: ":")
         let upper = bytes.map { String(format: "%02X", $0) }.joined(separator: ":")
         return (lower, upper)
+    }
+
+    /// Validates a MAC address and returns colon-separated 2-digit octets while preserving original hex letter casing
+    /// (needed for ZTE `EDIT_HOSTNAME`, because Web UI `/js/wifi/station_info.js` compares `hostNameList.mac == station.mac_addr` case-sensitively).
+    public static func normalizePreservingCase(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard normalize(trimmed) != nil else { return nil }
+        let sep: Character = trimmed.contains("-") ? "-" : ":"
+        let parts = trimmed.split(separator: sep, omittingEmptySubsequences: false)
+        guard parts.count == 6 else { return nil }
+        return parts.map { part -> String in
+            part.count == 1 ? "0\(part)" : String(part)
+        }.joined(separator: ":")
     }
 }

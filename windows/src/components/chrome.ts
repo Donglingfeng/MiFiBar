@@ -208,6 +208,55 @@ export function renderSegmentedTabBar(state: AppViewStateDto): string {
   return `<nav class="segmented-wrap" data-key="seg-tabs"><div class="segmented-track">${buttons}</div></nav>`;
 }
 
+export function renderInlineReadAuthBanner(state: AppViewStateDto): string {
+  const readAuthMsg = state.snapshot?.readAuthErrorMessage?.trim() ?? "";
+  if (!readAuthMsg) {
+    return "";
+  }
+  return `
+    <div class="read-auth-inline-wrap" data-key="read-auth-inline">
+      <div class="read-auth-inline-banner">
+        <svg
+          class="read-auth-inline-icon"
+          width="13.5"
+          height="13.5"
+          viewBox="0 0 20 20"
+          fill="none"
+          aria-hidden="true"
+        >
+          <path
+            d="M10 2.2L3.8 4.9V9.6C3.8 13.7 6.45 17.35 10 18.4C13.55 17.35 16.2 13.7 16.2 9.6V4.9L10 2.2Z"
+            stroke="currentColor"
+            stroke-width="1.65"
+            stroke-linejoin="round"
+          />
+          <rect
+            x="7.8"
+            y="9.5"
+            width="4.4"
+            height="3.6"
+            rx="0.9"
+            stroke="currentColor"
+            stroke-width="1.5"
+          />
+          <path
+            d="M8.6 9.5V8.3C8.6 7.53 9.23 6.9 10 6.9C10.77 6.9 11.4 7.53 11.4 8.3V9.5"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+          />
+        </svg>
+        <span class="read-auth-inline-text">${escapeHtml(readAuthMsg)}</span>
+        <button
+          type="button"
+          class="read-auth-inline-action"
+          data-action="open-settings"
+        >去设置 ›</button>
+      </div>
+    </div>
+  `;
+}
+
 export function renderOfflineGateView(state: AppViewStateDto): string {
   const hintHtml = state.lastOfflineTrafficHint
     ? `<div class="gate-hint tabular">${escapeHtml(state.lastOfflineTrafficHint)}</div>`

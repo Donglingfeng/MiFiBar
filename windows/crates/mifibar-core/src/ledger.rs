@@ -266,6 +266,8 @@ pub struct CardRecord {
         with = "opt_ref_date_serde"
     )]
     pub last_gap_at: Option<SystemTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_device_scope: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -279,6 +281,220 @@ struct PersistedState {
     slot_to_card_key: HashMap<String, String>,
     #[serde(default)]
     records: HashMap<String, CardRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_slot_to_card_key: Option<HashMap<String, HashMap<String, String>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_last_active_sim_raw: Option<HashMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_last_observed_card_key: Option<HashMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_owner_device_scope: Option<String>,
+}
+
+impl PersistedState {
+    fn current_slot_map(&self, active_scope: Option<&str>) -> HashMap<String, String> {
+        match active_scope {
+            None => self.slot_to_card_key.clone(),
+            Some(scope) => self
+                .device_slot_to_card_key
+                .as_ref()
+                .and_then(|m| m.get(scope))
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+
+    fn current_bound_card_key(
+        &self,
+        active_scope: Option<&str>,
+        binding_key: &str,
+    ) -> Option<&String> {
+        match active_scope {
+            None => self.slot_to_card_key.get(binding_key),
+            Some(scope) => self
+                .device_slot_to_card_key
+                .as_ref()
+                .and_then(|m| m.get(scope))
+                .and_then(|sm| sm.get(binding_key)),
+        }
+    }
+
+    fn set_current_slot_map(&mut self, active_scope: Option<&str>, new_map: HashMap<String, String>) {
+        let Some(scope) = active_scope else {
+            self.slot_to_card_key = new_map;
+            return;
+        };
+        if self.legacy_owner_device_scope.as_deref() == Some(scope) {
+            self.slot_to_card_key = new_map.clone();
+        }
+        self.device_slot_to_card_key
+            .get_or_insert_default()
+            .insert(scope.to_string(), new_map);
+    }
+
+    fn current_last_active_sim_raw(&self, active_scope: Option<&str>) -> Option<&str> {
+        match active_scope {
+            None => self.last_active_sim_raw.as_deref(),
+            Some(scope) => self
+                .device_last_active_sim_raw
+                .as_ref()
+                .and_then(|m| m.get(scope))
+                .map(String::as_str),
+        }
+    }
+
+    fn set_current_last_active_sim_raw(
+        &mut self,
+        active_scope: Option<&str>,
+        val: Option<String>,
+    ) {
+        let Some(scope) = active_scope else {
+            self.last_active_sim_raw = val;
+            return;
+        };
+        if self.legacy_owner_device_scope.as_deref() == Some(scope) {
+            self.last_active_sim_raw = val.clone();
+        }
+        let map = self
+            .device_last_active_sim_raw
+            .get_or_insert_default();
+        if let Some(v) = val {
+            map.insert(scope.to_string(), v);
+        } else {
+            map.remove(scope);
+        }
+    }
+
+    fn current_last_observed_card_key(&self, active_scope: Option<&str>) -> Option<&str> {
+        match active_scope {
+            None => self.last_observed_card_key.as_deref(),
+            Some(scope) => self
+                .device_last_observed_card_key
+                .as_ref()
+                .and_then(|m| m.get(scope))
+                .map(String::as_str),
+        }
+    }
+
+    fn set_current_last_observed_card_key(
+        &mut self,
+        active_scope: Option<&str>,
+        val: Option<String>,
+    ) {
+        let Some(scope) = active_scope else {
+            self.last_observed_card_key = val;
+            return;
+        };
+        if self.legacy_owner_device_scope.as_deref() == Some(scope) {
+            self.last_observed_card_key = val.clone();
+        }
+        let map = self
+            .device_last_observed_card_key
+            .get_or_insert_default();
+        if let Some(v) = val {
+            map.insert(scope.to_string(), v);
+        } else {
+            map.remove(scope);
+        }
+    }
+
+    /// Unbinds a physical SIM (`iccid:*`) from every other router's slot map when it is observed
+    /// live on `keeping_scope`, because one physical SIM card cannot simultaneously sit in two routers.
+    fn unbind_physical_card_from_other_devices(
+        &mut self,
+        card_key: &str,
+        keeping_scope: Option<&str>,
+    ) -> bool {
+        if !card_key.starts_with("iccid:") {
+            return false;
+        }
+        let mut changed = false;
+
+        if let Some(all_device_slots) = self.device_slot_to_card_key.as_mut() {
+            for (scope, other_map) in all_device_slots.iter_mut() {
+                if keeping_scope == Some(scope.as_str()) {
+                    continue;
+                }
+                let before_len = other_map.len();
+                other_map.retain(|_, bound_key| bound_key != card_key);
+                if other_map.len() != before_len {
+                    if self.legacy_owner_device_scope.as_deref() == Some(scope.as_str()) {
+                        self.slot_to_card_key = other_map.clone();
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        if let Some(active) = keeping_scope {
+            if self.legacy_owner_device_scope.as_deref() != Some(active) {
+                let before_legacy = self.slot_to_card_key.len();
+                self.slot_to_card_key
+                    .retain(|_, bound_key| bound_key != card_key);
+                if self.slot_to_card_key.len() != before_legacy {
+                    changed = true;
+                }
+            }
+        }
+
+        changed
+    }
+
+    /// Self-heals persisted stale cross-device slot bindings where a physical SIM (`iccid:*`)
+    /// is still listed in an older device's slot map even though `record.last_device_scope` proves
+    /// the card has already been moved to a different router.
+    fn reconcile_cross_device_physical_slot_bindings(&mut self) -> bool {
+        let mut changed = false;
+
+        if let Some(all_device_slots) = self.device_slot_to_card_key.as_mut() {
+            let records = &self.records;
+            let legacy_owner = self.legacy_owner_device_scope.as_deref();
+            for (scope, slot_map) in all_device_slots.iter_mut() {
+                let before_len = slot_map.len();
+                slot_map.retain(|_, bound_key| {
+                    if !bound_key.starts_with("iccid:") {
+                        return true;
+                    }
+                    let owner = records
+                        .get(bound_key)
+                        .and_then(|r| r.last_device_scope.as_deref())
+                        .filter(|s| !s.is_empty());
+                    match owner {
+                        Some(owner_scope) => owner_scope == scope.as_str(),
+                        None => true,
+                    }
+                });
+                if slot_map.len() != before_len {
+                    if legacy_owner == Some(scope.as_str()) {
+                        self.slot_to_card_key = slot_map.clone();
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        let legacy_owner = self.legacy_owner_device_scope.clone();
+        let records = &self.records;
+        let before_legacy = self.slot_to_card_key.len();
+        self.slot_to_card_key.retain(|_, bound_key| {
+            if !bound_key.starts_with("iccid:") {
+                return true;
+            }
+            let owner = records
+                .get(bound_key)
+                .and_then(|r| r.last_device_scope.as_deref())
+                .filter(|s| !s.is_empty());
+            match owner {
+                Some(owner_scope) => legacy_owner.as_deref() == Some(owner_scope),
+                None => true,
+            }
+        });
+        if self.slot_to_card_key.len() != before_legacy {
+            changed = true;
+        }
+
+        changed
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -294,6 +510,7 @@ struct ResolvedCounters {
 struct LedgerInner {
     tz: CivilTimeZone,
     follows_system_tz: bool,
+    active_device_scope: Option<String>,
     state: PersistedState,
     has_pending_disk_flush: bool,
     last_persisted_at: Option<SystemTime>,
@@ -345,20 +562,267 @@ impl TrafficLedgerStore {
         follows_system_tz: bool,
     ) -> Self {
         let key = storage_key.into();
-        let state = prefs
+        let mut state = prefs
             .get_bytes(&key)
             .and_then(|bytes| serde_json::from_slice::<PersistedState>(&bytes).ok())
             .unwrap_or_default();
-        Self {
+        let healed = state.reconcile_cross_device_physical_slot_bindings();
+        let store = Self {
             prefs,
             storage_key: key,
             inner: Arc::new(Mutex::new(LedgerInner {
                 tz,
                 follows_system_tz,
+                active_device_scope: None,
                 state,
                 has_pending_disk_flush: false,
                 last_persisted_at: None,
             })),
+        };
+        if healed {
+            let mut guard = store.inner.lock().unwrap();
+            store.persist_locked(&mut guard, SystemTime::now());
+        }
+        store
+    }
+
+    /// Returns the active hardware MiFi device scope (`None` in unscoped legacy mode;
+    /// `"mac:<hash>"` / `"model:<name>@<ip>"` in multi-device mode).
+    pub fn active_device_scope(&self) -> Option<String> {
+        self.inner.lock().unwrap().active_device_scope.clone()
+    }
+
+    fn has_only_pure_offline_preconfig_state(state: &PersistedState) -> bool {
+        if !state.slot_to_card_key.is_empty()
+            || state.last_active_sim_raw.is_some()
+            || state.last_observed_card_key.is_some()
+            || state
+                .device_slot_to_card_key
+                .as_ref()
+                .is_some_and(|m| !m.is_empty())
+            || state
+                .device_last_active_sim_raw
+                .as_ref()
+                .is_some_and(|m| !m.is_empty())
+            || state
+                .device_last_observed_card_key
+                .as_ref()
+                .is_some_and(|m| !m.is_empty())
+            || state.records.is_empty()
+        {
+            return false;
+        }
+        state.records.iter().all(|(key, rec)| {
+            key.starts_with("slot:")
+                && rec.last_sample_at.is_none()
+                && rec.last_device_scope.is_none()
+                && (rec.has_pending_quota_edit == Some(true)
+                    || rec.has_pending_usage_edit == Some(true))
+        })
+    }
+
+    fn has_persisted_state_for_device_scope(state: &PersistedState, scope: &str) -> bool {
+        if state.legacy_owner_device_scope.as_deref() == Some(scope) {
+            return true;
+        }
+        if state
+            .device_slot_to_card_key
+            .as_ref()
+            .and_then(|m| m.get(scope))
+            .is_some_and(|slots| !slots.is_empty())
+        {
+            return true;
+        }
+        if state
+            .device_last_active_sim_raw
+            .as_ref()
+            .is_some_and(|m| m.contains_key(scope))
+        {
+            return true;
+        }
+        if state
+            .device_last_observed_card_key
+            .as_ref()
+            .is_some_and(|m| m.contains_key(scope))
+        {
+            return true;
+        }
+        let dev_prefix = format!("dev:{scope}:");
+        state
+            .records
+            .iter()
+            .any(|(k, r)| k.starts_with(&dev_prefix) || r.last_device_scope.as_deref() == Some(scope))
+    }
+
+    /// One-time smooth upgrade from a temporary `model:<MODEL>@<IP>` scope (created when ARP was temporarily unavailable)
+    /// to a newly discovered hardware `mac:<hash>` scope, without losing eSIM records or swallowing live deltas.
+    pub fn migrate_device_scope_if_needed(&self, old_scope: &str, new_scope: &str) -> bool {
+        let from_trimmed = old_scope.trim();
+        let to_trimmed = new_scope.trim();
+        if from_trimmed.is_empty() || to_trimmed.is_empty() || from_trimmed == to_trimmed {
+            return false;
+        }
+        let mut guard = self.inner.lock().unwrap();
+        if !Self::has_persisted_state_for_device_scope(&guard.state, from_trimmed)
+            || Self::has_persisted_state_for_device_scope(&guard.state, to_trimmed)
+        {
+            return false;
+        }
+
+        let old_prefix = format!("dev:{from_trimmed}:");
+        let new_prefix = format!("dev:{to_trimmed}:");
+
+        if guard.state.legacy_owner_device_scope.as_deref() == Some(from_trimmed) {
+            guard.state.legacy_owner_device_scope = Some(to_trimmed.to_string());
+        }
+        let is_to_legacy = guard.state.legacy_owner_device_scope.as_deref() == Some(to_trimmed);
+
+        let mut remapped_keys: HashMap<String, String> = HashMap::new();
+        let old_keys: Vec<String> = guard.state.records.keys().cloned().collect();
+        for key in old_keys {
+            if let Some(suffix) = key.strip_prefix(&old_prefix) {
+                let target_key =
+                    if is_to_legacy && !suffix.is_empty() && !guard.state.records.contains_key(suffix) {
+                        suffix.to_string()
+                    } else {
+                        format!("{new_prefix}{suffix}")
+                    };
+                if let Some(mut rec) = guard.state.records.remove(&key) {
+                    rec.card_key = target_key.clone();
+                    rec.last_device_scope = Some(to_trimmed.to_string());
+                    guard.state.records.insert(target_key.clone(), rec);
+                    remapped_keys.insert(key, target_key);
+                }
+            } else if let Some(rec) = guard.state.records.get_mut(&key) {
+                if rec.last_device_scope.as_deref() == Some(from_trimmed) {
+                    rec.last_device_scope = Some(to_trimmed.to_string());
+                }
+            }
+        }
+
+        let remap_card_key = |k: &str| -> String {
+            if let Some(mapped) = remapped_keys.get(k) {
+                return mapped.clone();
+            }
+            if let Some(suffix) = k.strip_prefix(&old_prefix) {
+                if is_to_legacy && !suffix.is_empty() {
+                    return suffix.to_string();
+                }
+                return format!("{new_prefix}{suffix}");
+            }
+            k.to_string()
+        };
+
+        let mut legacy_slots_update: Option<HashMap<String, String>> = None;
+        if let Some(all_slots) = guard.state.device_slot_to_card_key.as_mut() {
+            if let Some(old_map) = all_slots.remove(from_trimmed) {
+                let updated_map: HashMap<String, String> = old_map
+                    .into_iter()
+                    .map(|(slot_key, card_key)| (slot_key, remap_card_key(&card_key)))
+                    .collect();
+                if is_to_legacy {
+                    legacy_slots_update = Some(updated_map.clone());
+                }
+                all_slots.insert(to_trimmed.to_string(), updated_map);
+            }
+        }
+        if let Some(updated_map) = legacy_slots_update {
+            guard.state.slot_to_card_key = updated_map;
+        }
+        if let Some(sim_map) = guard.state.device_last_active_sim_raw.as_mut() {
+            if let Some(old_sim) = sim_map.remove(from_trimmed) {
+                sim_map.insert(to_trimmed.to_string(), old_sim);
+            }
+        }
+        let mut legacy_obs_update: Option<String> = None;
+        if let Some(obs_map) = guard.state.device_last_observed_card_key.as_mut() {
+            if let Some(old_obs) = obs_map.remove(from_trimmed) {
+                let mapped_obs = remap_card_key(&old_obs);
+                if is_to_legacy {
+                    legacy_obs_update = Some(mapped_obs.clone());
+                }
+                obs_map.insert(to_trimmed.to_string(), mapped_obs);
+            }
+        }
+        if let Some(mapped_obs) = legacy_obs_update {
+            guard.state.last_observed_card_key = Some(mapped_obs);
+        }
+
+        if guard.active_device_scope.as_deref() == Some(from_trimmed) {
+            guard.active_device_scope = Some(to_trimmed.to_string());
+        }
+        self.persist_locked(&mut guard, SystemTime::now());
+        true
+    }
+
+    /// Switches the active MiFi device scope for per-device slot bindings and totals.
+    /// When upgrading from pre-multi-device storage (`legacy_owner_device_scope == None`),
+    /// the first eligible legacy device (`can_claim_legacy_slots == true`, i.e. non-`MU3353`)
+    /// claims the unnamespaced `slot_to_card_key` bindings seamlessly.
+    /// On a fresh install containing only pure offline pre-configured `slot:*` records (zero sampled history),
+    /// even the first `MU3353` safely migrates those pre-configured records into its own device namespace.
+    pub fn set_active_device_scope(&self, scope: Option<&str>, can_claim_legacy_slots: bool) {
+        let next_scope = scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut guard = self.inner.lock().unwrap();
+        let mut persisted_changed = false;
+
+        if let Some(ref s) = next_scope {
+            if guard.state.legacy_owner_device_scope.is_none() {
+                if can_claim_legacy_slots {
+                    let has_legacy_state = !guard.state.slot_to_card_key.is_empty()
+                        || guard.state.last_active_sim_raw.is_some()
+                        || guard.state.last_observed_card_key.is_some()
+                        || guard.state.records.keys().any(|k| k.starts_with("slot:"));
+                    if has_legacy_state {
+                        guard.state.legacy_owner_device_scope = Some(s.clone());
+                        let existing_slots = guard.state.slot_to_card_key.clone();
+                        let slot_maps = guard
+                            .state
+                            .device_slot_to_card_key
+                            .get_or_insert_default();
+                        slot_maps.entry(s.clone()).or_insert(existing_slots);
+
+                        if let Some(last_sim) = guard.state.last_active_sim_raw.clone() {
+                            let sim_map = guard
+                                .state
+                                .device_last_active_sim_raw
+                                .get_or_insert_default();
+                            sim_map.entry(s.clone()).or_insert(last_sim);
+                        }
+                        if let Some(last_obs) = guard.state.last_observed_card_key.clone() {
+                            let obs_map = guard
+                                .state
+                                .device_last_observed_card_key
+                                .get_or_insert_default();
+                            obs_map.entry(s.clone()).or_insert(last_obs);
+                        }
+                        persisted_changed = true;
+                    }
+                } else if Self::has_only_pure_offline_preconfig_state(&guard.state) {
+                    let preconfig_keys: Vec<String> = guard.state.records.keys().cloned().collect();
+                    for old_key in preconfig_keys {
+                        if let Some(mut rec) = guard.state.records.remove(&old_key) {
+                            let new_key = format!("dev:{s}:{old_key}");
+                            rec.card_key = new_key.clone();
+                            rec.last_device_scope = Some(s.clone());
+                            guard.state.records.insert(new_key, rec);
+                        }
+                    }
+                    persisted_changed = true;
+                }
+            }
+        }
+
+        if guard.state.reconcile_cross_device_physical_slot_bindings() {
+            persisted_changed = true;
+        }
+
+        guard.active_device_scope = next_scope;
+        if persisted_changed {
+            self.persist_locked(&mut guard, SystemTime::now());
         }
     }
 
@@ -506,35 +970,89 @@ impl TrafficLedgerStore {
         }
     }
 
+    fn effective_fallback_slot_key_locked(
+        state: &PersistedState,
+        active_scope: Option<&str>,
+        sim: SimCardOption,
+        scheme: SimSlotScheme,
+    ) -> String {
+        let base = Self::fallback_slot_key(sim, scheme);
+        let Some(scope) = active_scope else {
+            return base;
+        };
+        if state.legacy_owner_device_scope.as_deref() == Some(scope) {
+            return base;
+        }
+        format!("dev:{scope}:{base}")
+    }
+
+    fn effective_canonical_card_key_locked(
+        state: &PersistedState,
+        active_scope: Option<&str>,
+        sim: SimCardOption,
+        iccid: &str,
+        scheme: SimSlotScheme,
+    ) -> Option<String> {
+        if sim.is_built_in_esim_for(scheme) {
+            return Some(Self::effective_fallback_slot_key_locked(
+                state,
+                active_scope,
+                sim,
+                scheme,
+            ));
+        }
+        let trimmed = iccid.trim();
+        if trimmed.chars().count() >= 10 {
+            return Some(format!("iccid:{}", ZteCrypto::short_card_hash(trimmed)));
+        }
+        match scheme {
+            SimSlotScheme::F50ProDualPhysicalAndEsim | SimSlotScheme::V50SinglePhysicalAndEsim => {
+                None
+            }
+            SimSlotScheme::DualSlot01 | SimSlotScheme::SinglePhysical => Some(
+                Self::effective_fallback_slot_key_locked(state, active_scope, sim, scheme),
+            ),
+        }
+    }
+
     fn storage_key_for_option_locked(
         state: &PersistedState,
+        active_scope: Option<&str>,
         option: SimCardOption,
         scheme: SimSlotScheme,
     ) -> String {
         if option.is_built_in_esim_for(scheme) {
-            return Self::fallback_slot_key(option, scheme);
+            return Self::effective_fallback_slot_key_locked(state, active_scope, option, scheme);
         }
         let binding_key = Self::slot_binding_key(option, scheme);
-        if let Some(bound) = state.slot_to_card_key.get(&binding_key) {
+        if let Some(bound) = state.current_bound_card_key(active_scope, &binding_key) {
             return bound.clone();
         }
-        Self::fallback_slot_key(option, scheme)
+        Self::effective_fallback_slot_key_locked(state, active_scope, option, scheme)
     }
 
-    fn recorded_last_active_sim_locked(state: &PersistedState) -> Option<SimCardOption> {
+    fn recorded_last_active_sim_locked(
+        state: &PersistedState,
+        active_scope: Option<&str>,
+    ) -> Option<SimCardOption> {
         state
-            .last_active_sim_raw
-            .as_deref()
+            .current_last_active_sim_raw(active_scope)
             .and_then(SimCardOption::from_raw)
     }
 
-    fn default_sim_option_locked(state: &PersistedState, scheme: SimSlotScheme) -> SimCardOption {
+    fn default_sim_option_locked(
+        state: &PersistedState,
+        active_scope: Option<&str>,
+        scheme: SimSlotScheme,
+    ) -> SimCardOption {
         match scheme {
             SimSlotScheme::SinglePhysical | SimSlotScheme::V50SinglePhysicalAndEsim => {
-                Self::recorded_last_active_sim_locked(state).unwrap_or(SimCardOption::Sim1)
+                Self::recorded_last_active_sim_locked(state, active_scope)
+                    .unwrap_or(SimCardOption::Sim1)
             }
             SimSlotScheme::DualSlot01 | SimSlotScheme::F50ProDualPhysicalAndEsim => {
-                Self::recorded_last_active_sim_locked(state).unwrap_or(SimCardOption::Sim2)
+                Self::recorded_last_active_sim_locked(state, active_scope)
+                    .unwrap_or(SimCardOption::Sim2)
             }
         }
     }
@@ -839,20 +1357,36 @@ impl TrafficLedgerStore {
         let (Some(sim), Some(rx), Some(tx)) = (sim, rx_bytes, tx_bytes) else {
             return;
         };
-        let Some(card_key) = Self::canonical_card_key(sim, iccid, scheme) else {
-            return;
-        };
-
         let mut guard = self.inner.lock().unwrap();
         let tz = guard.tz;
+        let active_scope = guard.active_device_scope.clone();
         let state = &mut guard.state;
+
+        let Some(card_key) = Self::effective_canonical_card_key_locked(
+            state,
+            active_scope.as_deref(),
+            sim,
+            iccid,
+            scheme,
+        ) else {
+            return;
+        };
 
         let current = rx.wrapping_add(tx);
         let today_start = Self::day_start_in_tz(now, tz);
         let cur_month_start = Self::month_start_in_tz(now, tz);
-        let is_first_ever_card = state.last_observed_card_key.is_none();
-        let previous_card_key = state.last_observed_card_key.clone();
-        let fallback_slot_key = Self::fallback_slot_key(sim, scheme);
+        let is_first_ever_card = state
+            .current_last_observed_card_key(active_scope.as_deref())
+            .is_none();
+        let previous_card_key = state
+            .current_last_observed_card_key(active_scope.as_deref())
+            .map(str::to_string);
+        let fallback_slot_key = Self::effective_fallback_slot_key_locked(
+            state,
+            active_scope.as_deref(),
+            sim,
+            scheme,
+        );
         let mut migrated_from_live_fallback_slot = false;
         let mut structural_change = false;
 
@@ -892,7 +1426,15 @@ impl TrafficLedgerStore {
                     }
                     existing.has_pending_quota_edit = None;
                     existing.has_pending_usage_edit = None;
-                    if previous_card_key.as_deref() == Some(fallback_slot_key.as_str())
+                    let existing_from_different_device = match active_scope.as_deref() {
+                        None => false,
+                        Some(cur_scope) => match existing.last_device_scope.as_deref() {
+                            Some(prev_scope) => prev_scope != cur_scope,
+                            None => state.legacy_owner_device_scope.as_deref() != Some(cur_scope),
+                        },
+                    };
+                    if !existing_from_different_device
+                        && previous_card_key.as_deref() == Some(fallback_slot_key.as_str())
                         && preconfig.has_pending_usage_edit != Some(true)
                         && !existing.needs_reanchor
                     {
@@ -1038,10 +1580,11 @@ impl TrafficLedgerStore {
             }
         }
 
-        // Unbind old tray slot within the same slot scheme namespace if physical SIM moved trays
+        // Unbind old tray slot within the same device & slot scheme namespace if physical SIM moved trays
         let binding_key = Self::slot_binding_key(sim, scheme);
-        let prev_slot_len = state.slot_to_card_key.len();
-        state.slot_to_card_key.retain(|slot_key, bound_key| {
+        let mut slot_map = state.current_slot_map(active_scope.as_deref());
+        let prev_slot_len = slot_map.len();
+        slot_map.retain(|slot_key, bound_key| {
             if bound_key == &card_key && slot_key != &binding_key {
                 let same_ns = match scheme {
                     SimSlotScheme::F50ProDualPhysicalAndEsim
@@ -1054,20 +1597,23 @@ impl TrafficLedgerStore {
                 true
             }
         });
-        if state.slot_to_card_key.len() != prev_slot_len {
+        let mut slot_map_changed = slot_map.len() != prev_slot_len;
+        if slot_map.get(&binding_key).map(String::as_str) != Some(card_key.as_str()) {
+            slot_map.insert(binding_key, card_key.clone());
+            slot_map_changed = true;
+        }
+        if slot_map_changed {
+            state.set_current_slot_map(active_scope.as_deref(), slot_map);
             structural_change = true;
         }
-        if state
-            .slot_to_card_key
-            .get(&binding_key)
-            .map(String::as_str)
-            != Some(card_key.as_str())
-        {
-            state.slot_to_card_key.insert(binding_key, card_key.clone());
+        if state.unbind_physical_card_from_other_devices(&card_key, active_scope.as_deref()) {
             structural_change = true;
         }
-        if state.last_active_sim_raw.as_deref() != Some(sim.raw_value()) {
-            state.last_active_sim_raw = Some(sim.raw_value().to_string());
+        if state.current_last_active_sim_raw(active_scope.as_deref()) != Some(sim.raw_value()) {
+            state.set_current_last_active_sim_raw(
+                active_scope.as_deref(),
+                Some(sim.raw_value().to_string()),
+            );
             structural_change = true;
         }
 
@@ -1099,19 +1645,29 @@ impl TrafficLedgerStore {
                 has_pending_usage_edit: None,
                 gap_cycle_key: None,
                 last_gap_at: None,
+                last_device_scope: active_scope.clone(),
             };
             state.records.insert(card_key.clone(), created);
-            state.last_observed_card_key = Some(card_key);
+            state.set_current_last_observed_card_key(active_scope.as_deref(), Some(card_key));
             self.persist_locked(&mut guard, now);
             return;
         };
 
         let record_before = record.clone();
+        let moved_across_devices = match active_scope.as_deref() {
+            None => false,
+            Some(cur_scope) => match record.last_device_scope.as_deref() {
+                Some(prev_scope) => prev_scope != cur_scope,
+                None => state.legacy_owner_device_scope.as_deref() != Some(cur_scope),
+            },
+        };
         record.sim_option_raw = sim.raw_value().to_string();
+        record.last_device_scope = active_scope.clone();
         let prev_sample_at = record.last_sample_at;
         let cur_cycle_start = Self::billing_cycle_start_in_tz(now, record.reset_day, tz);
 
         let had_first_connect_quota_only = is_first_ever_card
+            && !moved_across_devices
             && record.has_pending_quota_edit == Some(true)
             && record.has_pending_usage_edit != Some(true);
 
@@ -1125,8 +1681,10 @@ impl TrafficLedgerStore {
         record.has_pending_quota_edit = None;
         record.has_pending_usage_edit = None;
 
-        if (previous_card_key.as_deref() != Some(card_key.as_str())
-            && !migrated_from_live_fallback_slot)
+        // Card switch (manual or `dual_sim_smart_switch`), cross-router SIM move, or offline calibration re-anchor: anchor only (`delta = 0`)
+        if moved_across_devices
+            || (previous_card_key.as_deref() != Some(card_key.as_str())
+                && !migrated_from_live_fallback_slot)
             || record.needs_reanchor
         {
             record.last_raw_bytes = current;
@@ -1138,7 +1696,7 @@ impl TrafficLedgerStore {
             record.pending_drop_time = None;
             record.needs_reanchor = false;
             state.records.insert(card_key.clone(), record);
-            state.last_observed_card_key = Some(card_key);
+            state.set_current_last_observed_card_key(active_scope.as_deref(), Some(card_key));
             self.persist_locked(&mut guard, now);
             return;
         }
@@ -1313,8 +1871,10 @@ impl TrafficLedgerStore {
         }
 
         let meaningful_change = structural_change
-            || state.last_observed_card_key.as_deref() != Some(card_key.as_str())
+            || state.current_last_observed_card_key(active_scope.as_deref())
+                != Some(card_key.as_str())
             || record.sim_option_raw != record_before.sim_option_raw
+            || record.last_device_scope != record_before.last_device_scope
             || record.used_bytes != record_before.used_bytes
             || record.monthly_used_bytes != record_before.monthly_used_bytes
             || record.daily_used_bytes != record_before.daily_used_bytes
@@ -1333,7 +1893,7 @@ impl TrafficLedgerStore {
             || record.last_gap_at != record_before.last_gap_at;
 
         state.records.insert(card_key.clone(), record);
-        state.last_observed_card_key = Some(card_key);
+        state.set_current_last_observed_card_key(active_scope.as_deref(), Some(card_key));
         if meaningful_change {
             self.persist_locked(&mut guard, now);
         } else {
@@ -1355,7 +1915,7 @@ impl TrafficLedgerStore {
 
     pub fn recorded_last_active_sim(&self) -> Option<SimCardOption> {
         let guard = self.inner.lock().unwrap();
-        Self::recorded_last_active_sim_locked(&guard.state)
+        Self::recorded_last_active_sim_locked(&guard.state, guard.active_device_scope.as_deref())
     }
 
     pub fn last_active_sim(&self) -> SimCardOption {
@@ -1365,7 +1925,12 @@ impl TrafficLedgerStore {
 
     pub fn has_record(&self, card: SimCardOption, scheme: SimSlotScheme) -> bool {
         let guard = self.inner.lock().unwrap();
-        let key = Self::storage_key_for_option_locked(&guard.state, card, scheme);
+        let key = Self::storage_key_for_option_locked(
+            &guard.state,
+            guard.active_device_scope.as_deref(),
+            card,
+            scheme,
+        );
         guard.state.records.contains_key(&key)
     }
 
@@ -1375,8 +1940,10 @@ impl TrafficLedgerStore {
         scheme: SimSlotScheme,
     ) -> bool {
         let guard = self.inner.lock().unwrap();
-        let target = card.unwrap_or_else(|| Self::default_sim_option_locked(&guard.state, scheme));
-        let key = Self::storage_key_for_option_locked(&guard.state, target, scheme);
+        let scope = guard.active_device_scope.as_deref();
+        let target =
+            card.unwrap_or_else(|| Self::default_sim_option_locked(&guard.state, scope, scheme));
+        let key = Self::storage_key_for_option_locked(&guard.state, scope, target, scheme);
         guard
             .state
             .records
@@ -1392,31 +1959,17 @@ impl TrafficLedgerStore {
         now: SystemTime,
     ) -> SimTrafficSummary {
         let guard = self.inner.lock().unwrap();
-        let target = card.unwrap_or_else(|| Self::default_sim_option_locked(&guard.state, scheme));
-        let key = Self::storage_key_for_option_locked(&guard.state, target, scheme);
-        if let Some(rec) = guard.state.records.get(&key) {
-            let resolved = Self::resolve_counters(rec, now, guard.tz);
-            let dev_bytes = live_device_raw_bytes.unwrap_or(rec.last_raw_bytes);
-            let gap_notice = resolved
-                .has_possible_gap
-                .then(|| Self::format_gap_notice_in_tz(resolved.last_gap_at, now, guard.tz));
-            return SimTrafficSummary::new(
-                target.short_title_for(scheme),
-                resolved.cycle_bytes,
-                resolved.day_bytes,
-                dev_bytes,
-                rec.quota_gb,
-                rec.reset_day,
-            )
-            .with_gap(resolved.has_possible_gap, gap_notice);
-        }
-        SimTrafficSummary::new(
-            target.short_title_for(scheme),
-            0,
-            0,
-            live_device_raw_bytes.unwrap_or(0),
-            0.0,
-            1,
+        let scope = guard.active_device_scope.as_deref();
+        let target =
+            card.unwrap_or_else(|| Self::default_sim_option_locked(&guard.state, scope, scheme));
+        Self::summary_locked(
+            &guard.state,
+            scope,
+            guard.tz,
+            target,
+            scheme,
+            live_device_raw_bytes,
+            now,
         )
     }
 
@@ -1433,9 +1986,11 @@ impl TrafficLedgerStore {
 
         let mut guard = self.inner.lock().unwrap();
         let tz = guard.tz;
+        let active_scope = guard.active_device_scope.clone();
         let state = &mut guard.state;
-        let key = Self::storage_key_for_option_locked(state, card, scheme);
-        let fallback_key = Self::fallback_slot_key(card, scheme);
+        let key = Self::storage_key_for_option_locked(state, active_scope.as_deref(), card, scheme);
+        let fallback_key =
+            Self::effective_fallback_slot_key_locked(state, active_scope.as_deref(), card, scheme);
         let new_cycle = Self::billing_cycle_start_in_tz(now, clamped_day, tz);
         let new_cycle_key = Self::cycle_key_in_tz(now, clamped_day, tz);
         let today_start = Self::day_start_in_tz(now, tz);
@@ -1458,7 +2013,10 @@ impl TrafficLedgerStore {
             rec.stored_cycle_start = new_cycle;
             rec.stored_cycle_key = Some(new_cycle_key);
             if (key == fallback_key && !card.is_built_in_esim_for(scheme))
-                || (state.last_observed_card_key.is_none() && rec.last_sample_at.is_none())
+                || (state
+                    .current_last_observed_card_key(active_scope.as_deref())
+                    .is_none()
+                    && rec.last_sample_at.is_none())
             {
                 rec.has_pending_quota_edit = Some(true);
             }
@@ -1491,6 +2049,7 @@ impl TrafficLedgerStore {
                     has_pending_usage_edit: None,
                     gap_cycle_key: None,
                     last_gap_at: None,
+                    last_device_scope: active_scope,
                 },
             );
         }
@@ -1511,9 +2070,11 @@ impl TrafficLedgerStore {
 
         let mut guard = self.inner.lock().unwrap();
         let tz = guard.tz;
+        let active_scope = guard.active_device_scope.clone();
         let state = &mut guard.state;
-        let key = Self::storage_key_for_option_locked(state, card, scheme);
-        let fallback_key = Self::fallback_slot_key(card, scheme);
+        let key = Self::storage_key_for_option_locked(state, active_scope.as_deref(), card, scheme);
+        let fallback_key =
+            Self::effective_fallback_slot_key_locked(state, active_scope.as_deref(), card, scheme);
         let has_live_anchor = is_currently_active_card && current_online_raw_bytes.is_some();
         let today_start = Self::day_start_in_tz(now, tz);
 
@@ -1530,6 +2091,7 @@ impl TrafficLedgerStore {
             if let Some(raw) = current_online_raw_bytes.filter(|_| is_currently_active_card) {
                 rec.last_raw_bytes = raw;
                 rec.last_sample_at = Some(now);
+                rec.last_device_scope = active_scope;
                 rec.needs_reanchor = false;
                 rec.has_pending_quota_edit = None;
                 rec.has_pending_usage_edit = None;
@@ -1537,7 +2099,9 @@ impl TrafficLedgerStore {
                 rec.last_sample_at = None;
                 rec.needs_reanchor = true;
                 if (!card.is_built_in_esim_for(scheme) && key == fallback_key)
-                    || state.last_observed_card_key.is_none()
+                    || state
+                        .current_last_observed_card_key(active_scope.as_deref())
+                        .is_none()
                 {
                     rec.has_pending_usage_edit = Some(true);
                 }
@@ -1577,6 +2141,7 @@ impl TrafficLedgerStore {
                     has_pending_usage_edit: if !has_live_anchor { Some(true) } else { None },
                     gap_cycle_key: None,
                     last_gap_at: None,
+                    last_device_scope: active_scope,
                 },
             );
         }
@@ -1593,9 +2158,11 @@ impl TrafficLedgerStore {
     ) {
         let mut guard = self.inner.lock().unwrap();
         let tz = guard.tz;
+        let active_scope = guard.active_device_scope.clone();
         let state = &mut guard.state;
-        let key = Self::storage_key_for_option_locked(state, card, scheme);
-        let fallback_key = Self::fallback_slot_key(card, scheme);
+        let key = Self::storage_key_for_option_locked(state, active_scope.as_deref(), card, scheme);
+        let fallback_key =
+            Self::effective_fallback_slot_key_locked(state, active_scope.as_deref(), card, scheme);
         let has_live_anchor = is_currently_active_card && current_online_raw_bytes.is_some();
         let today_start = Self::day_start_in_tz(now, tz);
 
@@ -1614,6 +2181,7 @@ impl TrafficLedgerStore {
             if let Some(raw) = current_online_raw_bytes.filter(|_| is_currently_active_card) {
                 rec.last_raw_bytes = raw;
                 rec.last_sample_at = Some(now);
+                rec.last_device_scope = active_scope;
                 rec.needs_reanchor = false;
                 rec.has_pending_quota_edit = None;
                 rec.has_pending_usage_edit = None;
@@ -1621,7 +2189,9 @@ impl TrafficLedgerStore {
                 rec.last_sample_at = None;
                 rec.needs_reanchor = true;
                 if (!card.is_built_in_esim_for(scheme) && key == fallback_key)
-                    || state.last_observed_card_key.is_none()
+                    || state
+                        .current_last_observed_card_key(active_scope.as_deref())
+                        .is_none()
                 {
                     rec.has_pending_usage_edit = Some(true);
                 }
@@ -1661,6 +2231,7 @@ impl TrafficLedgerStore {
                     has_pending_usage_edit: if !has_live_anchor { Some(true) } else { None },
                     gap_cycle_key: None,
                     last_gap_at: None,
+                    last_device_scope: active_scope,
                 },
             );
         }
@@ -1675,7 +2246,12 @@ impl TrafficLedgerStore {
     ) {
         let mut guard = self.inner.lock().unwrap();
         let tz = guard.tz;
-        let key = Self::storage_key_for_option_locked(&guard.state, card, scheme);
+        let key = Self::storage_key_for_option_locked(
+            &guard.state,
+            guard.active_device_scope.as_deref(),
+            card,
+            scheme,
+        );
         let Some(mut rec) = guard.state.records.remove(&key) else {
             return;
         };
@@ -1705,13 +2281,14 @@ impl TrafficLedgerStore {
 
         let resolved_card = {
             let guard = self.inner.lock().unwrap();
+            let scope = guard.active_device_scope.as_deref();
             let has_rec = |c: SimCardOption| {
-                let k = Self::storage_key_for_option_locked(&guard.state, c, scheme);
+                let k = Self::storage_key_for_option_locked(&guard.state, scope, c, scheme);
                 guard.state.records.contains_key(&k)
             };
             if let Some(pref) = preferred_sim.filter(|p| valid_slots.contains(p) && has_rec(*p)) {
                 Some(pref)
-            } else if let Some(last) = Self::recorded_last_active_sim_locked(&guard.state)
+            } else if let Some(last) = Self::recorded_last_active_sim_locked(&guard.state, scope)
                 .filter(|l| valid_slots.contains(l) && has_rec(*l))
             {
                 Some(last)
@@ -1739,6 +2316,7 @@ impl TrafficLedgerStore {
         now: SystemTime,
     ) -> u64 {
         let guard = self.inner.lock().unwrap();
+        let scope = guard.active_device_scope.as_deref();
         let slots: &[SimCardOption] = if supported_cards.is_empty() {
             &SimCardOption::ALL_CASES
         } else {
@@ -1746,7 +2324,7 @@ impl TrafficLedgerStore {
         };
         let active_keys: HashSet<String> = slots
             .iter()
-            .map(|&c| Self::storage_key_for_option_locked(&guard.state, c, scheme))
+            .map(|&c| Self::storage_key_for_option_locked(&guard.state, scope, c, scheme))
             .collect();
         let mut total = 0u64;
         for key in active_keys {
@@ -1775,6 +2353,7 @@ impl TrafficLedgerStore {
         now: SystemTime,
     ) -> u64 {
         let guard = self.inner.lock().unwrap();
+        let scope = guard.active_device_scope.as_deref();
         let slots: &[SimCardOption] = if supported_cards.is_empty() {
             &SimCardOption::ALL_CASES
         } else {
@@ -1782,7 +2361,7 @@ impl TrafficLedgerStore {
         };
         let active_keys: HashSet<String> = slots
             .iter()
-            .map(|&c| Self::storage_key_for_option_locked(&guard.state, c, scheme))
+            .map(|&c| Self::storage_key_for_option_locked(&guard.state, scope, c, scheme))
             .collect();
         let mut total = 0u64;
         for key in active_keys {
@@ -1811,6 +2390,7 @@ impl TrafficLedgerStore {
         now: SystemTime,
     ) -> u64 {
         let guard = self.inner.lock().unwrap();
+        let scope = guard.active_device_scope.as_deref();
         let slots: &[SimCardOption] = if supported_cards.is_empty() {
             &SimCardOption::ALL_CASES
         } else {
@@ -1818,7 +2398,7 @@ impl TrafficLedgerStore {
         };
         let active_keys: HashSet<String> = slots
             .iter()
-            .map(|&c| Self::storage_key_for_option_locked(&guard.state, c, scheme))
+            .map(|&c| Self::storage_key_for_option_locked(&guard.state, scope, c, scheme))
             .collect();
         let mut total = 0u64;
         for key in active_keys {
@@ -1842,13 +2422,14 @@ impl TrafficLedgerStore {
 
     fn summary_locked(
         state: &PersistedState,
+        active_scope: Option<&str>,
         tz: CivilTimeZone,
         target: SimCardOption,
         scheme: SimSlotScheme,
         live_device_raw_bytes: Option<u64>,
         now: SystemTime,
     ) -> SimTrafficSummary {
-        let key = Self::storage_key_for_option_locked(state, target, scheme);
+        let key = Self::storage_key_for_option_locked(state, active_scope, target, scheme);
         if let Some(rec) = state.records.get(&key) {
             let resolved = Self::resolve_counters(rec, now, tz);
             let dev_bytes = live_device_raw_bytes.unwrap_or(rec.last_raw_bytes);
@@ -1888,6 +2469,7 @@ impl TrafficLedgerStore {
     ) -> LedgerBatchSnapshot {
         let guard = self.inner.lock().unwrap();
         let state = &guard.state;
+        let scope = guard.active_device_scope.as_deref();
         let tz = guard.tz;
 
         let valid_slots: &[SimCardOption] = if supported_cards.is_empty() {
@@ -1897,7 +2479,7 @@ impl TrafficLedgerStore {
         };
 
         let has_rec = |c: SimCardOption| {
-            let k = Self::storage_key_for_option_locked(state, c, scheme);
+            let k = Self::storage_key_for_option_locked(state, scope, c, scheme);
             state.records.contains_key(&k)
         };
 
@@ -1905,7 +2487,7 @@ impl TrafficLedgerStore {
         {
             act
         } else if let Some(rec) =
-            Self::recorded_last_active_sim_locked(state).filter(|r| supported_cards.contains(r))
+            Self::recorded_last_active_sim_locked(state, scope).filter(|r| supported_cards.contains(r))
         {
             rec
         } else if let Some(with_rec) = supported_cards.iter().copied().find(|&c| has_rec(c)) {
@@ -1928,7 +2510,7 @@ impl TrafficLedgerStore {
             };
             card_summaries.push((
                 card,
-                Self::summary_locked(state, tz, card, scheme, live_raw, now),
+                Self::summary_locked(state, scope, tz, card, scheme, live_raw, now),
             ));
         }
 
@@ -1939,13 +2521,13 @@ impl TrafficLedgerStore {
             None
         };
         let active_traffic =
-            Self::summary_locked(state, tz, active_target, scheme, active_live_raw, now);
+            Self::summary_locked(state, scope, tz, active_target, scheme, active_live_raw, now);
 
         let mut seen_keys = HashSet::with_capacity(valid_slots.len());
         let mut total_month_bytes = 0u64;
         let mut total_day_bytes = 0u64;
         for &slot in valid_slots {
-            let key = Self::storage_key_for_option_locked(state, slot, scheme);
+            let key = Self::storage_key_for_option_locked(state, scope, slot, scheme);
             if seen_keys.insert(key.clone()) {
                 if let Some(rec) = state.records.get(&key) {
                     let resolved = Self::resolve_counters(rec, now, tz);
@@ -1959,7 +2541,7 @@ impl TrafficLedgerStore {
             active_sim.filter(|p| valid_slots.contains(p) && has_rec(*p))
         {
             Some(pref)
-        } else if let Some(last) = Self::recorded_last_active_sim_locked(state)
+        } else if let Some(last) = Self::recorded_last_active_sim_locked(state, scope)
             .filter(|l| valid_slots.contains(l) && has_rec(*l))
         {
             Some(last)
@@ -1968,7 +2550,7 @@ impl TrafficLedgerStore {
         };
 
         let last_offline_hint = if let Some(target) = offline_card {
-            let sum = Self::summary_locked(state, tz, target, scheme, None, now);
+            let sum = Self::summary_locked(state, scope, tz, target, scheme, None, now);
             format!(
                 "上次本地记录：{} {:.2} GB（{}）",
                 sum.cycle_used_label(),

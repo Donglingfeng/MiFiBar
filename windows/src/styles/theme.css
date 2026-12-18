@@ -350,6 +350,58 @@ button[data-action] * {
   color: var(--red);
 }
 
+/* Inline Read-Auth Prompt Banner (MU3353 partial read lock) */
+.read-auth-inline-wrap {
+  padding: 0 16px 8px 16px;
+  flex-shrink: 0;
+}
+
+.read-auth-inline-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7.5px 11px;
+  border-radius: 10px;
+  background: var(--orange-soft);
+  border: 1px solid var(--orange-border);
+}
+
+.read-auth-inline-icon {
+  color: var(--orange);
+  flex-shrink: 0;
+}
+
+.read-auth-inline-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.38;
+  color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.read-auth-inline-action {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  padding: 2px 0 2px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 0.12s ease-out;
+}
+
+.read-auth-inline-action:hover {
+  opacity: 0.8;
+}
+
 /* Main Body & Zero-Layout-Shift Overlay Scrollbar */
 .shell-body {
   position: relative;

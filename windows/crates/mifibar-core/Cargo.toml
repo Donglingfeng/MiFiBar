@@ -1,6 +1,6 @@
 [package]
 name = "mifibar-core"
-version = "1.1.7"
+version = "1.1.8"
 edition = "2021"
 description = "Cross-platform protocol, telemetry parser, anti-reset traffic ledger, updater, and state engine for MiFiBar"
 license = "MIT"

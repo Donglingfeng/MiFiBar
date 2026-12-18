@@ -310,6 +310,7 @@ public final class MiFiViewModel: ObservableObject {
         static let simSlotScheme = "com.mifibar.pref.simSlotScheme"
         static let cachedSnapshot = "com.mifibar.cache.snapshot"
         static let cachedSnapshotIP = "com.mifibar.cache.snapshotIP"
+        static let cachedDeviceScope = "com.mifibar.cache.deviceScope"
         static let smsDraftRecipient = "com.mifibar.draft.smsRecipient"
         static let smsDraftBody = "com.mifibar.draft.smsBody"
     }
@@ -365,6 +366,7 @@ public final class MiFiViewModel: ObservableObject {
     private var cachedLocalIdentity: LocalNetworkIdentity?
     private var lastDerivedDevicesInputs: DerivedDevicesInputs?
     private var shouldClearReadAuthLatchOnNextPoll: Bool = false
+    private var lastDeviceScopeContext: (ip: String, modelToken: String, scope: String)?
 
     private var lastRawStations: [RawStationEntry] = []
     private var lastUserIpAddr: String = ""
@@ -516,14 +518,25 @@ public final class MiFiViewModel: ObservableObject {
         self.lastPersistedSimSlotSchemeRaw = defaults.string(forKey: Keys.simSlotScheme)
         self.lastPersistedCachedSnapshotIP = defaults.string(forKey: Keys.cachedSnapshotIP)
 
-        // Restore cached snapshot (with live speeds nil so UI displays `—` until first refresh)
+        // Restore cached snapshot (with live speeds & transient read-auth banner nil until first refresh)
         if defaults.string(forKey: Keys.cachedSnapshotIP) == self.gatewayIP,
            let data = defaults.data(forKey: Keys.cachedSnapshot),
            var cached = try? self.jsonDecoder.decode(OverviewSnapshot.self, from: data) {
             cached.downloadMbps = nil
             cached.uploadMbps = nil
+            cached.readAuthErrorMessage = nil
             self.snapshot = cached
             self.lastPersistedCachedSnapshot = cached
+            if let savedScope = defaults.string(forKey: Keys.cachedDeviceScope)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !savedScope.isEmpty {
+                // View-only scope switch for offline display; NEVER claim `legacyOwnerDeviceScope` or probe ARP before real HTTP confirmation.
+                self.ledgerStore.setActiveDeviceScope(savedScope, canClaimLegacySlots: false)
+                self.lastDeviceScopeContext = (
+                    ip: self.gatewayIP,
+                    modelToken: Self.modelScopeToken(for: cached),
+                    scope: savedScope
+                )
+            }
         }
     }
 
@@ -593,6 +606,46 @@ public final class MiFiViewModel: ObservableObject {
     }
 
     // MARK: - Persistence & Local Identity Helpers
+
+    private static func isMU3353Snapshot(_ snap: OverviewSnapshot) -> Bool {
+        snap.modelName.uppercased() == "MU3353" || snap.firmwareVersion.uppercased().contains("MU3353")
+    }
+
+    private static func modelScopeToken(for snap: OverviewSnapshot) -> String {
+        let modelToken = snap.modelName.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return modelToken.isEmpty ? snap.deviceFamily.rawValue : modelToken
+    }
+
+    private func syncLedgerDeviceScope(for snap: OverviewSnapshot, ip: String) {
+        let modelToken = Self.modelScopeToken(for: snap)
+        let fallbackModelScope = "model:\(modelToken)@\(ip)"
+        let scope: String
+        if let rawMac = routeMonitor.lookupGatewayMac(gatewayIP: ip)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rawMac.isEmpty {
+            let macScope = "mac:\(ZteCrypto.shortCardHash(rawMac))"
+            ledgerStore.migrateDeviceScopeIfNeeded(from: fallbackModelScope, to: macScope)
+            scope = macScope
+        } else if let ctx = lastDeviceScopeContext,
+                  ctx.ip == ip,
+                  ctx.modelToken == modelToken,
+                  ctx.scope.hasPrefix("mac:") {
+            // Preserve the existing hardware MAC scope across transient ARP cache misses for the same IP & model.
+            scope = ctx.scope
+        } else {
+            scope = fallbackModelScope
+        }
+
+        lastDeviceScopeContext = (ip: ip, modelToken: modelToken, scope: scope)
+        let isMU3353 = Self.isMU3353Snapshot(snap)
+        let prevScope = ledgerStore.activeDeviceScope
+        ledgerStore.setActiveDeviceScope(scope, canClaimLegacySlots: !isMU3353)
+        if defaults.string(forKey: Keys.cachedDeviceScope) != scope {
+            defaults.set(scope, forKey: Keys.cachedDeviceScope)
+        }
+        if prevScope != scope {
+            objectWillChange.send()
+        }
+    }
 
     private func persistSnapshotMetadataAndCache(
         _ snap: OverviewSnapshot,
@@ -1110,6 +1163,7 @@ public final class MiFiViewModel: ObservableObject {
                 mergedSnap.uploadMbps = nil
 
                 let now = self.nowProvider()
+                self.syncLedgerDeviceScope(for: mergedSnap, ip: ip)
                 let prevLedgerRevision = self.ledgerStore.stateRevision
                 self.ledgerStore.ingestReading(
                     sim: mergedSnap.activeSim,
@@ -1281,8 +1335,10 @@ public final class MiFiViewModel: ObservableObject {
             while !Task.isCancelled {
                 let shouldContinue: Bool = await {
                     guard let self, self.isPopoverOpen else { return false }
-                    let fetchAllDetails = (tickIndex % 2 == 0)
-                    await self.performPollCycle(includeTabDetails: fetchAllDetails, supersedeInFlight: false)
+                    if !self.isWriteBusy {
+                        let fetchAllDetails = (tickIndex % 2 == 0)
+                        await self.performPollCycle(includeTabDetails: fetchAllDetails, supersedeInFlight: false)
+                    }
                     return self.isPopoverOpen
                 }()
                 guard shouldContinue, !Task.isCancelled else { break }
@@ -1305,6 +1361,9 @@ public final class MiFiViewModel: ObservableObject {
     }
 
     private func performPollCycle(includeTabDetails: Bool, supersedeInFlight: Bool) async {
+        if !supersedeInFlight && isWriteBusy {
+            return
+        }
         if supersedeInFlight {
             inFlightPollTask?.cancel()
             inFlightPollTask = nil
@@ -1319,6 +1378,7 @@ public final class MiFiViewModel: ObservableObject {
             await existing.value
             if includeTabDetails,
                !existingHadDetails,
+               !isWriteBusy,
                isOnline,
                epochAtWait == sessionEpoch,
                closeGenAtWait == popoverCloseGeneration,
@@ -1329,6 +1389,7 @@ public final class MiFiViewModel: ObservableObject {
                     userIpAddr: lastUserIpAddr,
                     unreadSmsCount: snapshot?.unreadSmsCount ?? 0,
                     includeTabDetails: true,
+                    isPostWrite: false,
                     epoch: epochAtWait,
                     closeGen: closeGenAtWait
                 )
@@ -1374,7 +1435,7 @@ public final class MiFiViewModel: ObservableObject {
 
         if shouldClearReadAuthLatchOnNextPoll {
             shouldClearReadAuthLatchOnNextPoll = false
-            await routerClient.clearReadAuthLatch(for: ip)
+            await routerClient.clearReadAuthLatch(for: ip, resetKeychainDenial: false)
         }
 
         do {
@@ -1404,6 +1465,7 @@ public final class MiFiViewModel: ObservableObject {
 
             // Update local anti-reset traffic ledger before publishing `snapshot`
             let now = nowProvider()
+            syncLedgerDeviceScope(for: mergedSnap, ip: ip)
             let prevLedgerRevision = ledgerStore.stateRevision
             ledgerStore.ingestReading(
                 sim: mergedSnap.activeSim,
@@ -1455,6 +1517,7 @@ public final class MiFiViewModel: ObservableObject {
                     userIpAddr: parsed.result.userIpAddr,
                     unreadSmsCount: mergedSnap.unreadSmsCount,
                     includeTabDetails: includeTabDetails,
+                    isPostWrite: isPostWrite,
                     epoch: epoch,
                     closeGen: closeGen
                 )
@@ -1500,12 +1563,17 @@ public final class MiFiViewModel: ObservableObject {
         userIpAddr: String,
         unreadSmsCount: Int,
         includeTabDetails: Bool,
+        isPostWrite: Bool,
         epoch: UInt64,
         closeGen: UInt64
     ) async {
+        let isMU3353 = (snapshot.map(Self.isMU3353Snapshot) == true)
+        let isMU3353ReadLocked = (isMU3353 && (snapshot?.readAuthErrorMessage?.isEmpty == false))
         guard epoch == sessionEpoch,
               closeGen == popoverCloseGeneration,
+              (isPostWrite || !isWriteBusy),
               snapshot?.isLockedAwaitingReadPassword != true,
+              !isMU3353ReadLocked,
               !Task.isCancelled else { return }
 
         // Reuse cached local network identity off MainActor (refreshed on network change, wake, and popover open)
@@ -1521,8 +1589,12 @@ public final class MiFiViewModel: ObservableObject {
             localId = fresh
         }
 
-        // Always update quick device count from `station_list` on Overview; fetch full ACL/SMS when needed
-        if selectedTab == .devices || (includeTabDetails && onlineDevices.isEmpty) {
+        // Always update quick device count from `station_list` on Overview; fetch full ACL/SMS when needed.
+        // On `MU3353`, `multi_data=1` overview never embeds `station_list` (`rawStations` is empty), so fetch standalone
+        // `station_list`/`lan_station_list` on `includeTabDetails` ticks and never wipe `onlineDevices` on odd ticks.
+        let shouldFetchDevices = (selectedTab == .devices)
+            || (includeTabDetails && (onlineDevices.isEmpty || (isMU3353 && rawStations.isEmpty)))
+        if shouldFetchDevices {
             if let devResult = try? await routerClient.fetchDevicesAndAcl(
                 ip: ip,
                 rawStations: rawStations,
@@ -1548,7 +1620,7 @@ public final class MiFiViewModel: ObservableObject {
                     localIdentity: localId
                 )
             }
-        } else {
+        } else if !(isMU3353 && rawStations.isEmpty) {
             // Keep online device count fresh from overview's `station_list` without extra requests
             let activeBlockedMacs = aclMode == "2" ? Set(blockedDevices.map(\.wireMac)) : Set<String>()
             let derivedInputs = DerivedDevicesInputs(
@@ -1696,6 +1768,8 @@ public final class MiFiViewModel: ObservableObject {
         lastUserIpAddr = ""
         lastActiveCellRadio = nil
         lastDerivedDevicesInputs = nil
+        lastDeviceScopeContext = nil
+        ledgerStore.setActiveDeviceScope(nil, canClaimLegacySlots: false)
     }
 
     private static func splitBandSummary(_ summary: String) -> (band: String?, bw: String?) {
@@ -1874,7 +1948,12 @@ public final class MiFiViewModel: ObservableObject {
     }
 
     private func refreshActiveTabDetails() async {
-        guard isOnline, snapshot?.isLockedAwaitingReadPassword != true else { return }
+        let isMU3353 = (snapshot.map(Self.isMU3353Snapshot) == true)
+        let isMU3353ReadLocked = (isMU3353 && (snapshot?.readAuthErrorMessage?.isEmpty == false))
+        guard isOnline,
+              !isWriteBusy,
+              snapshot?.isLockedAwaitingReadPassword != true,
+              !isMU3353ReadLocked else { return }
         activeTabDetailTask?.cancel()
         let ip = gatewayIP
         let epoch = sessionEpoch
@@ -1886,7 +1965,9 @@ public final class MiFiViewModel: ObservableObject {
         let task = Task { @MainActor [weak self] in
             guard let self,
                   self.isOnline,
+                  !self.isWriteBusy,
                   self.snapshot?.isLockedAwaitingReadPassword != true,
+                  !(self.snapshot.map(Self.isMU3353Snapshot) == true && self.snapshot?.readAuthErrorMessage?.isEmpty == false),
                   epoch == self.sessionEpoch,
                   closeGen == self.popoverCloseGeneration,
                   !Task.isCancelled else { return }
@@ -2359,6 +2440,7 @@ public final class MiFiViewModel: ObservableObject {
                 try credentials.savePassword(pwd, for: trimmedIP)
                 await client.clearRejectedLatch(for: trimmedIP)
             }
+            syncLedgerDeviceScope(for: parsed.snapshot, ip: trimmedIP)
             snapshot = parsed.snapshot
             persistSnapshotMetadataAndCache(parsed.snapshot, ip: trimmedIP, persistSnapshot: false)
             if !supportsSimSwitching && selectedTab == .sim {
@@ -2411,7 +2493,10 @@ public final class MiFiViewModel: ObservableObject {
         connectionFeedbackText = nil
         connectionFeedbackIsError = false
         let isCurrent = (ip == gatewayIP)
-        let needsReadAuth = isCurrent && (snapshot?.requiresAuthForRead == true)
+        let needsReadAuth = isCurrent && (
+            snapshot?.requiresAuthForRead == true
+            || snapshot.map(Self.isMU3353Snapshot) == true
+        )
         let client = routerClient
         Task { @MainActor [weak self] in
             await client.clearRejectedLatch(for: ip)
@@ -2488,6 +2573,7 @@ public final class MiFiViewModel: ObservableObject {
                 try await client.renameDevice(
                     ip: ip,
                     wireMac: device.wireMac,
+                    rawWireMac: device.rawWireMac,
                     newName: validName,
                     allowUnverifiedWrites: allowExp
                 )
@@ -2796,6 +2882,14 @@ public final class MiFiViewModel: ObservableObject {
     public static let cnbRepositoryURL = URL(string: "https://cnb.cool/xxooioo/MiFiBar")!
     public static let githubRepositoryURL = URL(string: "https://github.com/xxooioo/MiFiBar")!
     public static let defaultReleasesURL = URL(string: "https://cnb.cool/xxooioo/MiFiBar/-/releases/latest")!
+    public static let feedbackEmail = "adsyousb@163.com"
+
+    public func copyFeedbackEmail() {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(Self.feedbackEmail, forType: .string)
+        showToast("已复制反馈邮箱")
+    }
 
     public var currentAppVersion: String {
         appUpdater.currentVersion

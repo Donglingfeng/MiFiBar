@@ -35,7 +35,7 @@ pub use updater::{
     UpdaterHttpTransport, UpdaterPlatform, WindowsPePackageVerifier,
 };
 pub use view_model::{
-    pref_keys, BackgroundSamplingConfig, GatewayRouteMonitor, InMemoryLoginItemController,
-    InMemoryPlatformHooks, LoginItemControlling, LoginItemError, LoginItemStatus, MiFiViewModel,
-    MiFiViewModelOptions, PlatformHooks, ViewStateSnapshot,
+    pref_keys, BackgroundSamplingConfig, GatewayMacHook, GatewayRouteMonitor,
+    InMemoryLoginItemController, InMemoryPlatformHooks, LoginItemControlling, LoginItemError,
+    LoginItemStatus, MiFiViewModel, MiFiViewModelOptions, PlatformHooks, ViewStateSnapshot,
 };

@@ -1,6 +1,7 @@
 import "./styles/theme.css";
 import {
   renderBottomStatusBar,
+  renderInlineReadAuthBanner,
   renderOfflineGateView,
   renderReadAuthGateView,
   renderSegmentedTabBar,
@@ -36,6 +37,7 @@ import {
 } from "./views/DevicesView";
 import { renderOverviewView } from "./views/OverviewView";
 import {
+  FEEDBACK_EMAIL,
   renderSettingsView,
   type SettingsUiState,
 } from "./views/SettingsView";
@@ -295,6 +297,7 @@ function renderMainShell(state: AppViewStateDto): string {
     <div class="shell-root" data-key="main-shell">
       ${renderTopHeaderBar(state, isManualRefreshing)}
       ${showTabs ? renderSegmentedTabBar(state) : ""}
+      ${showTabs ? renderInlineReadAuthBanner(state) : ""}
       <main class="shell-body" data-key="shell-body">
         ${bodyHtml}
         ${toastHtml}
@@ -908,6 +911,9 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
       if (url) void HostIpc.openExternalUrl(url);
       break;
     }
+    case "copy-feedback-email":
+      void HostIpc.copyText(FEEDBACK_EMAIL, "已复制反馈邮箱");
+      break;
 
     // SIM Switch
     case "pick-sim-slot": {

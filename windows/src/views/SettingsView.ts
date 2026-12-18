@@ -11,6 +11,8 @@ import type {
   SimCardRaw,
 } from "../types";
 
+export const FEEDBACK_EMAIL = "adsyousb@163.com";
+
 export interface SettingsUiState {
   isCustomColorOpen: boolean;
   customHexDraft: string;
@@ -706,6 +708,20 @@ export function renderSettingsView(
               title="复制已自动脱敏的设备字段快照，用于反馈新机型适配"
               ${!state.isOnTargetNetwork || state.isExportingDiagnostic ? "disabled" : ""}
             >${state.isExportingDiagnostic ? "读取中…" : "复制快照"}</button>
+          </div>
+        </div>
+        <div class="hairline-divider"></div>
+        <div style="padding:8.5px 14px" class="card-header-row">
+          <span style="font-size:12px;color:var(--muted);flex-shrink:0">问题反馈</span>
+          <div style="display:flex;align-items:center;gap:8px;min-width:0">
+            <span class="text-ellipsis" style="font-size:11.5px;color:var(--muted)" title="${escapeHtml(FEEDBACK_EMAIL)}">${escapeHtml(FEEDBACK_EMAIL)}</span>
+            <button
+              type="button"
+              class="btn btn-canvas btn-canvas-accent btn-repo-chip"
+              style="flex-shrink:0"
+              data-action="copy-feedback-email"
+              title="复制反馈邮箱，反馈问题或新机型适配建议时可附带上方脱敏快照"
+            >复制邮箱</button>
           </div>
         </div>
         <div class="hairline-divider"></div>

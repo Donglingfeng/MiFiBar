@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct PhysicalAdapterSnapshot {
+    pub if_index: u32,
     pub is_usb_rndis_priority: bool,
     pub gateways: Vec<Ipv4Addr>,
     pub unicast_subnets: Vec<(u32, u32)>,
@@ -191,6 +192,23 @@ pub fn fresh_local_identity() -> LocalNetworkIdentity {
     identity_from_adapters(&adapters)
 }
 
+/// Zero-packet OS ARP cache lookup (`GetIpNetTable`) for `gateway_ip`.
+/// Returns normalized lowercase hardware MAC (`"5c:ff:a9:73:05:15"`) to distinguish multiple physical MiFi units sharing `192.168.0.1`.
+pub fn lookup_gateway_mac(gateway_ip: &str) -> Option<String> {
+    let trimmed = gateway_ip.trim();
+    if !GatewayIPValidator::is_valid_rfc1918(trimmed) {
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win32_lookup_gateway_mac(trimmed)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 pub fn build_native_route_monitor() -> GatewayRouteMonitor {
     GatewayRouteMonitor::new(
         Some(Arc::new(active_router_ips)),
@@ -198,6 +216,7 @@ pub fn build_native_route_monitor() -> GatewayRouteMonitor {
     )
     .with_local_identity_override(Arc::new(active_local_identity))
     .with_fresh_local_identity_override(Arc::new(fresh_local_identity))
+    .with_gateway_mac_override(Arc::new(lookup_gateway_mac))
 }
 
 /// Starts debounced (`300ms`) OS route & IPv4 interface change notifications on Windows.
@@ -327,7 +346,9 @@ fn win32_collect_adapters() -> Vec<PhysicalAdapterSnapshot> {
                 uni_ptr = uni.Next;
             }
 
+            let if_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
             snapshots.push(PhysicalAdapterSnapshot {
+                if_index,
                 is_usb_rndis_priority,
                 gateways,
                 unicast_subnets,
@@ -342,6 +363,133 @@ fn win32_collect_adapters() -> Vec<PhysicalAdapterSnapshot> {
     // Prioritize ZTE / Remote NDIS USB direct adapters ahead of generic Wi-Fi/Ethernet.
     snapshots.sort_by_key(|s| !s.is_usb_rndis_priority);
     snapshots
+}
+
+#[cfg(target_os = "windows")]
+fn win32_lookup_gateway_mac(gateway_ip: &str) -> Option<String> {
+    use mifibar_core::MacAddressHelper;
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetIpNetTable, MIB_IPNETROW_LH, MIB_IPNETTABLE,
+    };
+
+    const MIB_IPNET_TYPE_INVALID_VAL: u32 = 2;
+    const MIB_IPNET_TYPE_DYNAMIC_VAL: u32 = 3;
+    const MIB_IPNET_TYPE_STATIC_VAL: u32 = 4;
+    const MAX_ARP_BUF_BYTES: u32 = 4 * 1024 * 1024;
+
+    let target_v4: Ipv4Addr = gateway_ip.trim().parse().ok()?;
+    let target_u32 = u32::from(target_v4);
+    let adapters = query_active_adapters();
+    let mut gateway_if_indices: Vec<u32> = Vec::new();
+    let mut subnet_if_indices: Vec<u32> = Vec::new();
+    for adapter in &adapters {
+        if adapter.if_index == 0 {
+            continue;
+        }
+        if adapter.gateways.contains(&target_v4) && !gateway_if_indices.contains(&adapter.if_index)
+        {
+            gateway_if_indices.push(adapter.if_index);
+        }
+        let on_subnet = adapter.unicast_subnets.iter().any(|&(ip_u32, mask_u32)| {
+            (ip_u32 & 0xFFFF_0000) != 0xA9FE_0000
+                && mask_u32 >= 0xFF00_0000
+                && (ip_u32 & mask_u32) == (target_u32 & mask_u32)
+        });
+        if on_subnet && !subnet_if_indices.contains(&adapter.if_index) {
+            subnet_if_indices.push(adapter.if_index);
+        }
+    }
+    let preferred_if_indices = if !gateway_if_indices.is_empty() {
+        gateway_if_indices
+    } else {
+        subnet_if_indices
+    };
+
+    let mut buf_len: u32 = 16 * 1024;
+    let mut buffer = vec![0u64; (buf_len as usize).div_ceil(8)];
+    let mut succeeded = false;
+
+    for _ in 0..3 {
+        let rc = unsafe {
+            GetIpNetTable(
+                buffer.as_mut_ptr() as *mut MIB_IPNETTABLE,
+                &mut buf_len,
+                0,
+            )
+        };
+        if rc == NO_ERROR {
+            succeeded = true;
+            break;
+        }
+        if rc == ERROR_INSUFFICIENT_BUFFER {
+            if buf_len == 0 || buf_len > MAX_ARP_BUF_BYTES {
+                return None;
+            }
+            buffer.resize((buf_len as usize).div_ceil(8), 0);
+            continue;
+        }
+        return None;
+    }
+
+    let total_bytes = (buf_len as usize).min(buffer.len() * std::mem::size_of::<u64>());
+    if !succeeded || total_bytes < std::mem::size_of::<u32>() {
+        return None;
+    }
+
+    let base_ptr = buffer.as_ptr() as *const u8;
+    let table_ptr = buffer.as_ptr() as *const MIB_IPNETTABLE;
+    let num_entries = unsafe { (*table_ptr).dwNumEntries } as usize;
+    if num_entries == 0 {
+        return None;
+    }
+
+    let rows_ptr = unsafe { std::ptr::addr_of!((*table_ptr).table) as *const MIB_IPNETROW_LH };
+    let rows_offset = (rows_ptr as usize).saturating_sub(base_ptr as usize);
+    let row_size = std::mem::size_of::<MIB_IPNETROW_LH>();
+    let max_rows = total_bytes.saturating_sub(rows_offset) / row_size;
+    let count = num_entries.min(max_rows);
+    let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
+
+    // Prioritize DYNAMIC (3) / STATIC (4) entries on the active gateway/USB-RNDIS adapter (`dwIndex`),
+    // falling back to other interfaces or `OTHER (1)` only when no active dynamic/static entry exists.
+    let mut best: Option<((u8, usize), String)> = None;
+    for row in rows {
+        let entry_type = unsafe { row.Anonymous.dwType };
+        if entry_type == MIB_IPNET_TYPE_INVALID_VAL {
+            continue;
+        }
+        if Ipv4Addr::from(u32::from_be(row.dwAddr)) != target_v4 {
+            continue;
+        }
+        if row.dwPhysAddrLen != 6 {
+            continue;
+        }
+        let mac_bytes = &row.bPhysAddr[..6];
+        if !mac_bytes.iter().any(|&b| b != 0) || mac_bytes.iter().all(|&b| b == 0xFF) {
+            continue;
+        }
+        let raw_mac = format!(
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            mac_bytes[0], mac_bytes[1], mac_bytes[2], mac_bytes[3], mac_bytes[4], mac_bytes[5]
+        );
+        let Some(norm) = MacAddressHelper::normalize(&raw_mac) else {
+            continue;
+        };
+        let is_active_type =
+            entry_type == MIB_IPNET_TYPE_DYNAMIC_VAL || entry_type == MIB_IPNET_TYPE_STATIC_VAL;
+        let pref_pos = preferred_if_indices.iter().position(|&idx| idx == row.dwIndex);
+        let rank = match (is_active_type, pref_pos) {
+            (true, Some(pos)) => (0u8, pos),
+            (true, None) => (1u8, usize::MAX),
+            (false, Some(pos)) => (2u8, pos),
+            (false, None) => (3u8, usize::MAX),
+        };
+        if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+            best = Some((rank, norm.wire_lower));
+        }
+    }
+    best.map(|(_, mac)| mac)
 }
 
 #[cfg(target_os = "windows")]
@@ -502,6 +650,8 @@ mod tests {
         let _ = active_router_ips();
         let _ = active_local_identity();
         let _ = fresh_local_identity();
+        let _ = lookup_gateway_mac("192.168.0.1");
         assert!(!is_gateway_reachable("8.8.8.8"));
+        assert_eq!(lookup_gateway_mac("8.8.8.8"), None);
     }
 }

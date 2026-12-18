@@ -1398,6 +1398,41 @@ struct SettingsView: View {
                 .fill(theme.hairline)
                 .frame(height: 1)
 
+            HStack(spacing: 8) {
+                Text("问题反馈")
+                    .font(.system(size: 12))
+                    .foregroundColor(theme.muted)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                Spacer(minLength: 4)
+
+                Text(MiFiViewModel.feedbackEmail)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.muted)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                MagpieHoverFillButton(kind: .canvas(cornerRadius: 6)) {
+                    viewModel.copyFeedbackEmail()
+                } label: { isHovered in
+                    Text("复制邮箱")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(isHovered ? theme.accent : theme.text)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .contentShape(Rectangle())
+                }
+                .help("复制反馈邮箱，反馈问题或新机型适配建议时可附带上方脱敏快照")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8.5)
+
+            Rectangle()
+                .fill(theme.hairline)
+                .frame(height: 1)
+
             HStack(spacing: 6) {
                 Text("开源仓库")
                     .font(.system(size: 12))

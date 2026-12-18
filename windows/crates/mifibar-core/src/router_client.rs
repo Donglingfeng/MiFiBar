@@ -11,6 +11,7 @@ use crate::parser::{
     AclWireResponse, ParseError, ParsedOverviewResult, RawStationEntry, TelemetryParser,
 };
 use async_trait::async_trait;
+use chrono::Datelike;
 use reqwest_cookie_store::CookieStoreMutex;
 use serde::Deserialize;
 use serde_json::Value;
@@ -480,11 +481,24 @@ pub struct SmsAndCapacityResult {
     pub total: usize,
 }
 
+type AuthResultTuple = (String, String, bool);
+
 struct InFlightAuthEntry {
     id: u64,
-    rx: watch::Receiver<Option<Result<(String, String), RouterClientError>>>,
-    tx: watch::Sender<Option<Result<(String, String), RouterClientError>>>,
+    rx: watch::Receiver<Option<Result<AuthResultTuple, RouterClientError>>>,
+    tx: watch::Sender<Option<Result<AuthResultTuple, RouterClientError>>>,
     abort_handle: Option<AbortHandle>,
+}
+
+struct CachedSmsResult {
+    ip: String,
+    list_data: Vec<u8>,
+    sim_list_data: Option<Vec<u8>>,
+    cap_data: Option<Vec<u8>>,
+    red_encrypt_key: Option<Vec<u8>>,
+    day_key: i32,
+    tz_offset_seconds: i32,
+    result: SmsAndCapacityResult,
 }
 
 #[derive(Default)]
@@ -493,18 +507,28 @@ struct ClientState {
     next_auth_id: u64,
     cached_profile_by_ip: HashMap<String, ZteDeviceProfile>,
     session_cookie_header_by_ip: HashMap<String, String>,
+    red_encrypt_key_by_ip: HashMap<String, Vec<u8>>,
+    last_known_wa_version_by_ip: HashMap<String, String>,
+    last_known_cr_version_by_ip: HashMap<String, String>,
     has_active_read_session_by_ip: HashMap<String, bool>,
     mu3353_post_auth_telemetry_empty_by_ip: HashMap<String, bool>,
+    red_encrypt_negotiation_failed_by_ip: HashMap<String, bool>,
     read_auth_error_latch_by_ip: HashMap<String, String>,
+    locked_out_until_by_ip: HashMap<String, SystemTime>,
     rejected_password_digest_by_ip: HashMap<String, String>,
     in_flight_auth_by_ip: HashMap<String, InFlightAuthEntry>,
     ip_auth_serial_locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    ip_red_encrypt_locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    cached_sms_result: Option<CachedSmsResult>,
 }
+
+type NowProviderFn = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
 struct RouterClientInner {
     transport: Arc<dyn RouterHttpTransport>,
     credentials: Arc<dyn CredentialStoring>,
     poll_sleep: Duration,
+    now_provider: NowProviderFn,
     state: Mutex<ClientState>,
 }
 
@@ -526,9 +550,70 @@ impl RouterClient {
                 transport,
                 credentials,
                 poll_sleep: Duration::from_nanos(poll_sleep_ns.max(1)),
+                now_provider: Arc::new(SystemTime::now),
                 state: Mutex::new(ClientState::default()),
             }),
         }
+    }
+
+    pub fn with_now_provider<F>(self, provider: F) -> Self
+    where
+        F: Fn() -> SystemTime + Send + Sync + 'static,
+    {
+        Self {
+            inner: Arc::new(RouterClientInner {
+                transport: self.inner.transport.clone(),
+                credentials: self.inner.credentials.clone(),
+                poll_sleep: self.inner.poll_sleep,
+                now_provider: Arc::new(provider),
+                state: Mutex::new(ClientState::default()),
+            }),
+        }
+    }
+
+    fn now(&self) -> SystemTime {
+        (self.inner.now_provider)()
+    }
+
+    fn record_read_auth_latch_locked(
+        guard: &mut ClientState,
+        ip: &str,
+        err: &RouterClientError,
+        msg: String,
+        now: SystemTime,
+    ) {
+        guard
+            .read_auth_error_latch_by_ip
+            .insert(ip.to_string(), msg);
+        if let RouterClientError::LockedOut { seconds } = err {
+            let secs = (*seconds).max(1) as u64;
+            guard
+                .locked_out_until_by_ip
+                .insert(ip.to_string(), now + Duration::from_secs(secs));
+        } else {
+            guard.locked_out_until_by_ip.remove(ip);
+        }
+    }
+
+    fn active_latched_read_auth_message_locked(
+        guard: &mut ClientState,
+        ip: &str,
+        now: SystemTime,
+    ) -> Option<String> {
+        if let Some(&until) = guard.locked_out_until_by_ip.get(ip) {
+            match until.duration_since(now) {
+                Ok(rem) if !rem.is_zero() => {
+                    let rem_sec = rem.as_secs_f64().ceil().max(1.0) as i32;
+                    return Some(RouterClientError::LockedOut { seconds: rem_sec }.to_string());
+                }
+                _ => {
+                    guard.locked_out_until_by_ip.remove(ip);
+                    guard.read_auth_error_latch_by_ip.remove(ip);
+                    return None;
+                }
+            }
+        }
+        guard.read_auth_error_latch_by_ip.get(ip).cloned()
     }
 
     pub fn with_reqwest(credentials: Arc<dyn CredentialStoring>) -> Self {
@@ -544,15 +629,31 @@ impl RouterClient {
         let mut guard = self.inner.state.lock().unwrap();
         guard.rejected_password_digest_by_ip.remove(trimmed);
         guard.read_auth_error_latch_by_ip.remove(trimmed);
+        guard.locked_out_until_by_ip.remove(trimmed);
+        guard.red_encrypt_negotiation_failed_by_ip.remove(trimmed);
     }
 
     pub fn clear_read_auth_latch(&self, ip: Option<&str>) {
         let mut guard = self.inner.state.lock().unwrap();
         if let Some(target) = ip {
-            guard.read_auth_error_latch_by_ip.remove(target.trim());
+            let trimmed = target.trim();
+            guard.read_auth_error_latch_by_ip.remove(trimmed);
+            guard.locked_out_until_by_ip.remove(trimmed);
+            guard.red_encrypt_negotiation_failed_by_ip.remove(trimmed);
         } else {
             guard.read_auth_error_latch_by_ip.clear();
+            guard.locked_out_until_by_ip.clear();
+            guard.red_encrypt_negotiation_failed_by_ip.clear();
         }
+    }
+
+    fn red_encrypt_lock(&self, ip: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.inner.state.lock().unwrap();
+        guard
+            .ip_red_encrypt_locks
+            .entry(ip.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub fn reset_session(&self) {
@@ -566,6 +667,13 @@ impl RouterClient {
             guard
                 .session_cookie_header_by_ip
                 .retain(|k, _| k == keep_ip);
+            guard.red_encrypt_key_by_ip.retain(|k, _| k == keep_ip);
+            guard
+                .last_known_wa_version_by_ip
+                .retain(|k, _| k == keep_ip);
+            guard
+                .last_known_cr_version_by_ip
+                .retain(|k, _| k == keep_ip);
             guard
                 .has_active_read_session_by_ip
                 .retain(|k, _| k == keep_ip);
@@ -573,8 +681,19 @@ impl RouterClient {
                 .mu3353_post_auth_telemetry_empty_by_ip
                 .retain(|k, _| k == keep_ip);
             guard
+                .red_encrypt_negotiation_failed_by_ip
+                .retain(|k, _| k == keep_ip);
+            guard
                 .read_auth_error_latch_by_ip
                 .retain(|k, _| k == keep_ip);
+            guard.locked_out_until_by_ip.retain(|k, _| k == keep_ip);
+            if guard
+                .cached_sms_result
+                .as_ref()
+                .is_some_and(|c| c.ip != keep_ip)
+            {
+                guard.cached_sms_result = None;
+            }
             let removed_keys: Vec<String> = guard
                 .in_flight_auth_by_ip
                 .keys()
@@ -601,9 +720,15 @@ impl RouterClient {
         }
         guard.cached_profile_by_ip.clear();
         guard.session_cookie_header_by_ip.clear();
+        guard.red_encrypt_key_by_ip.clear();
+        guard.last_known_wa_version_by_ip.clear();
+        guard.last_known_cr_version_by_ip.clear();
         guard.has_active_read_session_by_ip.clear();
         guard.mu3353_post_auth_telemetry_empty_by_ip.clear();
+        guard.red_encrypt_negotiation_failed_by_ip.clear();
         guard.read_auth_error_latch_by_ip.clear();
+        guard.locked_out_until_by_ip.clear();
+        guard.cached_sms_result = None;
         drop(guard);
 
         self.inner.transport.reset_cookies();
@@ -613,14 +738,14 @@ impl RouterClient {
         match profile.family {
             ZteDeviceFamily::F50Pro => {
                 // Keep `MU3356` strictly on the 1-RTT `OVERVIEW_CMD_LIST` fast path; route `MU3353`
-                // (F50 Pro Refresh / `BD_CNMU3353*`) through `T760_GENERIC_CMD_LIST` so fallback
-                // `Z5g_*`, `wan_active_band`, `monthly_*`, and `cpu_temp` keys are queried.
+                // (F50 Pro Refresh / `BD_CNMU3353*`) through `MU3353_CMD_LIST` so `simcard_active_slot_temp_web`,
+                // `usim_esim_type`, `ThermSensorTemp_0`, `network_Z5g_CELLINFO_band`, and `Z5g_*` are queried.
                 if profile
                     .probed_model_name
                     .as_deref()
                     .is_some_and(|m| m.eq_ignore_ascii_case("MU3353"))
                 {
-                    TelemetryParser::T760_GENERIC_CMD_LIST
+                    TelemetryParser::MU3353_CMD_LIST
                 } else {
                     TelemetryParser::OVERVIEW_CMD_LIST
                 }
@@ -809,15 +934,74 @@ impl RouterClient {
             )
             .with_cached_hardware_version(cached_hw),
         );
+        let wa_trim = snap.firmware_version.trim();
+        if !wa_trim.is_empty() {
+            guard
+                .last_known_wa_version_by_ip
+                .insert(ip.to_string(), wa_trim.to_string());
+        }
+        let cr_trim = snap.cr_version.trim();
+        if !cr_trim.is_empty() {
+            guard
+                .last_known_cr_version_by_ip
+                .insert(ip.to_string(), cr_trim.to_string());
+        }
     }
 
-    fn evict_cached_device_state(&self, ip: &str) {
+    fn cache_known_versions(&self, ip: &str, wa: &str, cr: &str) {
+        let wa_trim = wa.trim();
+        let cr_trim = cr.trim();
+        if wa_trim.is_empty() && cr_trim.is_empty() {
+            return;
+        }
         let mut guard = self.inner.state.lock().unwrap();
-        guard.cached_profile_by_ip.remove(ip);
-        guard.session_cookie_header_by_ip.remove(ip);
-        guard.has_active_read_session_by_ip.remove(ip);
-        guard.mu3353_post_auth_telemetry_empty_by_ip.remove(ip);
-        guard.read_auth_error_latch_by_ip.remove(ip);
+        if !wa_trim.is_empty() {
+            guard
+                .last_known_wa_version_by_ip
+                .insert(ip.to_string(), wa_trim.to_string());
+        }
+        if !cr_trim.is_empty() {
+            guard
+                .last_known_cr_version_by_ip
+                .insert(ip.to_string(), cr_trim.to_string());
+        }
+    }
+
+    const MU3353_MISSING_PASSWORD_PROMPT: &'static str =
+        "焕新版 F50 Pro 需在设置页填写后台管理密码，方可读取流量、设备与短信";
+
+    fn evict_cached_device_state(&self, ip: &str) {
+        {
+            let mut guard = self.inner.state.lock().unwrap();
+            guard.cached_profile_by_ip.remove(ip);
+            guard.session_cookie_header_by_ip.remove(ip);
+            guard.red_encrypt_key_by_ip.remove(ip);
+            guard.last_known_wa_version_by_ip.remove(ip);
+            guard.last_known_cr_version_by_ip.remove(ip);
+            guard.has_active_read_session_by_ip.remove(ip);
+            guard.mu3353_post_auth_telemetry_empty_by_ip.remove(ip);
+            guard.red_encrypt_negotiation_failed_by_ip.remove(ip);
+            guard.read_auth_error_latch_by_ip.remove(ip);
+            guard.locked_out_until_by_ip.remove(ip);
+            guard.rejected_password_digest_by_ip.remove(ip);
+            if guard
+                .cached_sms_result
+                .as_ref()
+                .is_some_and(|c| c.ip == ip)
+            {
+                guard.cached_sms_result = None;
+            }
+        }
+        self.inner.transport.reset_cookies();
+    }
+
+    fn is_mu3353_profile(profile: Option<&ZteDeviceProfile>) -> bool {
+        profile.is_some_and(|p| {
+            p.family == ZteDeviceFamily::F50Pro
+                && p.probed_model_name
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("MU3353"))
+        })
     }
 
     fn parse_overview_or_evict(
@@ -860,9 +1044,13 @@ impl RouterClient {
         parsed: &ParsedOverviewResult,
         profile: Option<&ZteDeviceProfile>,
     ) -> bool {
-        Self::is_mu3353_model(&parsed.snapshot, profile)
-            && parsed.snapshot.active_sim.is_none()
-            && parsed.rx_bytes.is_none()
+        if !Self::is_mu3353_model(&parsed.snapshot, profile) {
+            return false;
+        }
+        if parsed.loginfo.eq_ignore_ascii_case("ok") {
+            return false;
+        }
+        parsed.rx_bytes.is_none()
             && parsed.tx_bytes.is_none()
             && parsed.snapshot.cr_version.is_empty()
     }
@@ -875,7 +1063,7 @@ impl RouterClient {
     ) -> Result<ParsedOverviewResult, RouterClientError> {
         let query = format!(
             "isTest=false&cmd={}&multi_data=1",
-            TelemetryParser::T760_GENERIC_CMD_LIST
+            TelemetryParser::MU3353_CMD_LIST
         );
         let retry_data = self.send_get(ip, &query, false).await?;
         let mut refined_profile = profile;
@@ -922,6 +1110,7 @@ impl RouterClient {
                         .insert(ip.to_string(), true);
                     guard.mu3353_post_auth_telemetry_empty_by_ip.remove(ip);
                     guard.read_auth_error_latch_by_ip.remove(ip);
+                    guard.locked_out_until_by_ip.remove(ip);
                 }
                 ok
             };
@@ -965,14 +1154,28 @@ impl RouterClient {
         allow_session_auth: bool,
         used_cookie_header: Option<String>,
     ) -> Result<ParsedOverviewResult, RouterClientError> {
-        if !allow_session_auth || !Self::is_mu3353_partial_read_locked(&parsed, Some(&profile)) {
+        if !Self::is_mu3353_partial_read_locked(&parsed, Some(&profile)) {
+            let mut guard = self.inner.state.lock().unwrap();
+            guard
+                .has_active_read_session_by_ip
+                .insert(ip.to_string(), true);
+            guard.read_auth_error_latch_by_ip.remove(ip);
+            guard.locked_out_until_by_ip.remove(ip);
+            return Ok(parsed);
+        }
+        if !allow_session_auth {
             return Ok(parsed);
         }
 
         enum CookieDisposition {
-            SkipLatched,
+            LatchedError(String),
+            PostAuthEmpty,
+            MissingPassword,
             ReuseFreshCookie(u64),
-            Authenticate { reset_stale_cookies: bool, gen_before_auth: u64 },
+            Authenticate {
+                reset_stale_cookies: bool,
+                gen_before_auth: u64,
+            },
         }
 
         let has_saved_pwd = self
@@ -981,17 +1184,22 @@ impl RouterClient {
             .read_password(ip)
             .is_some_and(|p| !p.is_empty());
 
+        let now = self.now();
         let disposition = {
             let mut guard = self.inner.state.lock().unwrap();
             let gen_now = guard.session_generation;
-            let latched_err = guard.read_auth_error_latch_by_ip.contains_key(ip);
+            let latched_err = Self::active_latched_read_auth_message_locked(&mut guard, ip, now);
             let post_auth_empty = guard
                 .mu3353_post_auth_telemetry_empty_by_ip
                 .get(ip)
                 .copied()
                 .unwrap_or(false);
-            if latched_err || post_auth_empty || !has_saved_pwd {
-                CookieDisposition::SkipLatched
+            if let Some(msg) = latched_err {
+                CookieDisposition::LatchedError(msg)
+            } else if post_auth_empty {
+                CookieDisposition::PostAuthEmpty
+            } else if !has_saved_pwd {
+                CookieDisposition::MissingPassword
             } else {
                 let serial_locked = guard
                     .ip_auth_serial_locks
@@ -1022,6 +1230,7 @@ impl RouterClient {
                             .has_active_read_session_by_ip
                             .insert(ip.to_string(), false);
                         guard.session_cookie_header_by_ip.remove(ip);
+                        guard.red_encrypt_key_by_ip.remove(ip);
                     }
                     CookieDisposition::Authenticate {
                         reset_stale_cookies: should_reset,
@@ -1032,7 +1241,18 @@ impl RouterClient {
         };
 
         let gen_before_auth = match disposition {
-            CookieDisposition::SkipLatched => return Ok(parsed),
+            CookieDisposition::LatchedError(msg) => {
+                let mut locked = parsed;
+                locked.snapshot.read_auth_error_message = Some(msg);
+                return Ok(locked);
+            }
+            CookieDisposition::PostAuthEmpty => return Ok(parsed),
+            CookieDisposition::MissingPassword => {
+                let mut locked = parsed;
+                locked.snapshot.read_auth_error_message =
+                    Some(Self::MU3353_MISSING_PASSWORD_PROMPT.to_string());
+                return Ok(locked);
+            }
             CookieDisposition::ReuseFreshCookie(gen_now) => {
                 return self
                     .fetch_mu3353_post_auth_overview(ip, profile, gen_now)
@@ -1055,13 +1275,23 @@ impl RouterClient {
                     .await
             }
             Err(auth_err) if auth_err.is_non_fatal_read_auth_error() => {
-                let mut guard = self.inner.state.lock().unwrap();
-                if guard.session_generation == gen_before_auth {
-                    guard
-                        .read_auth_error_latch_by_ip
-                        .insert(ip.to_string(), auth_err.to_string());
+                let err_msg = auth_err.to_string();
+                let now_err = self.now();
+                {
+                    let mut guard = self.inner.state.lock().unwrap();
+                    if guard.session_generation == gen_before_auth {
+                        Self::record_read_auth_latch_locked(
+                            &mut guard,
+                            ip,
+                            &auth_err,
+                            err_msg.clone(),
+                            now_err,
+                        );
+                    }
                 }
-                Ok(parsed)
+                let mut locked = parsed;
+                locked.snapshot.read_auth_error_message = Some(err_msg);
+                Ok(locked)
             }
             Err(e) => Err(e),
         }
@@ -1105,8 +1335,7 @@ impl RouterClient {
                         .as_deref()
                         .is_some_and(|m| m.eq_ignore_ascii_case("MU3353"));
                     let cur_is_3353 = Self::is_mu3353_model(&parsed.snapshot, None);
-                    let cur_is_3356 = parsed.snapshot.model_name.eq_ignore_ascii_case("MU3356");
-                    !(cur_is_3353 && !prev_is_3353) && !(cur_is_3356 && prev_is_3353)
+                    cur_is_3353 == prev_is_3353
                 });
             if same_cmd_route {
                 self.update_cached_profile_from_snapshot(
@@ -1318,15 +1547,17 @@ impl RouterClient {
             return Ok(parsed);
         }
 
+        let now = self.now();
         let (has_active_session, latched_read_err) = {
-            let guard = self.inner.state.lock().unwrap();
+            let mut guard = self.inner.state.lock().unwrap();
+            let latched = Self::active_latched_read_auth_message_locked(&mut guard, ip, now);
             (
                 guard
                     .has_active_read_session_by_ip
                     .get(ip)
                     .copied()
                     .unwrap_or(false),
-                guard.read_auth_error_latch_by_ip.get(ip).cloned(),
+                latched,
             )
         };
 
@@ -1345,6 +1576,7 @@ impl RouterClient {
                 let mut guard = self.inner.state.lock().unwrap();
                 if guard.session_generation == gen_at_start {
                     guard.read_auth_error_latch_by_ip.remove(ip);
+                    guard.locked_out_until_by_ip.remove(ip);
                     guard
                         .has_active_read_session_by_ip
                         .insert(ip.to_string(), true);
@@ -1402,12 +1634,17 @@ impl RouterClient {
                 }
                 Err(auth_err) if auth_err.is_non_fatal_read_auth_error() => {
                     let msg = auth_err.to_string();
+                    let now_err = self.now();
                     {
                         let mut guard = self.inner.state.lock().unwrap();
                         if guard.session_generation == gen_before_reauth {
-                            guard
-                                .read_auth_error_latch_by_ip
-                                .insert(ip.to_string(), msg.clone());
+                            Self::record_read_auth_latch_locked(
+                                &mut guard,
+                                ip,
+                                &auth_err,
+                                msg.clone(),
+                                now_err,
+                            );
                         }
                     }
                     parsed.snapshot.read_auth_error_message = Some(msg);
@@ -1439,6 +1676,7 @@ impl RouterClient {
                     guard
                         .read_auth_error_latch_by_ip
                         .insert(ip.to_string(), F40_STILL_LOCKED_ERR.to_string());
+                    guard.locked_out_until_by_ip.remove(ip);
                 }
                 retry_parsed.snapshot.read_auth_error_message =
                     Some(F40_STILL_LOCKED_ERR.to_string());
@@ -1488,12 +1726,17 @@ impl RouterClient {
             }
             Err(auth_err) if auth_err.is_non_fatal_read_auth_error() => {
                 let msg = auth_err.to_string();
+                let now_err = self.now();
                 {
                     let mut guard = self.inner.state.lock().unwrap();
                     if guard.session_generation == gen_before_auth {
-                        guard
-                            .read_auth_error_latch_by_ip
-                            .insert(ip.to_string(), msg.clone());
+                        Self::record_read_auth_latch_locked(
+                            &mut guard,
+                            ip,
+                            &auth_err,
+                            msg.clone(),
+                            now_err,
+                        );
                     }
                 }
                 let fallback_data = match initial_raw_data {
@@ -1526,6 +1769,7 @@ impl RouterClient {
                 guard
                     .read_auth_error_latch_by_ip
                     .insert(ip.to_string(), F40_STILL_LOCKED_ERR.to_string());
+                guard.locked_out_until_by_ip.remove(ip);
             }
             parsed.snapshot.read_auth_error_message = Some(F40_STILL_LOCKED_ERR.to_string());
         }
@@ -1549,6 +1793,7 @@ impl RouterClient {
                 let mut guard = self.inner.state.lock().unwrap();
                 if guard.session_generation == gen_before_auth {
                     guard.read_auth_error_latch_by_ip.remove(ip.trim());
+                    guard.locked_out_until_by_ip.remove(ip.trim());
                     guard.mu3353_post_auth_telemetry_empty_by_ip.remove(ip.trim());
                 }
                 guard.cached_profile_by_ip.get(ip).cloned()
@@ -1574,21 +1819,92 @@ impl RouterClient {
         user_ip_addr: &str,
         local_identity: &LocalNetworkIdentity,
     ) -> Result<DevicesAndAclResult, RouterClientError> {
-        let is_f40 = self
-            .inner
-            .state
-            .lock()
-            .unwrap()
-            .cached_profile_by_ip
-            .get(ip)
-            .is_some_and(|p| p.family == ZteDeviceFamily::F40RedCap);
+        let now = self.now();
+        let (is_f40, is_mu3353, needs_pre_auth, gen_before_auth) = {
+            let mut guard = self.inner.state.lock().unwrap();
+            let latched = Self::active_latched_read_auth_message_locked(&mut guard, ip, now);
+            let prof = guard.cached_profile_by_ip.get(ip);
+            let is_f40 = prof.is_some_and(|p| p.family == ZteDeviceFamily::F40RedCap);
+            let is_mu3353 = Self::is_mu3353_profile(prof);
+            let has_active = guard
+                .has_active_read_session_by_ip
+                .get(ip)
+                .copied()
+                .unwrap_or(false);
+            let post_auth_empty = guard
+                .mu3353_post_auth_telemetry_empty_by_ip
+                .get(ip)
+                .copied()
+                .unwrap_or(false);
+            (
+                is_f40,
+                is_mu3353,
+                is_mu3353
+                    && raw_stations.is_empty()
+                    && !has_active
+                    && !post_auth_empty
+                    && latched.is_none(),
+                guard.session_generation,
+            )
+        };
 
         let host_query = "isTest=false&cmd=hostNameList";
         let acl_query = "isTest=false&cmd=queryDeviceAccessControlList";
+        let mut owned_stations: Option<Vec<RawStationEntry>> = None;
 
         let (h_data, a_data) = if is_f40 {
             let h = self.optional_get_propagating_cancel(ip, host_query).await?;
             let a = self.optional_get_propagating_cancel(ip, acl_query).await?;
+            (h, a)
+        } else if is_mu3353 && raw_stations.is_empty() {
+            if needs_pre_auth
+                && self
+                    .inner
+                    .credentials
+                    .read_password(ip)
+                    .is_some_and(|p| !p.is_empty())
+            {
+                match self.ensure_authenticated(ip, None, false).await {
+                    Ok(_) => {}
+                    Err(RouterClientError::Cancelled) => return Err(RouterClientError::Cancelled),
+                    Err(auth_err) if auth_err.is_non_fatal_read_auth_error() => {
+                        let msg = auth_err.to_string();
+                        let now_err = self.now();
+                        let mut guard = self.inner.state.lock().unwrap();
+                        if guard.session_generation == gen_before_auth {
+                            Self::record_read_auth_latch_locked(
+                                &mut guard,
+                                ip,
+                                &auth_err,
+                                msg,
+                                now_err,
+                            );
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            let (h, a, s_data, ls_data) = tokio::try_join!(
+                self.optional_get_propagating_cancel(ip, host_query),
+                self.optional_get_propagating_cancel(ip, acl_query),
+                self.optional_get_propagating_cancel(ip, "isTest=false&cmd=station_list"),
+                self.optional_get_propagating_cancel(ip, "isTest=false&cmd=lan_station_list")
+            )?;
+            let mut seen_macs = HashSet::new();
+            let mut combined = Vec::new();
+            for blob in [s_data, ls_data].into_iter().flatten() {
+                for entry in TelemetryParser::parse_raw_stations(&blob) {
+                    if let Some(raw_mac) = entry.mac_addr.as_ref().map(|s| s.trimmed()) {
+                        if let Some(norm) = MacAddressHelper::normalize(raw_mac) {
+                            if !seen_macs.insert(norm.wire_lower) {
+                                continue;
+                            }
+                        }
+                    }
+                    combined.push(entry);
+                }
+            }
+            owned_stations = Some(combined);
             (h, a)
         } else {
             tokio::try_join!(
@@ -1597,9 +1913,10 @@ impl RouterClient {
             )?
         };
 
-        let host_map = h_data
+        let effective_stations = owned_stations.as_deref().unwrap_or(raw_stations);
+        let (exact_host_map, host_map) = h_data
             .as_deref()
-            .map(TelemetryParser::parse_host_name_map)
+            .map(TelemetryParser::parse_host_name_maps)
             .unwrap_or_default();
         let acl = a_data
             .as_deref()
@@ -1611,9 +1928,10 @@ impl RouterClient {
         } else {
             HashSet::new()
         };
-        let online = TelemetryParser::parse_connected_devices(
-            raw_stations,
+        let online = TelemetryParser::parse_connected_devices_with_exact_overrides(
+            effective_stations,
             &host_map,
+            &exact_host_map,
             user_ip_addr,
             &local_identity.ipv4_addresses,
             &local_identity.mac_addresses_lower,
@@ -1635,19 +1953,66 @@ impl RouterClient {
         now: SystemTime,
         tz: CivilTimeZone,
     ) -> Result<SmsAndCapacityResult, RouterClientError> {
-        let is_f40 = self
-            .inner
-            .state
-            .lock()
-            .unwrap()
-            .cached_profile_by_ip
-            .get(ip)
-            .is_some_and(|p| p.family == ZteDeviceFamily::F40RedCap);
+        let latch_now = self.now();
+        let (is_f40, is_mu3353, needs_initial_red_auth, gen_before_initial_auth) = {
+            let mut guard = self.inner.state.lock().unwrap();
+            let latched = Self::active_latched_read_auth_message_locked(&mut guard, ip, latch_now);
+            let prof = guard.cached_profile_by_ip.get(ip);
+            let is_f40 = prof.is_some_and(|p| p.family == ZteDeviceFamily::F40RedCap);
+            let is_mu3353 = Self::is_mu3353_profile(prof);
+            let post_auth_empty = guard
+                .mu3353_post_auth_telemetry_empty_by_ip
+                .get(ip)
+                .copied()
+                .unwrap_or(false);
+            let red_neg_failed = guard
+                .red_encrypt_negotiation_failed_by_ip
+                .get(ip)
+                .copied()
+                .unwrap_or(false);
+            let needs_auth = is_mu3353
+                && !guard.red_encrypt_key_by_ip.contains_key(ip)
+                && !post_auth_empty
+                && !red_neg_failed
+                && latched.is_none();
+            (is_f40, is_mu3353, needs_auth, guard.session_generation)
+        };
+        if needs_initial_red_auth
+            && self
+                .inner
+                .credentials
+                .read_password(ip)
+                .is_some_and(|p| !p.is_empty())
+        {
+            match self.ensure_authenticated(ip, None, false).await {
+                Ok(_) => {
+                    let mut guard = self.inner.state.lock().unwrap();
+                    if guard.session_generation == gen_before_initial_auth
+                        && !guard.red_encrypt_key_by_ip.contains_key(ip)
+                    {
+                        guard
+                            .red_encrypt_negotiation_failed_by_ip
+                            .insert(ip.to_string(), true);
+                    }
+                }
+                Err(RouterClientError::Cancelled) => return Err(RouterClientError::Cancelled),
+                Err(auth_err) if auth_err.is_non_fatal_read_auth_error() => {
+                    let msg = auth_err.to_string();
+                    let now_err = self.now();
+                    let mut guard = self.inner.state.lock().unwrap();
+                    if guard.session_generation == gen_before_initial_auth {
+                        Self::record_read_auth_latch_locked(&mut guard, ip, &auth_err, msg, now_err);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
 
         let sms_query = "isTest=false&cmd=sms_data_total&page=0&data_per_page=500&mem_store=1&tags=10&order_by=order%20by%20id%20desc";
+        let sim_sms_query = "isTest=false&cmd=sms_data_total&page=0&data_per_page=200&mem_store=0&tags=10&order_by=order%20by%20id%20desc";
         let cap_query = "isTest=false&cmd=sms_capacity_info";
 
-        let (l_data, c_data) = if is_f40 {
+        let (mut l_data, c_data) = if is_f40 {
             let l = self.send_get(ip, sms_query, false).await?;
             let c = self.optional_get_propagating_cancel(ip, cap_query).await?;
             (l, c)
@@ -1658,17 +2023,232 @@ impl RouterClient {
             )?
         };
 
-        let items = TelemetryParser::parse_sms_list(&l_data, now, tz);
-        let (used, total) = c_data
+        let cap_details = c_data
             .as_deref()
-            .and_then(TelemetryParser::parse_sms_capacity)
-            .unwrap_or((items.len(), 150));
+            .and_then(TelemetryParser::parse_sms_capacity_details);
+        let mut sim_list_data = if is_mu3353 && cap_details.is_some_and(|d| d.2 > 0) {
+            self.optional_get_propagating_cancel(ip, sim_sms_query)
+                .await?
+        } else {
+            None
+        };
 
-        Ok(SmsAndCapacityResult {
-            used: used.max(items.len()),
+        let mut active_red_key = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .red_encrypt_key_by_ip
+            .get(ip)
+            .cloned();
+
+        let dt_now = tz.to_datetime(now);
+        let cur_day_key =
+            dt_now.year() * 10_000 + (dt_now.month() as i32) * 100 + (dt_now.day() as i32);
+        let tz_offset = tz.offset_seconds();
+
+        {
+            let guard = self.inner.state.lock().unwrap();
+            if let Some(ref cached) = guard.cached_sms_result {
+                if cached.ip == ip
+                    && cached.day_key == cur_day_key
+                    && cached.tz_offset_seconds == tz_offset
+                    && cached.red_encrypt_key == active_red_key
+                    && cached.list_data == l_data
+                    && cached.sim_list_data == sim_list_data
+                    && cached.cap_data == c_data
+                {
+                    return Ok(cached.result.clone());
+                }
+            }
+        }
+
+        let (mut items, had_decrypt_fail) = TelemetryParser::parse_sms_list_with_status(
+            &l_data,
+            now,
+            tz,
+            active_red_key.as_deref(),
+        );
+        let (mut sim_items, had_sim_decrypt_fail) = match sim_list_data.as_deref() {
+            Some(s_data) => TelemetryParser::parse_sms_list_with_status(
+                s_data,
+                now,
+                tz,
+                active_red_key.as_deref(),
+            ),
+            None => (Vec::new(), false),
+        };
+
+        // If `MU3353` session key rotated or timed out between overview and SMS fetch, re-negotiate once and retry.
+        if is_mu3353 && (had_decrypt_fail || had_sim_decrypt_fail) {
+            let retry_now = self.now();
+            let (can_retry, gen_before_retry) = {
+                let mut guard = self.inner.state.lock().unwrap();
+                let is_latched =
+                    Self::active_latched_read_auth_message_locked(&mut guard, ip, retry_now)
+                        .is_some();
+                let post_auth_empty = guard
+                    .mu3353_post_auth_telemetry_empty_by_ip
+                    .get(ip)
+                    .copied()
+                    .unwrap_or(false);
+                let red_neg_failed = guard
+                    .red_encrypt_negotiation_failed_by_ip
+                    .get(ip)
+                    .copied()
+                    .unwrap_or(false);
+                (
+                    !is_latched && !post_auth_empty && !red_neg_failed,
+                    guard.session_generation,
+                )
+            };
+            if can_retry {
+                // Wait for any in-flight `send_sms` RED_ENCRYPT write on this IP before inspecting/evicting the key.
+                {
+                    let red_lock = self.red_encrypt_lock(ip);
+                    let _guard = red_lock.lock().await;
+                }
+                let concurrent_refreshed = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap()
+                    .red_encrypt_key_by_ip
+                    .get(ip)
+                    .cloned()
+                    .filter(|k| active_red_key.as_deref() != Some(k.as_slice()));
+
+                let refreshed_key = if let Some(rk) = concurrent_refreshed {
+                    Some(rk)
+                } else if self
+                    .inner
+                    .credentials
+                    .read_password(ip)
+                    .is_some_and(|p| !p.is_empty())
+                {
+                    self.inner
+                        .state
+                        .lock()
+                        .unwrap()
+                        .red_encrypt_key_by_ip
+                        .remove(ip);
+                    match self.ensure_authenticated(ip, None, false).await {
+                        Ok(_) => {
+                            let mut guard = self.inner.state.lock().unwrap();
+                            if guard.session_generation == gen_before_retry {
+                                let rk = guard.red_encrypt_key_by_ip.get(ip).cloned();
+                                if rk.is_none() {
+                                    guard
+                                        .red_encrypt_negotiation_failed_by_ip
+                                        .insert(ip.to_string(), true);
+                                }
+                                rk
+                            } else {
+                                None
+                            }
+                        }
+                        Err(RouterClientError::Cancelled) => {
+                            return Err(RouterClientError::Cancelled);
+                        }
+                        Err(auth_err) if auth_err.is_non_fatal_read_auth_error() => {
+                            let msg = auth_err.to_string();
+                            let now_err = self.now();
+                            let mut guard = self.inner.state.lock().unwrap();
+                            if guard.session_generation == gen_before_retry {
+                                Self::record_read_auth_latch_locked(
+                                    &mut guard,
+                                    ip,
+                                    &auth_err,
+                                    msg,
+                                    now_err,
+                                );
+                            }
+                            None
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(rk) = refreshed_key {
+                    active_red_key = Some(rk);
+                    if let Ok(retry_list) = self.send_get(ip, sms_query, false).await {
+                        l_data = retry_list;
+                    }
+                    let (retry_items, retry_fail) = TelemetryParser::parse_sms_list_with_status(
+                        &l_data,
+                        now,
+                        tz,
+                        active_red_key.as_deref(),
+                    );
+                    items = retry_items;
+                    let mut retry_sim_fail = false;
+                    if sim_list_data.is_some() {
+                        sim_list_data = self
+                            .optional_get_propagating_cancel(ip, sim_sms_query)
+                            .await?;
+                        if let Some(ref s_data) = sim_list_data {
+                            let (rs_items, rs_fail) = TelemetryParser::parse_sms_list_with_status(
+                                s_data,
+                                now,
+                                tz,
+                                active_red_key.as_deref(),
+                            );
+                            sim_items = rs_items;
+                            retry_sim_fail = rs_fail;
+                        }
+                    }
+                    if retry_fail || retry_sim_fail {
+                        self.inner
+                            .state
+                            .lock()
+                            .unwrap()
+                            .red_encrypt_negotiation_failed_by_ip
+                            .insert(ip.to_string(), true);
+                    }
+                }
+            }
+        }
+
+        if !sim_items.is_empty() {
+            let mut seen_ids: HashSet<String> = items.iter().map(|m| m.id.clone()).collect();
+            for sim_item in sim_items {
+                if seen_ids.insert(sim_item.id.clone()) {
+                    items.push(sim_item);
+                }
+            }
+            items.sort_by(|a, b| {
+                if let (Ok(ia), Ok(ib)) = (a.id.parse::<i64>(), b.id.parse::<i64>()) {
+                    if ia != ib {
+                        return ib.cmp(&ia);
+                    }
+                }
+                b.id.cmp(&a.id)
+            });
+        }
+
+        let total = cap_details.map(|d| d.1).unwrap_or(150);
+        let reported_used = cap_details
+            .map(|(nv_used, _, sim_used, _)| nv_used + if is_mu3353 { sim_used } else { 0 })
+            .unwrap_or(items.len());
+
+        let result = SmsAndCapacityResult {
+            used: reported_used.max(items.len()),
             total,
             items,
-        })
+        };
+        self.inner.state.lock().unwrap().cached_sms_result = Some(CachedSmsResult {
+            ip: ip.to_string(),
+            list_data: l_data,
+            sim_list_data,
+            cap_data: c_data,
+            red_encrypt_key: active_red_key,
+            day_key: cur_day_key,
+            tz_offset_seconds: tz_offset,
+            result: result.clone(),
+        });
+        Ok(result)
     }
 
     fn is_diagnostic_value_empty(val: &Value) -> bool {
@@ -1716,17 +2296,18 @@ impl RouterClient {
         let merged_bytes = if let Ok(Value::Object(mut combined)) =
             serde_json::from_slice::<Value>(&main_data)
         {
-            let all_lists = [
+            let all_candidates = [
                 TelemetryParser::OVERVIEW_CMD_LIST,
-                TelemetryParser::T760_GENERIC_CMD_LIST,
                 TelemetryParser::PROBE_CMD_LIST,
                 TelemetryParser::DIAGNOSTIC_RADIO_TRAFFIC_CMD_LIST,
                 TelemetryParser::DIAGNOSTIC_SIM_EXTRA_CMD_LIST,
+                TelemetryParser::T760_GENERIC_CMD_LIST,
             ];
-            for extra_cmd in all_lists {
-                if extra_cmd == target_cmd {
-                    continue;
-                }
+            for extra_cmd in all_candidates
+                .into_iter()
+                .filter(|&c| c != target_cmd)
+                .take(4)
+            {
                 let extra_query = format!("isTest=false&cmd={extra_cmd}&multi_data=1");
                 if let Some(extra_data) = self
                     .optional_get_propagating_cancel(ip, &extra_query)
@@ -1764,7 +2345,7 @@ impl RouterClient {
         ip: &str,
         override_password: Option<&str>,
         allow_unverified_writes: bool,
-    ) -> Result<(String, String), RouterClientError> {
+    ) -> Result<(String, String, bool), RouterClientError> {
         if !GatewayIPValidator::is_valid_rfc1918(ip) {
             return Err(RouterClientError::InvalidGatewayIP);
         }
@@ -1862,15 +2443,287 @@ impl RouterClient {
         }
     }
 
+    /// Escapes raw unescaped LF/CR/TAB control characters inside JSON string literals
+    /// (defends against embedded C firmwares printing raw multi-line PEMs into `web_crt_get` JSON).
+    fn sanitize_unescaped_json_control_chars(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() + 32);
+        let mut in_string = false;
+        let mut escaped = false;
+        for &byte in data {
+            if in_string {
+                if escaped {
+                    out.push(byte);
+                    escaped = false;
+                } else if byte == b'\\' {
+                    out.push(byte);
+                    escaped = true;
+                } else if byte == b'"' {
+                    out.push(byte);
+                    in_string = false;
+                } else if byte == b'\n' {
+                    out.extend_from_slice(b"\\n");
+                } else if byte == b'\r' {
+                    out.extend_from_slice(b"\\r");
+                } else if byte == b'\t' {
+                    out.extend_from_slice(b"\\t");
+                } else if byte < 0x20 {
+                    continue;
+                } else {
+                    out.push(byte);
+                }
+            } else {
+                if byte == b'"' {
+                    in_string = true;
+                }
+                out.push(byte);
+            }
+        }
+        out
+    }
+
+    async fn refresh_post_auth_versions(&self, ip: &str, wa: &mut String, cr: &mut String) {
+        #[derive(Deserialize)]
+        struct VerWire {
+            wa_inner_version: Option<FlexibleScalar>,
+            cr_version: Option<FlexibleScalar>,
+        }
+        if wa.is_empty() || cr.is_empty() {
+            if let Ok(ver_data) = self
+                .send_get(
+                    ip,
+                    "isTest=false&cmd=wa_inner_version,cr_version&multi_data=1",
+                    true,
+                )
+                .await
+            {
+                if let Ok(vw) = serde_json::from_slice::<VerWire>(&ver_data) {
+                    let refreshed_wa = vw
+                        .wa_inner_version
+                        .map(|s| s.trimmed().to_string())
+                        .unwrap_or_default();
+                    let refreshed_cr = vw
+                        .cr_version
+                        .map(|s| s.trimmed().to_string())
+                        .unwrap_or_default();
+                    if !refreshed_wa.is_empty() {
+                        *wa = refreshed_wa;
+                    }
+                    if !refreshed_cr.is_empty() {
+                        *cr = refreshed_cr;
+                    }
+                }
+            }
+        }
+        if wa.is_empty() || cr.is_empty() {
+            let guard = self.inner.state.lock().unwrap();
+            if wa.is_empty() {
+                if let Some(cached_wa) = guard.last_known_wa_version_by_ip.get(ip) {
+                    if !cached_wa.is_empty() {
+                        *wa = cached_wa.clone();
+                    }
+                }
+            }
+            if cr.is_empty() {
+                if let Some(cached_cr) = guard.last_known_cr_version_by_ip.get(ip) {
+                    if !cached_cr.is_empty() {
+                        *cr = cached_cr.clone();
+                    }
+                }
+            }
+        }
+        self.cache_known_versions(ip, wa, cr);
+    }
+
+    /// Negotiates `MU3353` `IS_SUPPORT_RED_ENCRYPT` session AES-256-GCM key via
+    /// `web_crt_get -> RSA PKCS#1 v1.5 -> web_http_enstr_set`.
+    /// Returns the negotiated 32-byte AES key on success, propagates `RouterClientError::Cancelled`,
+    /// or returns a secret-free diagnostic stage message on failure.
+    async fn negotiate_red_encrypt_key_if_needed(
+        &self,
+        ip: &str,
+        wa: &mut String,
+        cr: &mut String,
+        expected_gen: u64,
+        holding_red_lock: bool,
+    ) -> Result<Result<Vec<u8>, String>, RouterClientError> {
+        let _lock_guard = if holding_red_lock {
+            None
+        } else {
+            let lock = self.red_encrypt_lock(ip);
+            Some(lock.lock_owned().await)
+        };
+
+        {
+            let guard = self.inner.state.lock().unwrap();
+            if guard.session_generation != expected_gen {
+                return Ok(Err("会话已重置".to_string()));
+            }
+            if let Some(existing) = guard.red_encrypt_key_by_ip.get(ip) {
+                return Ok(Ok(existing.clone()));
+            }
+        }
+
+        #[derive(Deserialize)]
+        struct WebCrtWire {
+            result: Option<FlexibleScalar>,
+            web_crt_get: Option<FlexibleScalar>,
+            wa_inner_version: Option<FlexibleScalar>,
+            cr_version: Option<FlexibleScalar>,
+        }
+        #[derive(Deserialize)]
+        struct RdWire {
+            #[serde(rename = "RD")]
+            rd: Option<FlexibleScalar>,
+        }
+        #[derive(Deserialize)]
+        struct SetResWire {
+            result: Option<FlexibleScalar>,
+        }
+
+        let crt_data = match self.send_get(ip, "isTest=false&cmd=web_crt_get", true).await {
+            Ok(d) => d,
+            Err(RouterClientError::Cancelled) => return Err(RouterClientError::Cancelled),
+            Err(_) => return Ok(Err("web_crt_get 请求失败".to_string())),
+        };
+        let prepared_crt: std::borrow::Cow<'_, [u8]> = if crt_data.iter().any(|&b| b < 0x20) {
+            std::borrow::Cow::Owned(Self::sanitize_unescaped_json_control_chars(&crt_data))
+        } else {
+            std::borrow::Cow::Borrowed(&crt_data)
+        };
+        let Ok(crt_resp) = serde_json::from_slice::<WebCrtWire>(&prepared_crt) else {
+            return Ok(Err("web_crt_get 响应解析失败".to_string()));
+        };
+        let result_pem = crt_resp
+            .result
+            .as_ref()
+            .map(|s| s.trimmed())
+            .unwrap_or("");
+        let fallback_pem = crt_resp
+            .web_crt_get
+            .as_ref()
+            .map(|s| s.trimmed())
+            .unwrap_or("");
+        let crt_pem = if !result_pem.is_empty() {
+            result_pem
+        } else {
+            fallback_pem
+        };
+        if crt_pem.is_empty() {
+            return Ok(Err("web_crt_get 未返回公钥".to_string()));
+        }
+        if let Some(crt_wa) = crt_resp
+            .wa_inner_version
+            .as_ref()
+            .map(|s| s.trimmed())
+            .filter(|s| !s.is_empty())
+        {
+            *wa = crt_wa.to_string();
+        }
+        if let Some(crt_cr) = crt_resp
+            .cr_version
+            .as_ref()
+            .map(|s| s.trimmed())
+            .filter(|s| !s.is_empty())
+        {
+            *cr = crt_cr.to_string();
+        }
+        if wa.is_empty() || cr.is_empty() {
+            self.refresh_post_auth_versions(ip, wa, cr).await;
+        } else {
+            self.cache_known_versions(ip, wa, cr);
+        }
+        if wa.is_empty() {
+            return Ok(Err("缺少固件版本号".to_string()));
+        }
+
+        let (raw_key, lower_hex) = ZteCrypto::generate_red_encrypt_session_key();
+        let Some(web_enstr) = ZteCrypto::rsa_encrypt_pkcs1_base64(&lower_hex, crt_pem) else {
+            return Ok(Err("RSA 公钥解析或加密失败".to_string()));
+        };
+        let rd_data = match self.send_get(ip, "isTest=false&cmd=RD", true).await {
+            Ok(d) => d,
+            Err(RouterClientError::Cancelled) => return Err(RouterClientError::Cancelled),
+            Err(_) => return Ok(Err("获取 RD 签名参数失败".to_string())),
+        };
+        let Ok(rd_resp) = serde_json::from_slice::<RdWire>(&rd_data) else {
+            return Ok(Err("获取 RD 签名参数失败".to_string()));
+        };
+        let Some(rd) = rd_resp
+            .rd
+            .as_ref()
+            .map(|s| s.trimmed())
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(Err("获取 RD 签名参数失败".to_string()));
+        };
+
+        let ad = ZteCrypto::write_ad_signature(wa, cr, rd);
+        let Ok(post_req) = self.make_post_request(
+            ip,
+            &[
+                ("isTest", "false"),
+                ("goformId", "web_http_enstr_set"),
+                ("web_enstr", &web_enstr),
+                ("AD", &ad),
+            ],
+        ) else {
+            return Ok(Err("web_http_enstr_set 请求构建失败".to_string()));
+        };
+        let post_resp = match self.inner.transport.send(post_req, true).await {
+            Ok(r) => r,
+            Err(RouterTransportError::Cancelled) => return Err(RouterClientError::Cancelled),
+            Err(_) => return Ok(Err("web_http_enstr_set 请求失败".to_string())),
+        };
+        if Self::check_http_status(&post_resp).is_err() {
+            return Ok(Err("web_http_enstr_set 请求失败".to_string()));
+        }
+        // Require a valid JSON object response (`{}` or `{"result":"0"|"success"|"true"|""}`); reject HTML pages or unknown codes.
+        let Ok(serde_json::Value::Object(_)) = serde_json::from_slice::<serde_json::Value>(&post_resp.body) else {
+            return Ok(Err("web_http_enstr_set 响应格式异常".to_string()));
+        };
+        let res = serde_json::from_slice::<SetResWire>(&post_resp.body)
+            .ok()
+            .and_then(|w| w.result)
+            .map(|s| s.trimmed().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(res.as_str(), "" | "0" | "success" | "true") {
+            return Ok(Err(format!("web_http_enstr_set 被设备拒绝 ({res})")));
+        }
+        let key_vec = raw_key.to_vec();
+        {
+            let mut guard = self.inner.state.lock().unwrap();
+            if guard.session_generation != expected_gen {
+                return Ok(Err("会话已重置".to_string()));
+            }
+            guard
+                .red_encrypt_key_by_ip
+                .insert(ip.to_string(), key_vec.clone());
+            guard.red_encrypt_negotiation_failed_by_ip.remove(ip);
+        }
+        Ok(Ok(key_vec))
+    }
+
+    fn is_account_locked_out(lock_seconds: i32, raw_remaining_attempts: &str) -> bool {
+        let trimmed = raw_remaining_attempts.trim();
+        if let Ok(rem_int) = trimmed.parse::<i32>() {
+            // ZTE `/js/login.js`: account is locked ONLY when remaining attempts reach 0 (`loginCount == MAX_LOGIN_COUNT && leftSeconds != -1`).
+            // On `MU3353`, `login_lock_time` runs a 300s countdown even while `psw_fail_num_str` is "5".."1"!
+            return rem_int <= 0 && lock_seconds != -1;
+        }
+        // Legacy fallback when firmware omits `psw_fail_num_str`
+        lock_seconds > 0
+    }
+
     async fn perform_ensure_authenticated(
         &self,
         ip: &str,
         override_password: Option<&str>,
         allow_unverified_writes: bool,
         expected_gen: u64,
-    ) -> Result<(String, String), RouterClientError> {
+    ) -> Result<(String, String, bool), RouterClientError> {
         #[derive(Deserialize)]
         struct PreAuthWire {
+            model_name: Option<FlexibleScalar>,
             wa_inner_version: Option<FlexibleScalar>,
             cr_version: Option<FlexibleScalar>,
             loginfo: Option<FlexibleScalar>,
@@ -1915,10 +2768,15 @@ impl RouterClient {
             .as_ref()
             .map(|s| s.trimmed().to_string())
             .unwrap_or_default();
+        self.cache_known_versions(ip, &wa, &cr);
+        let pre_model = pre.model_name.as_ref().map(|s| s.trimmed()).unwrap_or("");
+        let is_mu3353 = Self::is_mu3353_profile(Some(&profile))
+            || pre_model.eq_ignore_ascii_case("MU3353")
+            || wa.to_ascii_uppercase().contains("MU3353");
         let loginfo = pre.loginfo.as_ref().map(|s| s.trimmed()).unwrap_or("");
 
         if override_password.is_none() && loginfo.eq_ignore_ascii_case("ok") {
-            if profile.family == ZteDeviceFamily::F40RedCap {
+            if profile.family == ZteDeviceFamily::F40RedCap || is_mu3353 {
                 let mut guard = self.inner.state.lock().unwrap();
                 if guard.session_generation == expected_gen {
                     guard
@@ -1926,7 +2784,23 @@ impl RouterClient {
                         .insert(ip.to_string(), true);
                 }
             }
-            return Ok((wa, cr));
+            if wa.is_empty() || cr.is_empty() {
+                self.refresh_post_auth_versions(ip, &mut wa, &mut cr).await;
+            }
+            let needs_red_key = is_mu3353
+                && !self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap()
+                    .red_encrypt_key_by_ip
+                    .contains_key(ip);
+            if needs_red_key {
+                let _ = self
+                    .negotiate_red_encrypt_key_if_needed(ip, &mut wa, &mut cr, expected_gen, false)
+                    .await?;
+            }
+            return Ok((wa, cr, is_mu3353));
         }
 
         let password = override_password
@@ -1948,13 +2822,12 @@ impl RouterClient {
             .as_ref()
             .and_then(|s| s.int_value())
             .unwrap_or(0) as i32;
-        let rem_attempts = pre
+        let raw_rem_attempts = pre
             .psw_fail_num_str
             .as_ref()
             .map(|s| s.trimmed())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("5");
-        if lock_sec > 0 || rem_attempts == "0" {
+            .unwrap_or("");
+        if Self::is_account_locked_out(lock_sec, raw_rem_attempts) {
             return Err(RouterClientError::LockedOut {
                 seconds: lock_sec.max(60),
             });
@@ -2018,12 +2891,15 @@ impl RouterClient {
                     guard.rejected_password_digest_by_ip.remove(ip);
                     if guard.session_generation == expected_gen {
                         guard.read_auth_error_latch_by_ip.remove(ip);
+                        guard.locked_out_until_by_ip.remove(ip);
+                        guard.red_encrypt_key_by_ip.remove(ip);
+                        guard.red_encrypt_negotiation_failed_by_ip.remove(ip);
                         if let Some(zsidn) = zsidn_opt {
                             guard
                                 .session_cookie_header_by_ip
                                 .insert(ip.to_string(), zsidn);
                         }
-                        if profile.family == ZteDeviceFamily::F40RedCap {
+                        if profile.family == ZteDeviceFamily::F40RedCap || is_mu3353 {
                             guard
                                 .has_active_read_session_by_ip
                                 .insert(ip.to_string(), true);
@@ -2031,34 +2907,20 @@ impl RouterClient {
                     }
                 }
                 if wa.is_empty() || cr.is_empty() {
-                    #[derive(Deserialize)]
-                    struct VerWire {
-                        wa_inner_version: Option<FlexibleScalar>,
-                        cr_version: Option<FlexibleScalar>,
-                    }
-                    if let Ok(ver_data) = self
-                        .send_get(ip, "isTest=false&cmd=wa_inner_version,cr_version&multi_data=1", true)
-                        .await
-                    {
-                        if let Ok(vw) = serde_json::from_slice::<VerWire>(&ver_data) {
-                            let refreshed_wa = vw
-                                .wa_inner_version
-                                .map(|s| s.trimmed().to_string())
-                                .unwrap_or_default();
-                            let refreshed_cr = vw
-                                .cr_version
-                                .map(|s| s.trimmed().to_string())
-                                .unwrap_or_default();
-                            if !refreshed_wa.is_empty() {
-                                wa = refreshed_wa;
-                            }
-                            if !refreshed_cr.is_empty() {
-                                cr = refreshed_cr;
-                            }
-                        }
-                    }
+                    self.refresh_post_auth_versions(ip, &mut wa, &mut cr).await;
                 }
-                Ok((wa, cr))
+                if is_mu3353 {
+                    let _ = self
+                        .negotiate_red_encrypt_key_if_needed(
+                            ip,
+                            &mut wa,
+                            &mut cr,
+                            expected_gen,
+                            false,
+                        )
+                        .await?;
+                }
+                Ok((wa, cr, is_mu3353))
             }
             "3" => {
                 self.inner
@@ -2092,7 +2954,7 @@ impl RouterClient {
                             .as_ref()
                             .map(|s| s.trimmed())
                             .unwrap_or("");
-                        if upd_lock > 0 || rem == "0" {
+                        if Self::is_account_locked_out(upd_lock, rem) {
                             return Err(RouterClientError::LockedOut {
                                 seconds: upd_lock.max(60),
                             });
@@ -2118,10 +2980,17 @@ impl RouterClient {
         pairs: &[(&str, &str)],
         allow_unverified_writes: bool,
         tolerate_disconnect_reset: bool,
+        pre_auth: Option<(String, String)>,
     ) -> Result<(), RouterClientError> {
-        let (wa, cr) = self
-            .ensure_authenticated(ip, None, allow_unverified_writes)
-            .await?;
+        let (wa, cr) = match pre_auth {
+            Some(vers) => vers,
+            None => {
+                let (w, c, _) = self
+                    .ensure_authenticated(ip, None, allow_unverified_writes)
+                    .await?;
+                (w, c)
+            }
+        };
         if wa.is_empty() {
             return Err(RouterClientError::MissingNonce);
         }
@@ -2203,21 +3072,38 @@ impl RouterClient {
         new_name: &str,
         allow_unverified_writes: bool,
     ) -> Result<(), RouterClientError> {
+        self.rename_device_with_raw_mac(ip, wire_mac, None, new_name, allow_unverified_writes)
+            .await
+    }
+
+    pub async fn rename_device_with_raw_mac(
+        &self,
+        ip: &str,
+        wire_mac: &str,
+        raw_wire_mac: Option<&str>,
+        new_name: &str,
+        allow_unverified_writes: bool,
+    ) -> Result<(), RouterClientError> {
         let valid_name = DeviceNameValidator::validate(new_name)
             .map_err(|e| RouterClientError::WriteRejected(e.to_string()))?;
         let norm = MacAddressHelper::normalize(wire_mac)
             .ok_or_else(|| RouterClientError::WriteRejected("无效的设备 MAC 地址".to_string()))?;
+        let effective_mac = raw_wire_mac
+            .and_then(MacAddressHelper::normalize_preserving_case)
+            .filter(|p| p.to_ascii_lowercase() == norm.wire_lower)
+            .unwrap_or(norm.wire_lower);
 
         self.execute_signed_write(
             ip,
             &[
                 ("isTest", "false"),
                 ("goformId", "EDIT_HOSTNAME"),
-                ("mac", &norm.wire_lower),
+                ("mac", &effective_mac),
                 ("hostname", &valid_name),
             ],
             allow_unverified_writes,
             false,
+            None,
         )
         .await
     }
@@ -2263,6 +3149,85 @@ impl RouterClient {
         (macs, names)
     }
 
+    async fn fetch_acl_before_write(
+        &self,
+        ip: &str,
+        allow_unverified_writes: bool,
+    ) -> Result<(AclWireResponse, Option<(String, String)>), RouterClientError> {
+        let (has_cached_profile, needs_pre_auth) = {
+            let guard = self.inner.state.lock().unwrap();
+            let prof = guard.cached_profile_by_ip.get(ip);
+            (
+                prof.is_some(),
+                prof.is_some_and(|p| p.requires_auth_for_read) || Self::is_mu3353_profile(prof),
+            )
+        };
+        let mut pre_auth: Option<(String, String)> = if needs_pre_auth {
+            let (wa, cr, _) = self
+                .ensure_authenticated(ip, None, allow_unverified_writes)
+                .await?;
+            Some((wa, cr))
+        } else {
+            None
+        };
+
+        let acl_data = self
+            .send_get(ip, "isTest=false&cmd=queryDeviceAccessControlList", true)
+            .await?;
+        let mut decoded_acl = AclWireResponse::from_json_slice(&acl_data);
+        if pre_auth.is_none()
+            && !has_cached_profile
+            && decoded_acl
+                .as_ref()
+                .is_none_or(|a| !a.has_complete_fields)
+        {
+            if let Ok(probe_data) = self
+                .send_get(
+                    ip,
+                    "isTest=false&cmd=model_name,device_market_name,wa_inner_version,cr_version&multi_data=1",
+                    true,
+                )
+                .await
+            {
+                if let Ok(probed) = TelemetryParser::identify_profile(&probe_data, true, None) {
+                    #[derive(Deserialize)]
+                    struct ProbeMeta {
+                        model_name: Option<FlexibleScalar>,
+                        wa_inner_version: Option<FlexibleScalar>,
+                    }
+                    let meta = serde_json::from_slice::<ProbeMeta>(&probe_data).ok();
+                    let is_probe_mu3353 = Self::is_mu3353_profile(Some(&probed))
+                        || meta
+                            .as_ref()
+                            .and_then(|m| m.model_name.as_ref())
+                            .is_some_and(|s| s.trimmed().eq_ignore_ascii_case("MU3353"))
+                        || meta
+                            .as_ref()
+                            .and_then(|m| m.wa_inner_version.as_ref())
+                            .is_some_and(|s| s.trimmed().to_ascii_uppercase().contains("MU3353"));
+                    if probed.requires_auth_for_read || is_probe_mu3353 {
+                        let (wa, cr, _) = self
+                            .ensure_authenticated(ip, None, allow_unverified_writes)
+                            .await?;
+                        pre_auth = Some((wa, cr));
+                        let retry_acl_data = self
+                            .send_get(ip, "isTest=false&cmd=queryDeviceAccessControlList", true)
+                            .await?;
+                        decoded_acl = AclWireResponse::from_json_slice(&retry_acl_data);
+                    }
+                }
+            }
+        }
+        let acl = decoded_acl
+            .filter(|a| a.has_complete_fields && matches!(a.acl_mode.as_str(), "0" | "1" | "2"))
+            .ok_or_else(|| {
+                RouterClientError::NetworkFailure(
+                    "无法读取完整的访问控制列表，已中止修改".to_string(),
+                )
+            })?;
+        Ok((acl, pre_auth))
+    }
+
     pub async fn block_device(
         &self,
         ip: &str,
@@ -2284,29 +3249,9 @@ impl RouterClient {
             return Err(RouterClientError::SelfBlockForbidden);
         }
 
-        let needs_read_auth = self
-            .inner
-            .state
-            .lock()
-            .unwrap()
-            .cached_profile_by_ip
-            .get(ip)
-            .is_some_and(|p| p.requires_auth_for_read);
-        if needs_read_auth {
-            self.ensure_authenticated(ip, None, allow_unverified_writes)
-                .await?;
-        }
-
-        let acl_data = self
-            .send_get(ip, "isTest=false&cmd=queryDeviceAccessControlList", true)
+        let (acl, pre_auth) = self
+            .fetch_acl_before_write(ip, allow_unverified_writes)
             .await?;
-        let acl = AclWireResponse::from_json_slice(&acl_data)
-            .filter(|a| a.has_complete_fields && matches!(a.acl_mode.as_str(), "0" | "1" | "2"))
-            .ok_or_else(|| {
-                RouterClientError::NetworkFailure(
-                    "无法读取完整的访问控制列表，已中止修改".to_string(),
-                )
-            })?;
 
         if acl.acl_mode == "1" {
             return Err(RouterClientError::WhitelistModeActive);
@@ -2339,6 +3284,7 @@ impl RouterClient {
             ],
             allow_unverified_writes,
             tolerate_reset,
+            pre_auth,
         )
         .await
     }
@@ -2352,29 +3298,9 @@ impl RouterClient {
         let norm = MacAddressHelper::normalize(wire_mac)
             .ok_or_else(|| RouterClientError::WriteRejected("无效的设备 MAC 地址".to_string()))?;
 
-        let needs_read_auth = self
-            .inner
-            .state
-            .lock()
-            .unwrap()
-            .cached_profile_by_ip
-            .get(ip)
-            .is_some_and(|p| p.requires_auth_for_read);
-        if needs_read_auth {
-            self.ensure_authenticated(ip, None, allow_unverified_writes)
-                .await?;
-        }
-
-        let acl_data = self
-            .send_get(ip, "isTest=false&cmd=queryDeviceAccessControlList", true)
+        let (acl, pre_auth) = self
+            .fetch_acl_before_write(ip, allow_unverified_writes)
             .await?;
-        let acl = AclWireResponse::from_json_slice(&acl_data)
-            .filter(|a| a.has_complete_fields && matches!(a.acl_mode.as_str(), "0" | "1" | "2"))
-            .ok_or_else(|| {
-                RouterClientError::NetworkFailure(
-                    "无法读取完整的访问控制列表，已中止修改".to_string(),
-                )
-            })?;
 
         if acl.acl_mode == "1" {
             return Err(RouterClientError::WhitelistModeActive);
@@ -2398,6 +3324,7 @@ impl RouterClient {
             ],
             allow_unverified_writes,
             false,
+            pre_auth,
         )
         .await
     }
@@ -2451,6 +3378,7 @@ impl RouterClient {
             ],
             allow_unverified_writes,
             false,
+            None,
         )
         .await
     }
@@ -2486,6 +3414,7 @@ impl RouterClient {
             ],
             allow_unverified_writes,
             false,
+            None,
         )
         .await?;
 
@@ -2537,25 +3466,80 @@ impl RouterClient {
             return Err(RouterClientError::SmsCapacityFull);
         }
 
+        let (mut wa, mut cr, is_mu3353) = self
+            .ensure_authenticated(ip, None, allow_unverified_writes)
+            .await?;
         let hex_body = SmsComposerHelper::encode_unicode_hex(body);
         let sms_time = ZteDateFormatter::make_send_sms_time_string(now, tz);
 
-        let mut pairs: Vec<(&str, &str)> = vec![
-            ("isTest", "false"),
-            ("goformId", "SEND_SMS"),
-            ("notCallback", "true"),
-            ("Number", clean_to),
-            ("sms_time", &sms_time),
-            ("MessageBody", &hex_body),
-            ("ID", "-1"),
-            ("encode_type", "UNICODE"),
-        ];
-        if let Some(wire_slot) = effective_sim.and_then(|sim| sim.wire_slot_value(scheme)) {
-            pairs.push(("sim_slot", wire_slot));
+        if is_mu3353 {
+            let red_lock = self.red_encrypt_lock(ip);
+            let _red_guard = red_lock.lock().await;
+            let (existing_key, expected_gen) = {
+                let guard = self.inner.state.lock().unwrap();
+                (
+                    guard.red_encrypt_key_by_ip.get(ip).cloned(),
+                    guard.session_generation,
+                )
+            };
+            let red_key = match existing_key {
+                Some(k) => k,
+                None => self
+                    .negotiate_red_encrypt_key_if_needed(ip, &mut wa, &mut cr, expected_gen, true)
+                    .await?
+                    .map_err(|reason| {
+                        // NEVER silently fall back to sending plaintext `Number`/`MessageBody` on `MU3353`
+                        RouterClientError::WriteRejected(format!("短信加密通道协商失败：{reason}"))
+                    })?,
+            };
+            let wire_number = ZteCrypto::aes256_gcm_red_encrypt(clean_to, &red_key, None)
+                .ok_or(RouterClientError::MissingNonce)?;
+            let wire_body = ZteCrypto::aes256_gcm_red_encrypt(&hex_body, &red_key, None)
+                .ok_or(RouterClientError::MissingNonce)?;
+            let pairs: Vec<(&str, &str)> = vec![
+                ("isTest", "false"),
+                ("goformId", "SEND_SMS"),
+                ("notCallback", "true"),
+                ("Number", &wire_number),
+                ("sms_time", &sms_time),
+                ("MessageBody", &wire_body),
+                ("ID", "-1"),
+                ("encode_type", "UNICODE"),
+            ];
+            if let Err(err) = self
+                .execute_signed_write(ip, &pairs, allow_unverified_writes, false, Some((wa, cr)))
+                .await
+            {
+                if matches!(err, RouterClientError::WriteRejected(_)) {
+                    // Evict possibly stale/rotated RED_ENCRYPT key so the next manual retry re-negotiates cleanly (never auto-retry non-idempotent POST).
+                    self.inner
+                        .state
+                        .lock()
+                        .unwrap()
+                        .red_encrypt_key_by_ip
+                        .remove(ip);
+                }
+                return Err(err);
+            }
+        } else {
+            let mut pairs: Vec<(&str, &str)> = vec![
+                ("isTest", "false"),
+                ("goformId", "SEND_SMS"),
+                ("notCallback", "true"),
+                ("Number", clean_to),
+                ("sms_time", &sms_time),
+                ("MessageBody", &hex_body),
+                ("ID", "-1"),
+                ("encode_type", "UNICODE"),
+            ];
+            // Single-SIM `.singlePhysical` or firmwares omitting `sim_slot` omit `sim_slot`;
+            // other multi-SIM schemes pass the mapped wire slot value (`11`/`12` or `0`/`1`).
+            if let Some(wire_slot) = effective_sim.and_then(|sim| sim.wire_slot_value(scheme)) {
+                pairs.push(("sim_slot", wire_slot));
+            }
+            self.execute_signed_write(ip, &pairs, allow_unverified_writes, false, Some((wa, cr)))
+                .await?;
         }
-
-        self.execute_signed_write(ip, &pairs, allow_unverified_writes, false)
-            .await?;
         self.poll_sms_command_status(ip, 4, 35.0, "短信发送失败")
             .await
     }
@@ -2605,6 +3589,117 @@ impl RouterClient {
         let expected_wire_slot = target.wire_slot_value(scheme).ok_or_else(|| {
             RouterClientError::WriteRejected("当前单卡机型不支持切换卡槽".to_string())
         })?;
+        let (wa, cr, is_mu3353) = self
+            .ensure_authenticated(ip, None, allow_unverified_writes)
+            .await?;
+
+        if is_mu3353 {
+            let expected_card_index = target.active_slot_temp_web_card_index();
+            self.execute_signed_write(
+                ip,
+                &[
+                    ("isTest", "false"),
+                    ("goformId", "SIM_SWITCH_SIMCARD"),
+                    ("card_index", expected_card_index),
+                    ("notCallback", "true"),
+                ],
+                allow_unverified_writes,
+                false,
+                Some((wa, cr)),
+            )
+            .await?;
+
+            #[derive(Deserialize)]
+            struct Mu3353SwitchingWire {
+                is_sim_switching: Option<FlexibleScalar>,
+            }
+
+            let switch_deadline = Instant::now() + Duration::from_secs_f64(max_seconds.max(0.5));
+            let mut mux_succeeded = false;
+            while Instant::now() < switch_deadline {
+                tokio::time::sleep(self.inner.poll_sleep).await;
+                if let Ok(data) = self
+                    .send_get(ip, "isTest=false&cmd=is_sim_switching", true)
+                    .await
+                {
+                    if let Ok(w) = serde_json::from_slice::<Mu3353SwitchingWire>(&data) {
+                        let switching = w
+                            .is_sim_switching
+                            .as_ref()
+                            .map(|s| s.trimmed())
+                            .unwrap_or("");
+                        if switching.is_empty() || switching == "0" {
+                            mux_succeeded = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !mux_succeeded {
+                return Err(RouterClientError::OperationTimedOut);
+            }
+
+            #[derive(Deserialize)]
+            struct Mu3353ModemPollWire {
+                mc_modem_main_state: Option<FlexibleScalar>,
+                modem_main_state: Option<FlexibleScalar>,
+                simcard_active_slot_temp_web: Option<FlexibleScalar>,
+            }
+
+            let modem_deadline =
+                Instant::now() + Duration::from_secs_f64(max_seconds.clamp(0.5, 20.0));
+            let mut consecutive_empty_hits = 0usize;
+            let poll_query = "isTest=false&cmd=mc_modem_main_state,simcard_active_slot_temp_web,modem_main_state&multi_data=1";
+
+            while Instant::now() < modem_deadline {
+                tokio::time::sleep(self.inner.poll_sleep).await;
+                let Ok(data) = self.send_get(ip, poll_query, true).await else {
+                    consecutive_empty_hits = 0;
+                    continue;
+                };
+                let Ok(w) = serde_json::from_slice::<Mu3353ModemPollWire>(&data) else {
+                    consecutive_empty_hits = 0;
+                    continue;
+                };
+                let slot = w
+                    .simcard_active_slot_temp_web
+                    .as_ref()
+                    .map(|s| s.trimmed())
+                    .unwrap_or("");
+                if !slot.is_empty() && slot != expected_card_index {
+                    consecutive_empty_hits = 0;
+                    continue;
+                }
+                let mc = w
+                    .mc_modem_main_state
+                    .as_ref()
+                    .map(|s| s.trimmed())
+                    .unwrap_or("");
+                let leg = w
+                    .modem_main_state
+                    .as_ref()
+                    .map(|s| s.trimmed())
+                    .unwrap_or("");
+                let st = if !mc.is_empty() { mc } else { leg }.to_ascii_lowercase();
+
+                match st.as_str() {
+                    "modem_init_complete" => return Ok(()),
+                    "modem_sim_undetected" | "modem_undetected" | "modem_sim_destroy" => {
+                        consecutive_empty_hits += 1;
+                        if consecutive_empty_hits >= 2 {
+                            return Err(RouterClientError::SimSlotEmpty);
+                        }
+                    }
+                    "modem_waitpin" | "modem_waitpuk" | "modem_imsi_waitnck" => {
+                        return Err(RouterClientError::SimPinRequired);
+                    }
+                    _ => {
+                        consecutive_empty_hits = 0;
+                    }
+                }
+            }
+            return Err(RouterClientError::OperationTimedOut);
+        }
 
         self.execute_signed_write(
             ip,
@@ -2616,6 +3711,7 @@ impl RouterClient {
             ],
             allow_unverified_writes,
             false,
+            Some((wa, cr)),
         )
         .await?;
 

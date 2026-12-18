@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { renderInlineReadAuthBanner } from "../src/components/chrome.ts";
 import { morphElement } from "../src/components/domMorph.ts";
 import { sanitizeInputValue } from "../src/components/inputSanitize.ts";
 import {
@@ -564,6 +565,21 @@ test("SettingsView format parity, strict hex guard, password attr secrecy, and C
   assert.doesNotMatch(themeCss, /will-change:\s*transform,\s*height/);
   assert.match(themeCss, /will-change:\s*transform;/);
   assert.doesNotMatch(themeCss, /filter:\s*brightness\(/);
+
+  // Feedback email row sits directly beneath "适配状态" and above "开源仓库",
+  // shows address + "复制邮箱" chip without `mailto:`, and delegates `copy-feedback-email`
+  // to existing `HostIpc.copyText(..., "已复制反馈邮箱")`.
+  assert.match(settingsTs, /export const FEEDBACK_EMAIL = "adsyousb@163\.com";/);
+  assert.doesNotMatch(settingsTs, /mailto:/i);
+  assert.match(
+    settingsTs,
+    /适配状态[\s\S]*?问题反馈[\s\S]*?escapeHtml\(FEEDBACK_EMAIL\)[\s\S]*?class="btn btn-canvas btn-canvas-accent btn-repo-chip"[\s\S]*?data-action="copy-feedback-email"[\s\S]*?title="复制反馈邮箱，反馈问题或新机型适配建议时可附带上方脱敏快照"[\s\S]*?>复制邮箱<\/button>[\s\S]*?开源仓库/,
+  );
+  const mainTs = fs.readFileSync(path.join(rootDir, "src/main.ts"), "utf8");
+  assert.match(
+    mainTs,
+    /case "copy-feedback-email":\s*void HostIpc\.copyText\(FEEDBACK_EMAIL,\s*"已复制反馈邮箱"\);\s*break;/,
+  );
 });
 
 test("SmsDraftSyncController prevents mid-flight overwrite/truncation and orders flush before sendSms", async () => {
@@ -738,4 +754,35 @@ test("IPC ordering, DTO-dedup local renderApp(), and window.blur composing clean
   assert.ok(failedBlock, "failed update block found");
   assert.match(failedBlock[0], /data-action="check-updates"[\s\S]*?重新检查/);
   assert.doesNotMatch(failedBlock[0], /:\s*!hasRel\s*\?[\s\S]*?data-action="check-updates"/);
+
+  // 8. Inline read-auth prompt banner (`MU3353` partial read lock) renders between segmented tabs
+  //    and `<main class="shell-body">`, escapes `readAuthErrorMessage`, and wires `去设置 ›` to `open-settings`.
+  const chromeTs = fs.readFileSync(
+    path.join(rootDir, "src/components/chrome.ts"),
+    "utf8",
+  );
+  assert.match(
+    mainTs,
+    /\$\{showTabs \? renderSegmentedTabBar\(state\) : ""\}\s*\$\{showTabs \? renderInlineReadAuthBanner\(state\) : ""\}\s*<main class="shell-body"/,
+  );
+  assert.match(chromeTs, /export function renderInlineReadAuthBanner\(/);
+  assert.match(chromeTs, /data-key="read-auth-inline"/);
+  assert.match(chromeTs, /escapeHtml\(readAuthMsg\)/);
+  assert.match(chromeTs, /data-action="open-settings"[\s\S]*?>去设置 ›<\/button>/);
+  assert.match(themeCss, /\.read-auth-inline-banner\s*\{/);
+
+  assert.equal(renderInlineReadAuthBanner({ snapshot: null }), "");
+  assert.equal(
+    renderInlineReadAuthBanner({ snapshot: { readAuthErrorMessage: "   " } }),
+    "",
+  );
+  const bannerHtml = renderInlineReadAuthBanner({
+    snapshot: {
+      readAuthErrorMessage: "焕新版 F50 Pro 需在设置页填写后台管理密码 <script>",
+    },
+  });
+  assert.match(bannerHtml, /data-key="read-auth-inline"/);
+  assert.match(bannerHtml, /&lt;script&gt;/);
+  assert.doesNotMatch(bannerHtml, /<script>/);
+  assert.match(bannerHtml, /data-action="open-settings"[\s\S]*?>去设置 ›<\/button>/);
 });

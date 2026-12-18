@@ -398,6 +398,49 @@ struct PopoverRootView: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 10)
 
+            if let readAuthMsg = viewModel.snapshot?.readAuthErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !readAuthMsg.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.shield")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(theme.orange)
+
+                    Text(readAuthMsg)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(theme.text)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        viewModel.isSettingsOpen = true
+                    } label: {
+                        Text("去设置 ›")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(theme.accent)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.vertical, 2)
+                            .padding(.leading, 4)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(theme.orange.opacity(0.11))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(theme.orange.opacity(0.32), lineWidth: 1)
+                )
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+            }
+
             Group {
                 switch viewModel.selectedTab {
                 case .overview:

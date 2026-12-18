@@ -10,6 +10,7 @@ public struct ParsedOverviewResult: Equatable, Sendable {
     public var userIpAddr: String
     public var rawStations: [RawStationEntry]
     public var radioCellIdentity: String?
+    public var loginfo: String = ""
 }
 
 public struct RawStationEntry: Decodable, Equatable, Sendable {
@@ -215,11 +216,56 @@ public enum TelemetryParser {
         "station_list"
     ].joined(separator: ",")
 
-    /// Diagnostic-only supplementary radio, traffic, and thermal fields (`27` fields, `<= 430` bytes).
+    /// F50 Pro Refresh (`MU3353` / `ufi/MU3353` `USE_NEW_NV` + `IS_SUPPORT_RED_ENCRYPT`) command list (`38` fields, `630` bytes <= 680 budget).
+    /// Queries `simcard_active_slot_temp_web`, `usim_esim_type`, `ThermSensorTemp_0`, `sms_dev_unread_num`, `sms_sim_unread_num`, `network_Z5g_CELLINFO_band`, `bandwidth`, `nr5g_nsa_bandwidth`, `network_lte_rsrp`, and `ppp_5g_*_qam`.
+    public static let mu3353CmdList: String = [
+        "model_name",
+        "wa_inner_version",
+        "cr_version",
+        "hardware_version",
+        "network_type",
+        "ppp_status",
+        "mc_modem_main_state",
+        "network_signalbar",
+        "network_provider_fullname",
+        "simcard_active_slot_temp_web",
+        "usim_esim_type",
+        "sim_smart_switch_enabled",
+        "sim_iccid",
+        "ThermSensorTemp_0",
+        "flux_realtime_rx_thrpt",
+        "flux_realtime_tx_thrpt",
+        "flux_monthly_rx_bytes",
+        "flux_monthly_tx_bytes",
+        "flux_monthly_time",
+        "sms_unread_num",
+        "sms_dev_unread_num",
+        "sms_sim_unread_num",
+        "Z5g_rsrp",
+        "Z5g_rsrq",
+        "Z5g_SINR",
+        "network_Z5g_CELLINFO_band",
+        "network_Z5g_CELL_ID",
+        "nr_multi_ca_scell_info",
+        "bandwidth",
+        "nr5g_nsa_bandwidth",
+        "network_lte_rsrp",
+        "lte_rsrq",
+        "network_sinr",
+        "wan_active_band",
+        "ppp_qci",
+        "ppp_5g_dl_qam",
+        "ppp_5g_ul_qam",
+        "user_ip_addr"
+    ].joined(separator: ",")
+
+    /// Diagnostic-only supplementary radio, traffic, and thermal fields (`34` fields, `<= 580` bytes).
     /// NEVER request top-level `nr_rsrp`, `nr_rsrq`, or `Nr_snr` here (old F50 signal-blanking guard).
     public static let diagnosticRadioTrafficCmdList: String = [
         "Z5g_pci",
         "Z5g_sinr",
+        "Z5g_snr",
+        "network_Z5g_CELLINFO_band",
         "nr5g_action_band",
         "nr5g_pci",
         "nr5g_rsrp",
@@ -227,11 +273,14 @@ public enum TelemetryParser {
         "nr5g_snr",
         "nr5g_sinr",
         "lte_rsrp",
+        "network_lte_rsrp",
         "lte_rsrq",
         "lte_snr",
+        "network_sinr",
         "lte_pci",
         "lte_ca_pcell_band",
         "network_provider",
+        "Operator",
         "realtime_rx_bytes",
         "realtime_tx_bytes",
         "realtime_time",
@@ -242,13 +291,18 @@ public enum TelemetryParser {
         "total_tx_bytes",
         "flux_total_rx_bytes",
         "flux_total_tx_bytes",
+        "ThermSensorTemp_0",
+        "wifi_chip_temp",
         "pm_sensor_mdm",
         "pm_modem_5g",
         "modem_temp"
     ].joined(separator: ",")
 
-    /// Diagnostic-only supplementary SIM slot, eSIM, thermal, auth-state, and daily/total traffic fields (`26` fields, `<= 420` bytes).
+    /// Diagnostic-only supplementary SIM slot, eSIM, thermal, auth-state, and daily/total traffic fields (`29` fields, `<= 510` bytes).
     public static let diagnosticSimExtraCmdList: String = [
+        "simcard_active_slot_temp_web",
+        "usim_esim_type",
+        "sim_smart_switch_enabled",
         "cur_sim_slot",
         "sim_select",
         "sim_card_type",
@@ -609,28 +663,75 @@ public enum TelemetryParser {
         )
     }
 
+    private static func parseUsimEsimTypeCards(_ raw: String) -> [SimCardOption]? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+        let tokens = Set(trimmed.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+        guard !tokens.isEmpty else { return nil }
+
+        var cards: [SimCardOption] = []
+        if tokens.contains("usim1") || tokens.contains("sim1") || tokens.contains("psim") || tokens.contains("psim1") {
+            cards.append(.sim1)
+        }
+        if tokens.contains("usim2") || tokens.contains("sim2") || tokens.contains("psim2") {
+            cards.append(.sim2)
+        } else if tokens.contains("usim") && !tokens.contains("usim1") {
+            // `home.js` treats bare `"usim"` as keeping both `#UsimDiv` and `#Usim2Div`
+            if !cards.contains(.sim1) {
+                cards.append(.sim1)
+            }
+            if !cards.contains(.sim2) {
+                cards.append(.sim2)
+            }
+        }
+        if tokens.contains("cm") || tokens.contains("esimcm") {
+            cards.append(.esimCM)
+        }
+        if tokens.contains("ct") || tokens.contains("esimct") {
+            cards.append(.esimCT)
+        }
+        if tokens.contains("cu") || tokens.contains("esimcu") {
+            cards.append(.esimCU)
+        }
+        return cards.isEmpty ? nil : cards
+    }
+
     private static func resolveSimSlotScheme(
         wire: OverviewWirePayload,
         family: ZteDeviceFamily,
         fallbackScheme: SimSlotScheme?
     ) -> SimSlotScheme {
         let simSlot = wire.string("sim_slot")
+        let tempWebSlot = wire.string("simcard_active_slot_temp_web")
+        let usimEsimCards = parseUsimEsimTypeCards(wire.string("usim_esim_type"))
         let dualSim = wire.string("dual_sim_support")
         let psimFlag = wire.string("is_support_psim")
         let cmFlag = wire.string("is_support_esim_cm")
         let ctFlag = wire.string("is_support_esim_ct")
         let cuFlag = wire.string("is_support_esim_cu")
         let hasAnyEsimEnabled = (cmFlag == "1" || ctFlag == "1" || cuFlag == "1")
-        let isLiveSlot11Or12 = (simSlot == "11" || simSlot == "12")
+            || (usimEsimCards?.contains(where: { $0 == .esimCM || $0 == .esimCT || $0 == .esimCU }) == true)
+        let isLiveSlot11Or12 = (simSlot == "11" || simSlot == "12" || tempWebSlot == "4")
         let hasExplicitCapabilityKeys = !dualSim.isEmpty
             || !psimFlag.isEmpty
             || !cmFlag.isEmpty
             || !ctFlag.isEmpty
             || !cuFlag.isEmpty
+            || usimEsimCards != nil
 
-        // Live self-correction: any model reporting `sim_slot` `11` or `12` uses the `11/12` slot scheme
+        // Live self-correction: any model reporting `sim_slot` `11` or `12` (or `usim2` / `temp_web == "4"`) uses the dual-physical+eSIM scheme
         if family == .v50 {
-            return simSlot == "12" ? .f50ProDualPhysicalAndEsim : .v50SinglePhysicalAndEsim
+            let hasSim2 = (simSlot == "12" || tempWebSlot == "4" || usimEsimCards?.contains(.sim2) == true)
+            return hasSim2 ? .f50ProDualPhysicalAndEsim : .v50SinglePhysicalAndEsim
+        }
+        if let usimEsimCards {
+            if family == .f50Pro || usimEsimCards.contains(.sim2) {
+                return .f50ProDualPhysicalAndEsim
+            }
+            if hasAnyEsimEnabled {
+                return .v50SinglePhysicalAndEsim
+            }
+            return usimEsimCards.count > 1 ? .dualSlot01 : .singlePhysical
         }
         if family == .f50Pro || isLiveSlot11Or12 || hasAnyEsimEnabled {
             return .f50ProDualPhysicalAndEsim
@@ -659,6 +760,14 @@ public enum TelemetryParser {
     ) -> [SimCardOption] {
         let simSlotRaw = wire.string("sim_slot")
         let activeSim = SimCardOption.fromWireSlot(simSlotRaw, scheme: scheme)
+            ?? (simSlotRaw.isEmpty ? SimCardOption.fromActiveSlotTempWeb(wire.string("simcard_active_slot_temp_web")) : nil)
+        if scheme != .singlePhysical && scheme != .dualSlot01,
+           var usimEsimCards = parseUsimEsimTypeCards(wire.string("usim_esim_type")) {
+            if let activeSim, !usimEsimCards.contains(activeSim) {
+                usimEsimCards.append(activeSim)
+            }
+            return usimEsimCards
+        }
         let psimFlag = wire.string("is_support_psim")
         let cmFlag = wire.string("is_support_esim_cm")
         let ctFlag = wire.string("is_support_esim_ct")
@@ -746,8 +855,7 @@ public enum TelemetryParser {
             let hardwareVersion = wire.string("hardware_version")
             let simSlotRaw = wire.string("sim_slot")
             let activeSim = SimCardOption(rawValue: simSlotRaw)
-            let carrierRaw = wire.string("network_provider_fullname")
-            let carrierName = carrierRaw.isEmpty ? "未注册运营商" : carrierRaw
+            let carrierName = normalizeCarrierName(wire.string("network_provider_fullname"))
 
             let pppRaw = wire.string("ppp_status").lowercased()
             let (isConnected, pppText) = formatPppStatus(pppRaw)
@@ -777,7 +885,10 @@ public enum TelemetryParser {
                 rawTotalBytes = 0
             }
 
-            let unreadSms = max(0, wire.scalar("sms_unread_num")?.intValue ?? 0)
+            let unreadLegacy = wire.scalar("sms_unread_num")?.intValue ?? 0
+            let unreadDev = wire.scalar("sms_dev_unread_num")?.intValue ?? 0
+            let unreadSim = wire.scalar("sms_sim_unread_num")?.intValue ?? 0
+            let unreadSms = max(0, max(unreadLegacy, unreadDev + unreadSim))
             let isSmartSwitchOn = wire.string("dual_sim_smart_switch") == "1"
 
             var cards: [SimCardOption] = []
@@ -884,6 +995,7 @@ public enum TelemetryParser {
         let effectiveModelName = !modelName.isEmpty ? modelName : (!marketName.isEmpty ? marketName : profile.displayName)
         let simSlotRaw = wire.string("sim_slot")
         let activeSim = SimCardOption.fromWireSlot(simSlotRaw, scheme: scheme)
+            ?? (simSlotRaw.isEmpty ? SimCardOption.fromActiveSlotTempWeb(wire.string("simcard_active_slot_temp_web")) : nil)
 
         // F40 / U25S (`ASR1903` RedCap) unauthenticated locked response detection:
         // When `zsidn` session cookie is absent/expired, `network_type` and `ppp_status` are both empty `""`
@@ -948,8 +1060,9 @@ public enum TelemetryParser {
             )
         }
 
-        let carrierRaw = wire.string("network_provider_fullname")
-        let carrierName = carrierRaw.isEmpty ? "未注册运营商" : carrierRaw
+        let carrierPrimary = cleanMetricToken(wire.string("network_provider_fullname"))
+        let carrierRaw = !carrierPrimary.isEmpty ? carrierPrimary : cleanMetricToken(wire.string("Operator"))
+        let carrierName = normalizeCarrierName(carrierRaw)
 
         let pppLower = rawPppStatus.lowercased()
         let (isConnected, pppText) = formatPppStatus(pppLower)
@@ -966,8 +1079,9 @@ public enum TelemetryParser {
         let dlMbps = max(0, rxThrpt * 8.0 / 1_000_000.0)
         let ulMbps = max(0, txThrpt * 8.0 / 1_000_000.0)
 
-        let tempRaw = !wire.string("cpu_temperature").isEmpty ? wire.string("cpu_temperature") : wire.string("cpu_temp")
-        let cpuTemp = parseMultiModelTemperature(tempRaw)
+        let cpuTemp = parseMultiModelTemperature(wire.string("cpu_temperature"))
+            ?? parseMultiModelTemperature(wire.string("cpu_temp"))
+            ?? parseMultiModelTemperature(wire.string("ThermSensorTemp_0"))
         let thermalLevel = classifyThermal(cpuTemp)
 
         let radio = parseRadioMetrics(wire: wire, isMU3356FastPath: false)
@@ -989,8 +1103,12 @@ public enum TelemetryParser {
             rawTotalBytes = 0
         }
 
-        let unreadSms = max(0, wire.scalar("sms_unread_num")?.intValue ?? 0)
+        let unreadLegacy = wire.scalar("sms_unread_num")?.intValue ?? 0
+        let unreadDev = wire.scalar("sms_dev_unread_num")?.intValue ?? 0
+        let unreadSim = wire.scalar("sms_sim_unread_num")?.intValue ?? 0
+        let unreadSms = max(0, max(unreadLegacy, unreadDev + unreadSim))
         let isSmartSwitchOn = wire.string("dual_sim_smart_switch") == "1"
+            || wire.string("sim_smart_switch_enabled") == "1"
 
         // Battery guard (`§3.7`): prevent false `0%` on batteryless USB sticks (F50 Pro / V50 / F50 / F40)
         let batExist = wire.string("battery_exist")
@@ -1072,7 +1190,8 @@ public enum TelemetryParser {
             monthlyTimeSeconds: monthlyTime,
             userIpAddr: wire.string("user_ip_addr"),
             rawStations: wire.mergedStations(),
-            radioCellIdentity: cellIdentity
+            radioCellIdentity: cellIdentity,
+            loginfo: wire.string("loginfo")
         )
     }
 
@@ -1129,28 +1248,51 @@ public enum TelemetryParser {
             )
         }
 
-        let dlAmbrKbps = wire.scalar("dl_ambr")?.uint64Value ?? 0
-        let ulAmbrKbps = wire.scalar("ul_ambr")?.uint64Value ?? 0
+        let dlAmbrKbps = wire.scalar("dl_ambr")?.uint64Value
+            ?? (isMU3356FastPath ? nil : wire.scalar("ppp_dl_ambr")?.uint64Value)
+            ?? 0
+        let ulAmbrKbps = wire.scalar("ul_ambr")?.uint64Value
+            ?? (isMU3356FastPath ? nil : wire.scalar("ppp_ul_ambr")?.uint64Value)
+            ?? 0
 
         if saSet.contains(upperType) || nsaSet.contains(upperType) {
             let wanBandRaw = cleanMetricToken(wire.string("wan_active_band"))
+            let lteCaRaw: String = {
+                let primary = wire.string("Lte_ca_status")
+                if !primary.isEmpty || isMU3356FastPath { return primary }
+                return wire.string("wan_lte_ca")
+            }()
             let isNSA: Bool = {
                 if nsaSet.contains(upperType) { return true }
                 if isMU3356FastPath { return false }
                 if upperType == "SA" || upperType == "NR5G-SA" || upperType == "5G-SA" { return false }
                 // Non-MU3356 conservative 5G split (`§3.8`): only classify generic `"5G"` as `"5G NSA"`
-                // when `Lte_ca_status` is genuinely active (excluding `"0"`/`"off"`/`"deactivated"`/`"false"`/`"inactive"`)
+                // when `Lte_ca_status` / `wan_lte_ca` is genuinely active (excluding `"0"`/`"off"`/`"deactivated"`/`"false"`/`"inactive"`)
                 // or `wan_active_band` explicitly signals ENDC/NSA (never misclassify 5G SA due to stale residual `lte_rsrp`).
-                let lteCa = cleanMetricToken(wire.string("Lte_ca_status"))
+                let lteCa = cleanMetricToken(lteCaRaw)
                 let isLteCaActive = !lteCa.isEmpty && !inactiveCaStatusSet.contains(lteCa.lowercased())
                 let upperWanBand = wanBandRaw.uppercased()
                 return isLteCaActive || upperWanBand.contains("ENDC") || upperWanBand.contains("NSA")
             }()
             let badge = isNSA ? "5G NSA" : "5G SA"
 
-            let rawNrBand = cleanMetricToken(wire.string("Nr_bands"))
-            let nrFcn = cleanArfcnToken(wire.string("Nr_fcn"))
-            let nrCellId = cleanCellIdToken(wire.string("Nr_cell_id"))
+            let rawNrBand: String = {
+                let primary = cleanMetricToken(wire.string("Nr_bands"))
+                if !primary.isEmpty || isMU3356FastPath { return primary }
+                let cellInfoBand = cleanMetricToken(wire.string("network_Z5g_CELLINFO_band"))
+                if !cellInfoBand.isEmpty { return cellInfoBand }
+                return cleanMetricToken(wire.string("nr5g_action_band"))
+            }()
+            let nrFcn: String = {
+                let primary = cleanArfcnToken(wire.string("Nr_fcn"))
+                if !primary.isEmpty || isMU3356FastPath { return primary }
+                return cleanArfcnToken(wire.string("network_Z5g_dlEarfcn"))
+            }()
+            let nrCellId: String = {
+                let primary = cleanCellIdToken(wire.string("Nr_cell_id"))
+                if !primary.isEmpty || isMU3356FastPath { return primary }
+                return cleanCellIdToken(wire.string("network_Z5g_CELL_ID"))
+            }()
             let primaryNrBand: String = {
                 if let explicit = normalizeBandToken(rawNrBand, prefix: "N") {
                     return explicit
@@ -1164,7 +1306,11 @@ public enum TelemetryParser {
                 return ""
             }()
 
-            let rawLteBand = cleanMetricToken(wire.string("Lte_bands"))
+            let rawLteBand: String = {
+                let primary = cleanMetricToken(wire.string("Lte_bands"))
+                if !primary.isEmpty || isMU3356FastPath { return primary }
+                return cleanMetricToken(wire.string("network_lte_ca_pcell_band"))
+            }()
             let lteFcn = cleanArfcnToken(wire.string("Lte_fcn"))
             let lteCellId = cleanCellIdToken(wire.string("Lte_cell_id"))
             let primaryLteBand: String = {
@@ -1180,19 +1326,44 @@ public enum TelemetryParser {
                 return ""
             }()
 
-            let nrScells = parseSecondaryCaBands(
+            var nrScells = parseSecondaryCaBands(
                 rawBands: wire.string("Nr_s_cell_bands"),
                 caStatus: wire.string("Nr_ca_status"),
                 prefix: "N"
             )
-            let lteScells = isNSA ? parseSecondaryCaBands(
-                rawBands: wire.string("Lte_s_cell_bands"),
-                caStatus: wire.string("Lte_ca_status"),
-                prefix: "B"
-            ) : []
+            if nrScells.isEmpty && !isMU3356FastPath {
+                nrScells = parseMultiCaScellInfoBands(wire.string("nr_multi_ca_scell_info"), prefix: "N")
+            }
+            let lteScells: [String] = {
+                guard isNSA else { return [] }
+                let direct = parseSecondaryCaBands(
+                    rawBands: wire.string("Lte_s_cell_bands"),
+                    caStatus: lteCaRaw,
+                    prefix: "B"
+                )
+                if !direct.isEmpty || isMU3356FastPath { return direct }
+                return parseMultiCaScellInfoBands(wire.string("lte_multi_ca_scell_info"), prefix: "B")
+            }()
 
-            let nrBwKhz = wire.scalar("Nr_band_widths")?.doubleValue
-            let lteBwKhz = wire.scalar("Lte_bands_widths")?.doubleValue ?? wire.scalar("Lte_band_widths")?.doubleValue
+            let nrBwKhz: Double? = {
+                if let direct = wire.scalar("Nr_band_widths")?.doubleValue, direct > 0 {
+                    return direct
+                }
+                guard !isMU3356FastPath else { return nil }
+                if isNSA {
+                    return parseBandwidthKhz(wire.string("nr5g_nsa_bandwidth"))
+                        ?? parseBandwidthKhz(wire.string("bandwidth"))
+                }
+                return parseBandwidthKhz(wire.string("bandwidth"))
+                    ?? parseBandwidthKhz(wire.string("nr5g_nsa_bandwidth"))
+            }()
+            let lteBwKhz: Double? = {
+                if let direct = wire.scalar("Lte_bands_widths")?.doubleValue ?? wire.scalar("Lte_band_widths")?.doubleValue, direct > 0 {
+                    return direct
+                }
+                guard !isMU3356FastPath else { return nil }
+                return parseBandwidthKhz(wire.string("bandwidth"))
+            }()
             let bandLabel: String
             if isNSA, !primaryLteBand.isEmpty, !primaryNrBand.isEmpty {
                 let combo = ([primaryLteBand] + lteScells + [primaryNrBand] + nrScells).joined(separator: "+")
@@ -1229,7 +1400,7 @@ public enum TelemetryParser {
                 guard hasValidNrCell else { return nil }
                 return parseRsrp(wire.string("Nr_signal_strength")) ?? parseRsrp(wire.string("nr_signal_strength"))
             }()
-            let rsrp: Double? = nrRsrp ?? (useLteAnchorFallback ? parseRsrp(wire.string("lte_rsrp")) : nil)
+            let rsrp: Double? = nrRsrp ?? (useLteAnchorFallback ? (parseRsrp(wire.string("lte_rsrp")) ?? parseRsrp(wire.string("network_lte_rsrp"))) : nil)
 
             let directNrRsrq: Double? = {
                 if let r = parseRsrq(wire.string("nr_rsrq")) { return r }
@@ -1245,21 +1416,30 @@ public enum TelemetryParser {
                 if !s1.isEmpty || isMU3356FastPath { return s1 }
                 let s2 = wire.string("Z5g_SINR")
                 if !s2.isEmpty { return s2 }
-                let s3 = wire.string("Z5g_sinr")
+                let s3 = wire.string("Z5g_snr")
                 if !s3.isEmpty { return s3 }
+                let s4 = wire.string("Z5g_sinr")
+                if !s4.isEmpty { return s4 }
                 return wire.string("z5g_sinr")
             }()
             let nrSinr = parseSinr(rawNrSnrStr, hasValidCarrier: nrRsrp != nil || hasValidNrCell)
             let sinr: Double? = nrSinr ?? {
                 guard useLteAnchorFallback else { return nil }
-                let lteSnrStr = !wire.string("Lte_snr").isEmpty ? wire.string("Lte_snr") : wire.string("lte_snr")
+                let lteSnrPrimary = !wire.string("Lte_snr").isEmpty ? wire.string("Lte_snr") : wire.string("lte_snr")
+                let lteSnrStr = !lteSnrPrimary.isEmpty ? lteSnrPrimary : wire.string("network_sinr")
                 return parseSinr(lteSnrStr, hasValidCarrier: rsrp != nil || !primaryLteBand.isEmpty)
             }()
 
             let nrPciRaw: String = {
                 let p1 = cleanMetricToken(wire.string("Nr_pci"))
                 if !p1.isEmpty || isMU3356FastPath { return p1 }
-                return cleanMetricToken(wire.string("Z5g_pci"))
+                let p2 = cleanMetricToken(wire.string("Z5g_pci"))
+                if !p2.isEmpty { return p2 }
+                let hexPci = cleanMetricToken(wire.string("network_Z5g_PCI"))
+                if !hexPci.isEmpty, let parsedHex = Int(hexPci, radix: 16) {
+                    return String(parsedHex)
+                }
+                return ""
             }()
             let pci: String = {
                 if hasValidNrCell || (!useLteAnchorFallback && !nrPciRaw.isEmpty) {
@@ -1272,11 +1452,33 @@ public enum TelemetryParser {
                 let ltePciRaw = !wire.string("Lte_pci").isEmpty ? wire.string("Lte_pci") : wire.string("lte_pci")
                 return cleanMetricToken(ltePciRaw)
             }()
-            let nrDlQam = cleanMetricToken(wire.string("dl_qam_5g"))
-            let dlQam = (!nrDlQam.isEmpty || !useLteAnchorFallback) ? nrDlQam : cleanMetricToken(wire.string("dl_qam_4g"))
-            let nrUlQam = cleanMetricToken(wire.string("ul_qam_5g"))
-            let ulQam = (!nrUlQam.isEmpty || !useLteAnchorFallback) ? nrUlQam : cleanMetricToken(wire.string("ul_qam_4g"))
-            let nrQci = cleanMetricToken(wire.string("qci_5g"))
+            let nrDlQam: String = {
+                let primary = cleanQamToken(wire.string("dl_qam_5g"))
+                if !primary.isEmpty || isMU3356FastPath { return primary }
+                return cleanQamToken(wire.string("ppp_5g_dl_qam"))
+            }()
+            let fallback4gDlQam: String = {
+                let primary = cleanQamToken(wire.string("dl_qam_4g"))
+                if !primary.isEmpty || isMU3356FastPath { return primary }
+                return cleanQamToken(wire.string("ppp_4g_dl_qam"))
+            }()
+            let dlQam = (!nrDlQam.isEmpty || !useLteAnchorFallback) ? nrDlQam : fallback4gDlQam
+            let nrUlQam: String = {
+                let primary = cleanQamToken(wire.string("ul_qam_5g"))
+                if !primary.isEmpty || isMU3356FastPath { return primary }
+                return cleanQamToken(wire.string("ppp_5g_ul_qam"))
+            }()
+            let fallback4gUlQam: String = {
+                let primary = cleanQamToken(wire.string("ul_qam_4g"))
+                if !primary.isEmpty || isMU3356FastPath { return primary }
+                return cleanQamToken(wire.string("ppp_4g_ul_qam"))
+            }()
+            let ulQam = (!nrUlQam.isEmpty || !useLteAnchorFallback) ? nrUlQam : fallback4gUlQam
+            let nrQci: String = {
+                let primary = cleanMetricToken(wire.string("qci_5g"))
+                if (!primary.isEmpty && primary != "0") || isMU3356FastPath { return primary }
+                return cleanMetricToken(wire.string("ppp_qci"))
+            }()
             let qci = ((!nrQci.isEmpty && nrQci != "0") || !useLteAnchorFallback) ? nrQci : cleanMetricToken(wire.string("qci_4g"))
 
             let cellIdKey: String? = {
@@ -1307,10 +1509,24 @@ public enum TelemetryParser {
         }
 
         if lteSet.contains(upperType) {
-            let rawLteBand = cleanMetricToken(wire.string("Lte_bands"))
+            let rawLteBand: String = {
+                let primary = cleanMetricToken(wire.string("Lte_bands"))
+                if !primary.isEmpty || isMU3356FastPath { return primary }
+                let pcell = cleanMetricToken(wire.string("network_lte_ca_pcell_band"))
+                if !pcell.isEmpty { return pcell }
+                return cleanMetricToken(wire.string("lte_ca_pcell_band"))
+            }()
             let wanBandRaw = cleanMetricToken(wire.string("wan_active_band"))
-            let lteFcn = cleanArfcnToken(wire.string("Lte_fcn"))
-            let lteCellId = cleanCellIdToken(wire.string("Lte_cell_id"))
+            let lteFcn: String = {
+                let primary = cleanArfcnToken(wire.string("Lte_fcn"))
+                if !primary.isEmpty || isMU3356FastPath { return primary }
+                return cleanArfcnToken(wire.string("network_Z_dl_earfcn"))
+            }()
+            let lteCellId: String = {
+                let primary = cleanCellIdToken(wire.string("Lte_cell_id"))
+                if !primary.isEmpty || isMU3356FastPath { return primary }
+                return cleanCellIdToken(wire.string("network_cell_id"))
+            }()
             let primaryLteBand: String = {
                 if let explicit = normalizeBandToken(rawLteBand, prefix: "B") {
                     return explicit
@@ -1324,12 +1540,20 @@ public enum TelemetryParser {
                 return ""
             }()
 
-            let lteScells = parseSecondaryCaBands(
+            let lteCaStatus = !wire.string("Lte_ca_status").isEmpty ? wire.string("Lte_ca_status") : wire.string("wan_lte_ca")
+            var lteScells = parseSecondaryCaBands(
                 rawBands: wire.string("Lte_s_cell_bands"),
-                caStatus: wire.string("Lte_ca_status"),
+                caStatus: lteCaStatus,
                 prefix: "B"
             )
-            let bwRaw = wire.scalar("Lte_bands_widths")?.doubleValue ?? wire.scalar("Lte_band_widths")?.doubleValue
+            if lteScells.isEmpty && !isMU3356FastPath && lteCaStatus.lowercased() == "ca_activated" {
+                lteScells = parseMultiCaScellInfoBands(wire.string("lte_multi_ca_scell_info"), prefix: "B")
+            }
+            let bwRaw: Double? = [
+                wire.scalar("Lte_bands_widths")?.doubleValue,
+                wire.scalar("Lte_band_widths")?.doubleValue
+            ].compactMap { $0 }.first(where: { $0.isFinite && $0 > 0 })
+                ?? (isMU3356FastPath ? nil : parseBandwidthKhz(wire.string("bandwidth")))
             let bandLabel: String
             if !primaryLteBand.isEmpty {
                 let combo = ([primaryLteBand] + lteScells).joined(separator: "+")
@@ -1338,16 +1562,37 @@ public enum TelemetryParser {
                 bandLabel = "—"
             }
 
-            let rsrp = parseRsrp(wire.string("lte_rsrp"))
+            let rsrp = parseRsrp(wire.string("lte_rsrp")) ?? (isMU3356FastPath ? nil : parseRsrp(wire.string("network_lte_rsrp")))
             let rsrq = parseRsrq(wire.string("lte_rsrq"))
-            let snrStr = !wire.string("Lte_snr").isEmpty ? wire.string("Lte_snr") : wire.string("lte_snr")
+            let snrPrimary = !wire.string("Lte_snr").isEmpty ? wire.string("Lte_snr") : wire.string("lte_snr")
+            let snrStr = (!snrPrimary.isEmpty || isMU3356FastPath) ? snrPrimary : wire.string("network_sinr")
             let sinr = parseSinr(snrStr, hasValidCarrier: rsrp != nil || !primaryLteBand.isEmpty)
 
             let pciRaw = !wire.string("Lte_pci").isEmpty ? wire.string("Lte_pci") : wire.string("lte_pci")
-            let pci = cleanMetricToken(pciRaw)
-            let dlQam = cleanMetricToken(wire.string("dl_qam_4g"))
-            let ulQam = cleanMetricToken(wire.string("ul_qam_4g"))
-            let qci = cleanMetricToken(wire.string("qci_4g"))
+            let pci: String = {
+                let direct = cleanMetricToken(pciRaw)
+                if !direct.isEmpty || isMU3356FastPath { return direct }
+                let hexPci = cleanMetricToken(wire.string("network_Z_PCI"))
+                if !hexPci.isEmpty, let parsedHex = Int(hexPci, radix: 16) {
+                    return String(parsedHex)
+                }
+                return ""
+            }()
+            let dlQam: String = {
+                let primary = cleanQamToken(wire.string("dl_qam_4g"))
+                if !primary.isEmpty || isMU3356FastPath { return primary }
+                return cleanQamToken(wire.string("ppp_4g_dl_qam"))
+            }()
+            let ulQam: String = {
+                let primary = cleanQamToken(wire.string("ul_qam_4g"))
+                if !primary.isEmpty || isMU3356FastPath { return primary }
+                return cleanQamToken(wire.string("ppp_4g_ul_qam"))
+            }()
+            let qci: String = {
+                let primary = cleanMetricToken(wire.string("qci_4g"))
+                if (!primary.isEmpty && primary != "0") || isMU3356FastPath { return primary }
+                return cleanMetricToken(wire.string("ppp_qci"))
+            }()
 
             let cellIdKey: String? = (!lteCellId.isEmpty || !lteFcn.isEmpty) ? "\(lteCellId)|\(lteFcn)" : nil
 
@@ -1476,6 +1721,23 @@ public enum TelemetryParser {
         guard isCaActive else { return [] }
         let parts = rawBands.split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "+" })
         return parts.compactMap { normalizeBandToken(String($0), prefix: prefix) }
+    }
+
+    /// Parses ZTE `nr_multi_ca_scell_info` / `lte_multi_ca_scell_info` (`index,pci,state,band,dl_arfcn,dl_bw,...;`).
+    private static func parseMultiCaScellInfoBands(_ raw: String, prefix: String) -> [String] {
+        let cleaned = cleanMetricToken(raw)
+        guard !cleaned.isEmpty else { return [] }
+        var out: [String] = []
+        for entry in cleaned.split(separator: ";") {
+            let cols = entry.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+            guard cols.count >= 4 else { continue }
+            let state = cols[2].trimmingCharacters(in: .whitespacesAndNewlines)
+            if state == "0" { continue }
+            if let norm = normalizeBandToken(cols[3], prefix: prefix) {
+                out.append(norm)
+            }
+        }
+        return out
     }
 
     private static func cleanCellIdToken(_ raw: String) -> String {
@@ -1612,12 +1874,68 @@ public enum TelemetryParser {
         return nil
     }
 
+    /// Maps ZTE firmware carrier short codes (`CT` / `CTCC` / `CMCC` / `CUCC` / `CBN` as used by `MU3353` `util.js`)
+    /// to standard Chinese carrier display names while leaving other carriers untouched.
+    private static func normalizeCarrierName(_ raw: String) -> String {
+        let cleaned = cleanMetricToken(raw)
+        guard !cleaned.isEmpty else { return "未注册运营商" }
+        switch cleaned.uppercased() {
+        case "CT", "CTCC", "CHN-CT", "CHINA TELECOM":
+            return "中国电信"
+        case "CMCC", "CM", "CHN-CMCC", "CHINA MOBILE":
+            return "中国移动"
+        case "CUCC", "CU", "CHN-UNICOM", "CHINA UNICOM":
+            return "中国联通"
+        case "CBN", "CHN-CBN", "CHINA BROADNET":
+            return "中国广电"
+        default:
+            return cleaned
+        }
+    }
+
     private static func cleanMetricToken(_ raw: String) -> String {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if t.isEmpty || t == "--" || t == "—" || t == "— —" || t == "- -" || t.lowercased() == "none" || t.lowercased() == "null" {
             return ""
         }
         return t
+    }
+
+    private static func cleanQamToken(_ raw: String) -> String {
+        let t = cleanMetricToken(raw)
+        guard !t.isEmpty else { return "" }
+        let lower = t.lowercased()
+        if t == "0" || t == "-1" || t == "255"
+            || lower == "0qam" || lower == "qam0"
+            || lower == "invalid" || lower == "unknown" || lower == "n/a" || lower == "na" {
+            return ""
+        }
+        return t
+    }
+
+    /// Parses cellular channel bandwidth strings such as `"40"`, `"40MHz"`, `"100 MHz"`, `"1.4MHz"`, or `"40000"` (kHz) into kHz.
+    private static func parseBandwidthKhz(_ raw: String) -> Double? {
+        let cleaned = cleanMetricToken(raw)
+        guard !cleaned.isEmpty else { return nil }
+        let lower = cleaned.lowercased().replacingOccurrences(of: " ", with: "")
+        if lower.hasSuffix("mhz") {
+            let num = String(lower.dropLast(3))
+            guard let mhz = Double(num), mhz.isFinite, mhz > 0, mhz <= 400.0 else { return nil }
+            return mhz * 1000.0
+        }
+        if lower.hasSuffix("khz") {
+            let num = String(lower.dropLast(3))
+            guard let khz = Double(num), khz.isFinite, khz >= 1000.0, khz <= 400_000.0 else { return nil }
+            return khz
+        }
+        guard let val = Double(lower), val.isFinite, val > 0 else { return nil }
+        if val <= 400.0 {
+            return val * 1000.0
+        }
+        if val >= 1000.0 && val <= 400_000.0 {
+            return val
+        }
+        return nil
     }
 
     private static func formatBandAndBw(band: String, bwKhz: Double?) -> String {
@@ -1633,20 +1951,24 @@ public enum TelemetryParser {
     }
 
     private static func formatModulation(dl: String, ul: String) -> String {
-        if dl.isEmpty && ul.isEmpty {
+        let dlClean = cleanQamToken(dl)
+        let ulClean = cleanQamToken(ul)
+        if dlClean.isEmpty && ulClean.isEmpty {
             return "调制 —"
         }
-        let dlPart = dl.isEmpty ? "—" : normalizeQamToken(dl)
-        let ulPart = ul.isEmpty ? "—" : normalizeQamToken(ul)
+        let dlPart = dlClean.isEmpty ? "—" : normalizeQamToken(dlClean)
+        let ulPart = ulClean.isEmpty ? "—" : normalizeQamToken(ulClean)
         return "调制 DL \(dlPart) · UL \(ulPart)"
     }
 
     private static func formatCompactModulation(dl: String, ul: String) -> String? {
-        if dl.isEmpty && ul.isEmpty {
+        let dlClean = cleanQamToken(dl)
+        let ulClean = cleanQamToken(ul)
+        if dlClean.isEmpty && ulClean.isEmpty {
             return nil
         }
-        let dlShort = dl.isEmpty ? "—" : compactModulationOrder(dl)
-        let ulShort = ul.isEmpty ? "—" : compactModulationOrder(ul)
+        let dlShort = dlClean.isEmpty ? "—" : compactModulationOrder(dlClean)
+        let ulShort = ulClean.isEmpty ? "—" : compactModulationOrder(ulClean)
         return "\(dlShort) / \(ulShort)"
     }
 
@@ -1793,26 +2115,39 @@ public enum TelemetryParser {
     }
 
     internal static func parseHostNameMap(data: Data, decoder: JSONDecoder) -> [String: String] {
+        parseHostNameLookup(data: data, decoder: decoder).lower
+    }
+
+    internal static func parseHostNameLookup(
+        data: Data,
+        decoder: JSONDecoder
+    ) -> (exact: [String: String], lower: [String: String]) {
         guard let decoded = try? decoder.decode(HostNameWireResponse.self, from: data),
               let entries = decoded.devices else {
-            return [:]
+            return ([:], [:])
         }
-        var map: [String: String] = [:]
-        map.reserveCapacity(entries.count)
+        var exactMap: [String: String] = [:]
+        var lowerMap: [String: String] = [:]
+        exactMap.reserveCapacity(entries.count)
+        lowerMap.reserveCapacity(entries.count)
         for entry in entries {
             guard let macRaw = entry.mac?.trimmed,
                   let norm = MacAddressHelper.normalize(macRaw) else { continue }
             let name = entry.hostname?.trimmed ?? ""
             if !name.isEmpty {
-                map[norm.wireLower] = name
+                let preserved = MacAddressHelper.normalizePreservingCase(macRaw) ?? macRaw
+                exactMap[preserved] = name
+                exactMap[macRaw] = name
+                lowerMap[norm.wireLower] = name
             }
         }
-        return map
+        return (exactMap, lowerMap)
     }
 
     public static func parseConnectedDevices(
         stations: [RawStationEntry],
         hostNameOverrides: [String: String],
+        exactHostNameOverrides: [String: String] = [:],
         userIpAddr: String,
         localIPv4s: Set<String>,
         localMacsLower: Set<String>
@@ -1827,8 +2162,12 @@ public enum TelemetryParser {
             }
             seen.insert(norm.wireLower)
 
+            let rawWireMac = MacAddressHelper.normalizePreservingCase(macRaw) ?? norm.wireLower
             let ip = st.ip_addr?.trimmed ?? ""
-            let overrideName = hostNameOverrides[norm.wireLower]
+            // Prefer exact-case match from `hostNameList` (matching ZTE Web UI `e.mac == station.mac_addr`)
+            // so stale opposite-case entries written by older versions never shadow fresh renames.
+            let exactOverride = exactHostNameOverrides[macRaw] ?? exactHostNameOverrides[rawWireMac]
+            let overrideName = (exactOverride?.isEmpty == false ? exactOverride : nil) ?? hostNameOverrides[norm.wireLower]
             let stationName = st.hostname?.trimmed ?? ""
             let resolvedName = (overrideName?.isEmpty == false ? overrideName! : (stationName.isEmpty ? norm.displayUpper : stationName))
 
@@ -1840,6 +2179,7 @@ public enum TelemetryParser {
                 id: norm.wireLower,
                 displayMac: norm.displayUpper,
                 wireMac: norm.wireLower,
+                rawWireMac: rawWireMac,
                 name: resolvedName,
                 ip: ip.isEmpty ? "—" : ip,
                 isSelf: isSelf
@@ -1906,13 +2246,20 @@ public enum TelemetryParser {
         var sms_nv_rev_total: FlexibleScalar?
         var sms_nv_send_total: FlexibleScalar?
         var sms_nv_draftbox_total: FlexibleScalar?
+        var sms_sim_total: FlexibleScalar?
+        var sms_sim_rev_total: FlexibleScalar?
+        var sms_sim_send_total: FlexibleScalar?
+        var sms_sim_draftbox_total: FlexibleScalar?
     }
 
     public static func parseSmsCapacity(data: Data) -> (used: Int, total: Int)? {
         parseSmsCapacity(data: data, decoder: JSONDecoder())
     }
 
-    internal static func parseSmsCapacity(data: Data, decoder: JSONDecoder) -> (used: Int, total: Int)? {
+    internal static func parseSmsCapacityDetails(
+        data: Data,
+        decoder: JSONDecoder
+    ) -> (nvUsed: Int, nvTotal: Int, simUsed: Int, simTotal: Int)? {
         guard let wire = try? decoder.decode(SmsCapacityWireResponse.self, from: data) else {
             return nil
         }
@@ -1923,25 +2270,85 @@ public enum TelemetryParser {
         guard rawTotal != nil || rawRev != nil || rawSent != nil else {
             return nil
         }
-        let total = (rawTotal ?? 0) > 0 ? rawTotal! : 150
-        let used = max(0, (rawRev ?? 0) + (rawSent ?? 0) + (rawDraft ?? 0))
-        return (used, total)
+        let nvTotal = (rawTotal ?? 0) > 0 ? rawTotal! : 150
+        let nvUsed = max(0, (rawRev ?? 0) + (rawSent ?? 0) + (rawDraft ?? 0))
+        let simTotal = max(0, wire.sms_sim_total?.intValue ?? 0)
+        let simUsed = max(
+            0,
+            (wire.sms_sim_rev_total?.intValue ?? 0)
+                + (wire.sms_sim_send_total?.intValue ?? 0)
+                + (wire.sms_sim_draftbox_total?.intValue ?? 0)
+        )
+        return (nvUsed, nvTotal, simUsed, simTotal)
     }
 
-    public static func parseSmsList(data: Data, now: Date = Date()) -> [SmsItem] {
-        parseSmsList(data: data, now: now, decoder: JSONDecoder())
+    internal static func parseSmsCapacity(data: Data, decoder: JSONDecoder) -> (used: Int, total: Int)? {
+        guard let details = parseSmsCapacityDetails(data: data, decoder: decoder) else {
+            return nil
+        }
+        return (details.nvUsed, details.nvTotal)
     }
 
-    internal static func parseSmsList(data: Data, now: Date = Date(), decoder: JSONDecoder) -> [SmsItem] {
+    public static func parseSmsList(
+        data: Data,
+        now: Date = Date(),
+        redEncryptKey: Data? = nil
+    ) -> [SmsItem] {
+        parseSmsListWithStatus(data: data, now: now, redEncryptKey: redEncryptKey, decoder: JSONDecoder()).items
+    }
+
+    internal static func parseSmsList(
+        data: Data,
+        now: Date = Date(),
+        redEncryptKey: Data? = nil,
+        decoder: JSONDecoder
+    ) -> [SmsItem] {
+        parseSmsListWithStatus(data: data, now: now, redEncryptKey: redEncryptKey, decoder: decoder).items
+    }
+
+    private static func decodeHexAsciiPhoneIfApplicable(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 4,
+              trimmed.count.isMultiple(of: 4),
+              trimmed.allSatisfy(\.isHexDigit) else {
+            return trimmed
+        }
+        var units: [UInt16] = []
+        units.reserveCapacity(trimmed.count / 4)
+        var hasDigit = false
+        var idx = trimmed.startIndex
+        while idx < trimmed.endIndex {
+            let next = trimmed.index(idx, offsetBy: 4)
+            guard let u = UInt16(trimmed[idx..<next], radix: 16),
+                  (0x0020...0x007E).contains(u) else {
+                return trimmed
+            }
+            if (0x0030...0x0039).contains(u) {
+                hasDigit = true
+            }
+            units.append(u)
+            idx = next
+        }
+        guard hasDigit else { return trimmed }
+        return String(decoding: units, as: UTF16.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    internal static func parseSmsListWithStatus(
+        data: Data,
+        now: Date = Date(),
+        redEncryptKey: Data? = nil,
+        decoder: JSONDecoder
+    ) -> (items: [SmsItem], hadDecryptionFailure: Bool) {
         guard let wire = try? decoder.decode(SmsListWireResponse.self, from: data),
               let rawMsgs = wire.messages else {
-            return []
+            return ([], false)
         }
         var items: [SmsItem] = []
         items.reserveCapacity(rawMsgs.count)
         var seenIds = Set<String>()
         seenIds.reserveCapacity(rawMsgs.count)
         let timeCtx = ZteDateFormatter.DisplayTimeContext(now: now, calendar: .current)
+        var hadDecryptFail = false
 
         for m in rawMsgs {
             // Skip incomplete concatenated SMS fragments
@@ -1963,11 +2370,50 @@ public enum TelemetryParser {
             }
             seenIds.insert(id)
 
-            let b64 = m.content?.stringValue ?? ""
-            let body = decodeSmsContent(b64)
+            let rawContent = m.content?.stringValue ?? ""
+            let cleanedContent = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isPlainUtf16Hex = cleanedContent.count >= 4
+                && cleanedContent.count.isMultiple(of: 4)
+                && cleanedContent.allSatisfy(\.isHexDigit)
+
+            let body: String
+            if isPlainUtf16Hex {
+                body = decodeRedDecryptedSmsContent(cleanedContent)
+            } else if let key = redEncryptKey, !cleanedContent.isEmpty {
+                if let decryptedHex = ZteCrypto.aes256GcmRedDecrypt(cleanedContent, key: key) {
+                    body = decodeRedDecryptedSmsContent(decryptedHex)
+                } else {
+                    hadDecryptFail = true
+                    body = decodeSmsContent(rawContent)
+                }
+            } else {
+                body = decodeSmsContent(rawContent)
+            }
+
             let rawDate = m.date?.trimmed ?? ""
             let displayTime = ZteDateFormatter.formatDisplayTime(rawDate, context: timeCtx)
-            let number = m.number?.trimmed ?? "未知号码"
+
+            let rawNumber = m.number?.trimmed ?? ""
+            let number: String
+            if let key = redEncryptKey, !rawNumber.isEmpty {
+                if let decryptedNum = ZteCrypto.aes256GcmRedDecrypt(rawNumber, key: key) {
+                    number = decodeHexAsciiPhoneIfApplicable(decryptedNum)
+                } else {
+                    // 28-byte AES-256-GCM envelope (`12B IV + 16B tag`) encodes to >= 38 Base64 chars (unpadded) / >= 40 (padded);
+                    // shorter alphanumeric sender IDs like `"CMCC"` / `"Apple"` are plaintext, not failed ciphertexts.
+                    let isLikelyEncryptedB64 = rawNumber.count >= 38
+                        && !rawNumber.allSatisfy({ $0.isASCII && ($0.isNumber || "+*#- ".contains($0)) })
+                    if isLikelyEncryptedB64 {
+                        hadDecryptFail = true
+                        number = "未知号码"
+                    } else {
+                        number = decodeHexAsciiPhoneIfApplicable(rawNumber)
+                    }
+                }
+            } else {
+                number = decodeHexAsciiPhoneIfApplicable(rawNumber)
+            }
+
             let otp = OtpExtractor.extractCode(from: body, tag: tag)
 
             items.append(SmsItem(
@@ -1988,7 +2434,33 @@ public enum TelemetryParser {
             }
             return a.id > b.id
         }
-        return items
+        return (items, hadDecryptFail)
+    }
+
+    /// Decodes `MU3353` `RED_ENCRYPT` AES-256-GCM decrypted SMS payload (`service.js` `Ie(d(content))` -> `util.js` `decodeMessage`).
+    /// Must decode 4-digit UTF-16 hex code units FIRST because hex strings like `"0041"` ("A") are also valid Base64 of UTF-8 bytes!
+    internal static func decodeRedDecryptedSmsContent(_ decrypted: String) -> String {
+        let cleaned = decrypted.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "" }
+        if cleaned.count >= 4 && cleaned.count.isMultiple(of: 4) && cleaned.allSatisfy(\.isHexDigit) {
+            var units: [UInt16] = []
+            units.reserveCapacity(cleaned.count / 4)
+            var idx = cleaned.startIndex
+            var allValid = true
+            while idx < cleaned.endIndex {
+                let next = cleaned.index(idx, offsetBy: 4)
+                guard let unit = UInt16(cleaned[idx..<next], radix: 16) else {
+                    allValid = false
+                    break
+                }
+                units.append(unit)
+                idx = next
+            }
+            if allValid {
+                return String(decoding: units, as: UTF16.self)
+            }
+        }
+        return decodeSmsContent(cleaned)
     }
 
     public static func decodeSmsContent(_ rawBase64: String) -> String {
@@ -2030,7 +2502,8 @@ public enum TelemetryParser {
         "iccid", "imei", "imsi", "msisdn",
         "wan_ip", "ipaddr", "ip_addr", "ipv6", "user_ip",
         "mac", "station_list", "lan_station_list",
-        "ssid", "psk", "passphrase", "password", "passwd", "zsidn"
+        "ssid", "psk", "passphrase", "password", "passwd", "zsidn",
+        "web_crt_get", "web_enstr"
     ]
 
     private static let redactedExactTokens: Set<String> = ["ld", "rd", "ad"]

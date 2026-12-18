@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Foundation
+import Security
 import Testing
 @testable import MiFiBarCore
 
@@ -5435,6 +5436,10 @@ struct MiFiBarCoreTests {
                         )!
                         return (Data(#"{"result":"0"}"#.utf8), http)
                     }
+                    if body.contains("goformId=web_http_enstr_set") {
+                        let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                        return (Data(#"{"result":"success"}"#.utf8), http)
+                    }
                     if body.contains("goformId=SEND_SMS") {
                         lock.withLock { lastSendSmsBody = body }
                         let expectedAD = ZteCrypto.writeADSignature(
@@ -5446,7 +5451,7 @@ struct MiFiBarCoreTests {
                         let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
                         return (Data((ok ? #"{"result":"success"}"# : #"{"result":"failure"}"#).utf8), http)
                     }
-                    if body.contains("goformId=SET_SIM_SLOT") {
+                    if body.contains("goformId=SIM_SWITCH_SIMCARD") {
                         lock.withLock { lastSwitchBody = body }
                         let expectedAD = ZteCrypto.writeADSignature(
                             waInnerVersion: "BD_CNMU3353V1.0.0B12",
@@ -5466,6 +5471,10 @@ struct MiFiBarCoreTests {
                 if q.contains("cmd=RD") {
                     return (Data(#"{"RD":"RD_3353"}"#.utf8), http)
                 }
+                if q.contains("cmd=web_crt_get") {
+                    let spkiSingleLine = "-----BEGIN PUBLIC KEY-----MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5wN4S1ZfVk23jmmJ4GMk52cz45UEV3Sd7J7vZkEkTCn4xAwsOMppFyigma8rtM3OvEGQ8ENAFaGPme3oAH2e5tr2zluC5KFicXndXX9bxZCLbuoJJrKM/HvIjP28Aye1G9g/olUT7h9yCIg7pLGRHxFlFa1PEMUp3D1Rh2Aj7ccTY7CvpeOvyqfaTx712IumezY8xdLFPayJvnW6v89xa241PnJE3V2tRcv4IBR97SpxDHEUI8P7KyNmYh8a0tloPdr+2LFK8dOQ3Icg3smLX5RQe5HqYyU7SeW8VYpVgee/aZrsNTRQHVlnrhS8WkVpxvRZ+4419vOBceWrMts1AwIDAQAB-----END PUBLIC KEY-----"
+                    return (Data(#"{"result":"\#(spkiSingleLine)","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12"}"#.utf8), http)
+                }
                 if q == "isTest=false&cmd=wa_inner_version,cr_version&multi_data=1" {
                     lock.withLock { postLoginVerFetches += 1 }
                     let crVal = isAuthed ? "CR_CNMU3353V1.0.0B12" : ""
@@ -5479,11 +5488,11 @@ struct MiFiBarCoreTests {
                 if q.contains("sms_cmd_status_info") {
                     return (Data(#"{"sms_cmd_status_result":"3"}"#.utf8), http)
                 }
-                if q.contains("switch_sim_result") {
-                    return (Data(#"{"switch_sim_result":"0"}"#.utf8), http)
+                if q.contains("cmd=is_sim_switching") {
+                    return (Data(#"{"is_sim_switching":"0"}"#.utf8), http)
                 }
-                if q.contains("cmd=mc_modem_main_state,sim_slot,modem_main_state") {
-                    return (Data(#"{"mc_modem_main_state":"modem_init_complete","sim_slot":"11"}"#.utf8), http)
+                if q.contains("cmd=mc_modem_main_state,simcard_active_slot_temp_web,modem_main_state") {
+                    return (Data(#"{"mc_modem_main_state":"modem_init_complete","simcard_active_slot_temp_web":"0"}"#.utf8), http)
                 }
                 let shouldExpose = isAuthed && lock.withLock { unlockOnAuth }
                 if q.contains("device_market_name") {
@@ -5609,12 +5618,12 @@ struct MiFiBarCoreTests {
             )
         }
 
-        // `switchSim` succeeds using post-LOGIN refreshed `cr_version`
+        // `switchSim` succeeds using `SIM_SWITCH_SIMCARD` (`card_index=0`) + post-LOGIN refreshed `cr_version`
         await client.resetSession()
         try await client.switchSim(ip: "192.168.0.1", target: .sim1, scheme: .f50ProDualPhysicalAndEsim, maxSeconds: 2)
         let swBody = transport.lock.withLock { transport.lastSwitchBody } ?? ""
-        #expect(swBody.contains("goformId=SET_SIM_SLOT"))
-        #expect(swBody.contains("sim_slot=11"))
+        #expect(swBody.contains("goformId=SIM_SWITCH_SIMCARD"))
+        #expect(swBody.contains("card_index=0"))
 
         // 3f. When post-LOGIN telemetry is STILL empty (Hypothesis B), latch after 1 single LOGIN even across `clearReadAuthLatch`
         await client.resetSession()
@@ -5750,6 +5759,7 @@ struct MiFiBarCoreTests {
             let lock = NSLock()
             var loginResultCode = "0"
             var lockTimeSeconds = "0"
+            var remAttempts = "5"
             var failPostVerFetch = false
             var unlockOnAuth = true
             var pauseNextWarmOverviewUntilLogin = false
@@ -5782,6 +5792,10 @@ struct MiFiBarCoreTests {
                         let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
                         return (Data(#"{"result":"\#(code)"}"#.utf8), http)
                     }
+                    if body.contains("goformId=web_http_enstr_set") {
+                        let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                        return (Data(#"{"result":"success"}"#.utf8), http)
+                    }
                     if body.contains("goformId=SEND_SMS") {
                         let hasValidCookie = lock.withLock {
                             guard let tok = activeZsidn else { return false }
@@ -5811,6 +5825,11 @@ struct MiFiBarCoreTests {
                     }
                     return (Data((hasValidCookie ? #"{"RD":"RD_EDGE"}"# : #"{"RD":""}"#).utf8), http)
                 }
+                if q.contains("cmd=web_crt_get") {
+                    let spkiSingleLine = "-----BEGIN PUBLIC KEY-----MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5wN4S1ZfVk23jmmJ4GMk52cz45UEV3Sd7J7vZkEkTCn4xAwsOMppFyigma8rtM3OvEGQ8ENAFaGPme3oAH2e5tr2zluC5KFicXndXX9bxZCLbuoJJrKM/HvIjP28Aye1G9g/olUT7h9yCIg7pLGRHxFlFa1PEMUp3D1Rh2Aj7ccTY7CvpeOvyqfaTx712IumezY8xdLFPayJvnW6v89xa241PnJE3V2tRcv4IBR97SpxDHEUI8P7KyNmYh8a0tloPdr+2LFK8dOQ3Icg3smLX5RQe5HqYyU7SeW8VYpVgee/aZrsNTRQHVlnrhS8WkVpxvRZ+4419vOBceWrMts1AwIDAQAB-----END PUBLIC KEY-----"
+                    let cr = lock.withLock({ failPostVerFetch }) ? "" : "CR_CNMU3353V1.0.0B12"
+                    return (Data(#"{"result":"\#(spkiSingleLine)","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"\#(cr)"}"#.utf8), http)
+                }
                 if q == "isTest=false&cmd=wa_inner_version,cr_version&multi_data=1" {
                     if lock.withLock({ failPostVerFetch }) {
                         // Return empty strings to verify existing non-empty `wa_inner_version` is NOT overwritten!
@@ -5822,14 +5841,14 @@ struct MiFiBarCoreTests {
                     return (Data(#"{"psw_fail_num_str":"4","login_lock_time":"0"}"#.utf8), http)
                 }
                 if q.contains("loginfo") {
-                    let (lt, isAuthed) = lock.withLock { () -> (String, Bool) in
+                    let (lt, rem, isAuthed) = lock.withLock { () -> (String, String, Bool) in
                         loginfoCount += 1
                         let authed = activeZsidn.map { cookie.contains("zsidn=\($0)") } ?? false
-                        return (lockTimeSeconds, authed)
+                        return (lockTimeSeconds, remAttempts, authed)
                     }
                     let cr = isAuthed ? "CR_CNMU3353V1.0.0B12" : ""
                     let log = isAuthed ? "ok" : "no"
-                    return (Data(#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"\#(cr)","loginfo":"\#(log)","login_lock_time":"\#(lt)","psw_fail_num_str":"5"}"#.utf8), http)
+                    return (Data(#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"\#(cr)","loginfo":"\#(log)","login_lock_time":"\#(lt)","psw_fail_num_str":"\#(rem)"}"#.utf8), http)
                 }
                 if q.contains("sms_cmd_status_info") {
                     return (Data(#"{"sms_cmd_status_result":"3"}"#.utf8), http)
@@ -5953,19 +5972,23 @@ struct MiFiBarCoreTests {
         #expect(bad2.snapshot.isConnected == true)
         #expect(edgeTransport.lock.withLock { edgeTransport.loginCount } == 1)
 
-        // 3e. `lockedOut` (`login_lock_time > 0`) stays online with 0 LOGIN POSTs
+        // 3e. `lockedOut` (`psw_fail_num_str == "0"` and `login_lock_time > 0`) stays online with 0 LOGIN POSTs
         await edgeClient.resetSession()
         await edgeClient.clearRejectedLatch(for: "192.168.0.1")
         try edgeCreds.savePassword("admin123", for: "192.168.0.1")
         edgeTransport.lock.withLock {
             edgeTransport.loginResultCode = "0"
             edgeTransport.lockTimeSeconds = "120"
+            edgeTransport.remAttempts = "0"
             edgeTransport.loginCount = 0
         }
         let lockedSnap = try await edgeClient.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
         #expect(lockedSnap.snapshot.rsrp == -91)
         #expect(edgeTransport.lock.withLock { edgeTransport.loginCount } == 0)
-        edgeTransport.lock.withLock { edgeTransport.lockTimeSeconds = "0" }
+        edgeTransport.lock.withLock {
+            edgeTransport.lockTimeSeconds = "0"
+            edgeTransport.remAttempts = "5"
+        }
 
         // 4. `MiFiViewModel` full lifecycle when MU3353 telemetry stays empty post-LOGIN (`unlockOnAuth == false`):
         //    latch holds across `saveAndTestConnection` (trailing `refreshAfterWrite` + no-password test), `refreshNow`, and `popoverDidClose`/`popoverDidOpen`!
@@ -6379,5 +6402,2183 @@ struct MiFiBarCoreTests {
         #expect(vm3.updateState == .upToDate(checkedVersion: "1.1.3"))
 
         vm.setAutoCheckUpdates(false)
+    }
+
+    @Test("MU3353 real firmware protocol: RED_ENCRYPT RSA+AES-256-GCM SMS, SIM_SWITCH_SIMCARD, activeSlotTempWeb, ThermSensorTemp_0 & pre-auth ACL")
+    func mu3353RealFirmwareRedEncryptSmsSimSwitchAndTelemetry() async throws {
+        // Generate real 2048-bit RSA keypair to verify PKCS#1 v1.5 `web_crt_get -> web_http_enstr_set` end-to-end
+        let keyAttrs: [CFString: Any] = [
+            kSecAttrKeyType: kSecAttrKeyTypeRSA,
+            kSecAttrKeySizeInBits: 2048
+        ]
+        let privKey = try #require(SecKeyCreateRandomKey(keyAttrs as CFDictionary, nil))
+        let pubKey = try #require(SecKeyCopyPublicKey(privKey))
+        let pubDer = try #require(SecKeyCopyExternalRepresentation(pubKey, nil) as Data?)
+        let pubPem = "-----BEGIN RSA PUBLIC KEY-----\n\(pubDer.base64EncodedString())\n-----END RSA PUBLIC KEY-----"
+
+        final class RealMu3353Transport: RouterHTTPTransport, @unchecked Sendable {
+            let lock = NSLock()
+            let privKey: SecKey
+            let pubPem: String
+            var activeZsidn: String?
+            var serverAesKey: Data?
+            var activeCardIndex: String = "0"
+            var switchPollStep: Int = 0
+            var targetIsEmptySlot: Bool = false
+            var webEnstrCount: Int = 0
+            var lastDecryptedSmsTo: String?
+            var lastDecryptedSmsHexBody: String?
+            var lastSwitchCardIndex: String?
+            var lastAclPostBody: String?
+
+            init(privKey: SecKey, pubPem: String) {
+                self.privKey = privKey
+                self.pubPem = pubPem
+            }
+
+            func send(_ request: URLRequest, isWrite: Bool) async throws -> (Data, HTTPURLResponse) {
+                let q = request.url?.query ?? ""
+                let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+                let isAuthed: Bool = lock.withLock {
+                    guard let tok = activeZsidn else { return false }
+                    return cookie.contains("zsidn=\(tok)")
+                }
+
+                if request.httpMethod == "POST" {
+                    let body = request.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                    let pairs = Dictionary(
+                        uniqueKeysWithValues: body.split(separator: "&").compactMap { kv -> (String, String)? in
+                            let parts = kv.split(separator: "=", maxSplits: 1).map(String.init)
+                            guard parts.count == 2 else { return nil }
+                            return (parts[0].removingPercentEncoding ?? parts[0], parts[1].removingPercentEncoding ?? parts[1])
+                        }
+                    )
+                    if pairs["goformId"] == "LOGIN" {
+                        let expectedDigest = ZteCrypto.loginPasswordDigest(password: "new_sticker_pwd", ld: "LD_REAL_3353")
+                        if pairs["password"] == expectedDigest {
+                            let tok = "SID_REAL_\(UUID().uuidString)"
+                            lock.withLock { activeZsidn = tok }
+                            let http = HTTPURLResponse(
+                                url: request.url!,
+                                statusCode: 200,
+                                httpVersion: "HTTP/1.1",
+                                headerFields: ["Set-Cookie": "zsidn=\(tok); path=/; HttpOnly"]
+                            )!
+                            return (Data(#"{"result":"0"}"#.utf8), http)
+                        }
+                        let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                        return (Data(#"{"result":"3"}"#.utf8), http)
+                    }
+
+                    let expectedAD = ZteCrypto.writeADSignature(
+                        waInnerVersion: "BD_CNMU3353V1.0.0B12",
+                        crVersion: "CR_CNMU3353V1.0.0B12",
+                        rd: "RD_REAL_3353"
+                    )
+                    let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                    guard isAuthed, pairs["AD"] == expectedAD else {
+                        return (Data(#"{"result":"failure"}"#.utf8), http)
+                    }
+
+                    if pairs["goformId"] == "web_http_enstr_set" {
+                        guard let enstr = pairs["web_enstr"],
+                              let cipherData = Data(base64Encoded: enstr),
+                              let plainData = SecKeyCreateDecryptedData(privKey, .rsaEncryptionPKCS1, cipherData as CFData, nil) as Data?,
+                              let hexStr = String(data: plainData, encoding: .utf8),
+                              hexStr.count == 64 else {
+                            return (Data(#"{"result":"failure"}"#.utf8), http)
+                        }
+                        var rawBytes: [UInt8] = []
+                        var idx = hexStr.startIndex
+                        while idx < hexStr.endIndex {
+                            let next = hexStr.index(idx, offsetBy: 2)
+                            guard let b = UInt8(hexStr[idx..<next], radix: 16) else {
+                                return (Data(#"{"result":"failure"}"#.utf8), http)
+                            }
+                            rawBytes.append(b)
+                            idx = next
+                        }
+                        lock.withLock {
+                            webEnstrCount += 1
+                            serverAesKey = Data(rawBytes)
+                        }
+                        return (Data(#"{"result":"success"}"#.utf8), http)
+                    }
+
+                    if pairs["goformId"] == "SEND_SMS" {
+                        if pairs["sim_slot"] != nil {
+                            return (Data(#"{"result":"failure"}"#.utf8), http)
+                        }
+                        let key = lock.withLock { serverAesKey }
+                        guard let key,
+                              let encNum = pairs["Number"],
+                              let encMsg = pairs["MessageBody"],
+                              let decNum = ZteCrypto.aes256GcmRedDecrypt(encNum, key: key),
+                              let decMsg = ZteCrypto.aes256GcmRedDecrypt(encMsg, key: key) else {
+                            return (Data(#"{"result":"failure"}"#.utf8), http)
+                        }
+                        lock.withLock {
+                            lastDecryptedSmsTo = decNum
+                            lastDecryptedSmsHexBody = decMsg
+                        }
+                        return (Data(#"{"result":"success"}"#.utf8), http)
+                    }
+
+                    if pairs["goformId"] == "SIM_SWITCH_SIMCARD" {
+                        guard let cardIdx = pairs["card_index"] else {
+                            return (Data(#"{"result":"failure"}"#.utf8), http)
+                        }
+                        lock.withLock {
+                            lastSwitchCardIndex = cardIdx
+                            activeCardIndex = cardIdx
+                            switchPollStep = 0
+                        }
+                        return (Data(#"{"result":"success"}"#.utf8), http)
+                    }
+
+                    if pairs["goformId"] == "setDeviceAccessControlList" {
+                        lock.withLock { lastAclPostBody = body }
+                        return (Data(#"{"result":"success"}"#.utf8), http)
+                    }
+                }
+
+                let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                if q.contains("cmd=LD") {
+                    return (Data(#"{"LD":"LD_REAL_3353"}"#.utf8), http)
+                }
+                if q.contains("cmd=RD") {
+                    return (Data((isAuthed ? #"{"RD":"RD_REAL_3353"}"# : #"{"RD":""}"#).utf8), http)
+                }
+                if q.contains("cmd=web_crt_get") {
+                    guard isAuthed else {
+                        return (Data(#"{"web_crt_get":""}"#.utf8), http)
+                    }
+                    let obj: [String: String] = [
+                        "result": pubPem,
+                        "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+                        "cr_version": "CR_CNMU3353V1.0.0B12"
+                    ]
+                    return (try! JSONSerialization.data(withJSONObject: obj), http)
+                }
+                if q == "isTest=false&cmd=wa_inner_version,cr_version&multi_data=1" {
+                    let cr = isAuthed ? "CR_CNMU3353V1.0.0B12" : ""
+                    return (Data(#"{"wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"\#(cr)"}"#.utf8), http)
+                }
+                if q.contains("psw_fail_num_str") && !q.contains("loginfo") {
+                    return (Data(#"{"psw_fail_num_str":"4","login_lock_time":"0"}"#.utf8), http)
+                }
+                if q.contains("loginfo") {
+                    let cr = isAuthed ? "CR_CNMU3353V1.0.0B12" : ""
+                    let log = isAuthed ? "ok" : ""
+                    return (Data(#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"\#(cr)","loginfo":"\#(log)","login_lock_time":"-1","psw_fail_num_str":"5"}"#.utf8), http)
+                }
+                if q.contains("cmd=sms_data_total") {
+                    let key = lock.withLock { serverAesKey }
+                    guard isAuthed, let key else {
+                        return (Data(#"{"messages":[]}"#.utf8), http)
+                    }
+                    let otpHex = SmsComposerHelper.encodeUnicodeHex("【中国电信】您的动态验证码为 654321，5分钟内有效。")
+                    let numUtf16Hex = SmsComposerHelper.encodeUnicodeHex("10001")
+                    let encBody1 = ZteCrypto.aes256GcmRedEncrypt(otpHex, key: key)!
+                    let encNum1 = ZteCrypto.aes256GcmRedEncrypt(numUtf16Hex, key: key)!
+                    let plainSentHex = SmsComposerHelper.encodeUnicodeHex("108")
+                    let encBody2 = ZteCrypto.aes256GcmRedEncrypt(plainSentHex, key: key)!
+                    let encNum2 = ZteCrypto.aes256GcmRedEncrypt("+8613800138000", key: key)!
+                    let payload: [String: Any] = [
+                        "messages": [
+                            ["id": "12", "number": encNum1, "content": encBody1, "date": "26,12,18,15,30,00,+32", "tag": "1"],
+                            ["id": "11", "number": encNum2, "content": encBody2, "date": "26,12,18,15,20,00,+32", "tag": "2"]
+                        ]
+                    ]
+                    return (try! JSONSerialization.data(withJSONObject: payload), http)
+                }
+                if q.contains("cmd=sms_capacity_info") {
+                    return (Data(#"{"sms_nv_total":"100","sms_nv_rev_total":"1","sms_nv_send_total":"1","sms_nv_draftbox_total":"0"}"#.utf8), http)
+                }
+                if q.contains("sms_cmd_status_info") {
+                    return (Data(#"{"sms_cmd_status_result":"3"}"#.utf8), http)
+                }
+                if q.contains("cmd=is_sim_switching") {
+                    let val = lock.withLock { () -> String in
+                        switchPollStep += 1
+                        return switchPollStep < 2 ? "1" : "0"
+                    }
+                    return (Data(#"{"is_sim_switching":"\#(val)"}"#.utf8), http)
+                }
+                if q.contains("cmd=mc_modem_main_state,simcard_active_slot_temp_web,modem_main_state") {
+                    let (idx, empty) = lock.withLock { (activeCardIndex, targetIsEmptySlot) }
+                    let st = empty ? "modem_sim_undetected" : "modem_init_complete"
+                    return (Data(#"{"mc_modem_main_state":"\#(st)","simcard_active_slot_temp_web":"\#(idx)"}"#.utf8), http)
+                }
+                if q.contains("cmd=queryDeviceAccessControlList") {
+                    guard isAuthed else {
+                        return (Data(#"{"queryDeviceAccessControlList":""}"#.utf8), http)
+                    }
+                    return (Data(#"{"AclMode":"2","WhiteMacList":"","WhiteNameList":"","BlackMacList":"","BlackNameList":""}"#.utf8), http)
+                }
+
+                let cardIdx = lock.withLock { activeCardIndex }
+                if isAuthed {
+                    return (Data(#"""
+                    {
+                      "model_name": "MU3353",
+                      "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+                      "cr_version": "CR_CNMU3353V1.0.0B12",
+                      "hardware_version": "MU3353HW1.0",
+                      "network_type": "SA",
+                      "ppp_status": "ipv4_ipv6_connected",
+                      "mc_modem_main_state": "modem_init_complete",
+                      "network_signalbar": "4",
+                      "network_provider_fullname": "CT",
+                      "simcard_active_slot_temp_web": "\#(cardIdx)",
+                      "usim_esim_type": "usim1_ct_cu_usim2",
+                      "sim_smart_switch_enabled": "1",
+                      "sim_iccid": "89860324991234567890",
+                      "ThermSensorTemp_0": "48",
+                      "flux_realtime_rx_thrpt": "125000",
+                      "flux_realtime_tx_thrpt": "62500",
+                      "flux_monthly_rx_bytes": "1073741824",
+                      "flux_monthly_tx_bytes": "536870912",
+                      "flux_monthly_time": "3600",
+                      "sms_unread_num": "1",
+                      "Z5g_rsrp": "-96",
+                      "Z5g_rsrq": "-10",
+                      "Z5g_SINR": "18.5",
+                      "network_Z5g_CELLINFO_band": "n78",
+                      "network_Z5g_CELL_ID": "01A2B3C",
+                      "nr_multi_ca_scell_info": "0,120,2,n41,504990,100,1,-99,-11,14,-70;",
+                      "ppp_qci": "9",
+                      "ppp_5g_dl_qam": "256QAM",
+                      "ppp_5g_ul_qam": "64QAM",
+                      "user_ip_addr": "192.168.0.23",
+                      "station_list": [{"mac_addr":"9e:3f:42:50:c5:47","hostname":"MacBook-Pro","ip_addr":"192.168.0.23"}]
+                    }
+                    """#.utf8), http)
+                }
+
+                // Unauthenticated live `BD_CNMU3353V1.0.0B12` payload
+                return (Data(#"""
+                {
+                  "model_name": "MU3353",
+                  "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+                  "cr_version": "",
+                  "hardware_version": "",
+                  "network_type": "SA",
+                  "ppp_status": "ipv4_ipv6_connected",
+                  "mc_modem_main_state": "modem_init_complete",
+                  "network_signalbar": "4",
+                  "network_provider_fullname": "CT",
+                  "simcard_active_slot_temp_web": "\#(cardIdx)",
+                  "usim_esim_type": "usim1_ct_cu_usim2",
+                  "sim_smart_switch_enabled": "",
+                  "sim_iccid": "",
+                  "ThermSensorTemp_0": "",
+                  "flux_realtime_rx_thrpt": "168",
+                  "flux_realtime_tx_thrpt": "52",
+                  "flux_monthly_rx_bytes": "",
+                  "flux_monthly_tx_bytes": "",
+                  "flux_monthly_time": "",
+                  "sms_unread_num": "0",
+                  "Z5g_rsrp": "-101",
+                  "Z5g_rsrq": "",
+                  "Z5g_SINR": "",
+                  "network_Z5g_CELLINFO_band": "",
+                  "station_list": ""
+                }
+                """#.utf8), http)
+            }
+
+            func resetCookies() {
+                lock.withLock {
+                    activeZsidn = nil
+                    serverAesKey = nil
+                }
+            }
+        }
+
+        let transport = RealMu3353Transport(privKey: privKey, pubPem: pubPem)
+        let creds = InMemoryCredentialStore()
+        let client = RouterClient(transport: transport, credentials: creds, pollSleepNs: 1_000_000)
+
+        // 1. Pre-login: `simcard_active_slot_temp_web: "0"` & `usim_esim_type: "usim1_ct_cu_usim2"` work immediately,
+        //    and missing password surfaces clear inline prompt in `readAuthErrorMessage` (without full-screen lock!)
+        let preLogin = try await client.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(preLogin.snapshot.activeSim == .sim1)
+        #expect(preLogin.snapshot.supportedCards == [.sim1, .sim2, .esimCT, .esimCU])
+        #expect(preLogin.snapshot.isLockedAwaitingReadPassword == false)
+        #expect(preLogin.snapshot.readAuthErrorMessage?.contains("填写后台管理密码") == true)
+
+        // 2. Old router's wrong password in Keychain tries once, latches, and surfaces error message across subsequent polls
+        try creds.savePassword("old_mu3356_pwd", for: "192.168.0.1")
+        let wrongPwd1 = try await client.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(wrongPwd1.snapshot.readAuthErrorMessage?.contains("密码错误") == true)
+        let wrongPwd2 = try await client.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(wrongPwd2.snapshot.readAuthErrorMessage?.contains("密码错误") == true)
+
+        // 3. Saving new MU3353 password via `verifyGatewayAndOptionalAuth` unlocks all telemetry + negotiates `web_http_enstr_set`!
+        let unlocked = try await client.verifyGatewayAndOptionalAuth(ip: "192.168.0.1", explicitPassword: "new_sticker_pwd")
+        try creds.savePassword("new_sticker_pwd", for: "192.168.0.1")
+        await client.clearRejectedLatch(for: "192.168.0.1")
+        #expect(unlocked.snapshot.readAuthErrorMessage == nil)
+        #expect(unlocked.snapshot.activeSim == .sim1)
+        #expect(unlocked.snapshot.cpuTempC == 48)
+        #expect(unlocked.snapshot.primaryBand == "N78")
+        #expect(unlocked.snapshot.bandSummary == "N78+N41")
+        #expect(unlocked.snapshot.qciLabel == "QCI 9")
+        #expect(unlocked.snapshot.compactModulationText == "256 / 64")
+        #expect(unlocked.snapshot.sinr == 18.5)
+        #expect(unlocked.snapshot.rsrq == -10)
+        #expect(unlocked.snapshot.isDualSimSmartSwitchOn == true)
+        #expect(unlocked.rawStations.count == 1)
+        #expect(transport.lock.withLock { transport.webEnstrCount } == 1)
+
+        // 4. `fetchSmsAndCapacity` decrypts AES-256-GCM Base64 `number` (both UTF-16 hex & ASCII) + `content` and extracts OTP
+        let smsRes = try await client.fetchSmsAndCapacity(ip: "192.168.0.1")
+        #expect(smsRes.items.count == 2)
+        #expect(smsRes.items[0].number == "10001")
+        #expect(smsRes.items[0].body.contains("654321"))
+        #expect(smsRes.items[0].otpCode == "654321")
+        #expect(smsRes.items[1].number == "+8613800138000")
+        #expect(smsRes.items[1].body == "108")
+
+        // Server rotating AES key mid-session triggers automatic 1-shot `web_http_enstr_set` re-negotiation
+        let rotatedKey = ZteCrypto.generateRedEncryptSessionKey().rawKey
+        transport.lock.withLock { transport.serverAesKey = rotatedKey }
+        let smsAfterRotate = try await client.fetchSmsAndCapacity(ip: "192.168.0.1")
+        #expect(smsAfterRotate.items[0].otpCode == "654321")
+        #expect(transport.lock.withLock { transport.webEnstrCount } == 2)
+
+        // 5. `sendSms`: built-in eSIM (`simcard_active_slot_temp_web == "1"`) is blocked locally; physical SIM encrypts Number & MessageBody!
+        await #expect(throws: RouterClientError.esimSmsDisabled) {
+            try await client.sendSms(
+                ip: "192.168.0.1",
+                recipient: "10001",
+                body: "108",
+                activeSim: SimCardOption.fromActiveSlotTempWeb("1"),
+                scheme: .f50ProDualPhysicalAndEsim,
+                smsUsed: 2,
+                smsTotal: 100
+            )
+        }
+
+        try await client.sendSms(
+            ip: "192.168.0.1",
+            recipient: "10001",
+            body: "查询流量",
+            activeSim: .sim1,
+            scheme: .f50ProDualPhysicalAndEsim,
+            smsUsed: 2,
+            smsTotal: 100
+        )
+        #expect(transport.lock.withLock { transport.lastDecryptedSmsTo } == "10001")
+        #expect(transport.lock.withLock { transport.lastDecryptedSmsHexBody } == SmsComposerHelper.encodeUnicodeHex("查询流量"))
+
+        // 6. `switchSim` maps all MU3353 card indices (`SIM2 -> 4`, `电信 eSIM -> 1`, `联通 eSIM -> 3`) and detects empty SIM2
+        try await client.switchSim(ip: "192.168.0.1", target: .esimCU, scheme: .f50ProDualPhysicalAndEsim, maxSeconds: 2)
+        #expect(transport.lock.withLock { transport.lastSwitchCardIndex } == "3")
+        let afterSwitch = try await client.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(afterSwitch.snapshot.activeSim == .esimCU)
+
+        transport.lock.withLock { transport.targetIsEmptySlot = true }
+        await #expect(throws: RouterClientError.simSlotEmpty) {
+            try await client.switchSim(ip: "192.168.0.1", target: .sim2, scheme: .f50ProDualPhysicalAndEsim, maxSeconds: 2)
+        }
+        #expect(transport.lock.withLock { transport.lastSwitchCardIndex } == "4")
+
+        // 7. `blockDevice` on cold MU3353 session authenticates BEFORE `queryDeviceAccessControlList`
+        await client.resetSession()
+        transport.resetCookies()
+        let guest = ConnectedDevice(
+            id: "aa:bb:cc:dd:ee:99",
+            displayMac: "AA:BB:CC:DD:EE:99",
+            wireMac: "aa:bb:cc:dd:ee:99",
+            name: "GuestPad",
+            ip: "192.168.0.88",
+            isSelf: false
+        )
+        try await client.blockDevice(
+            ip: "192.168.0.1",
+            device: guest,
+            userIpAddr: "192.168.0.23",
+            localIdentity: LocalNetworkIdentity(ipv4Addresses: ["192.168.0.23"], macAddressesLower: ["9e:3f:42:50:c5:47"])
+        )
+        #expect(transport.lock.withLock { transport.lastAclPostBody }?.contains("aa%3Abb%3Acc%3Add%3Aee%3A99") == true)
+    }
+
+    @Test("Multi-device TrafficLedgerStore isolation: per-router slot bindings & totals, zero old-F50-Pro ghost bleed on MU3353, and cross-router same-ICCID inheritance")
+    @MainActor
+    func multiDeviceTrafficLedgerIsolationAndCrossDeviceSameSimInheritance() async throws {
+        let suiteName = "com.mifibar.tests.multidevice.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suiteName)!
+        defer { defs.removePersistentDomain(forName: suiteName) }
+
+        var tzCal = Calendar(identifier: .gregorian)
+        tzCal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let t0 = tzCal.date(from: DateComponents(year: 2026, month: 12, day: 18, hour: 12, minute: 0, second: 0))!
+        let giB: UInt64 = 1_073_741_824
+
+        // Step 1: Simulate existing v1.1.6 unscoped ledger from the user's OLD MU3356 F50 Pro with 2 physical SIMs + eSIM
+        do {
+            let legacyLedger = TrafficLedgerStore(defaults: defs, storageKey: "ledger", calendar: tzCal)
+            legacyLedger.saveQuota(for: .sim1, quotaGB: 130, resetDay: 1, now: t0)
+            legacyLedger.ingestReading(
+                sim: .sim1,
+                iccid: "89860111111111111111",
+                modemMainState: "modem_init_complete",
+                isSwitchingSim: false,
+                rxBytes: 20 * giB,
+                txBytes: 5 * giB,
+                monthlyTimeSeconds: 7200,
+                now: t0
+            )
+            legacyLedger.calibrateUsage(
+                for: .sim1,
+                usedGB: 21.48,
+                currentOnlineRawBytes: 25 * giB,
+                isCurrentlyActiveCard: true,
+                now: t0
+            )
+
+            legacyLedger.saveQuota(for: .sim2, quotaGB: 70, resetDay: 1, now: t0)
+            legacyLedger.ingestReading(
+                sim: .sim2,
+                iccid: "89860222222222222222",
+                modemMainState: "modem_init_complete",
+                isSwitchingSim: false,
+                rxBytes: 18 * giB,
+                txBytes: 2 * giB,
+                monthlyTimeSeconds: 3600,
+                now: t0
+            )
+            legacyLedger.calibrateUsage(
+                for: .sim2,
+                usedGB: 20.16,
+                currentOnlineRawBytes: 20 * giB,
+                isCurrentlyActiveCard: true,
+                now: t0
+            )
+
+            legacyLedger.saveQuota(for: .esimCT, quotaGB: 50, resetDay: 1, now: t0)
+            legacyLedger.calibrateUsage(for: .esimCT, usedGB: 3.0, now: t0)
+        }
+
+        // Step 2: User connects brand-new MU3353 (`mac: 5c:ff:a9:73:05:15`) before entering password
+        final class MultiRouterState: @unchecked Sendable {
+            let lock = NSLock()
+            var activeMac: String = "5c:ff:a9:73:05:15"
+            var jsonPayload: String = ""
+        }
+        let state = MultiRouterState()
+        state.jsonPayload = #"""
+        {
+          "model_name": "MU3353",
+          "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+          "cr_version": "",
+          "network_type": "SA",
+          "ppp_status": "ipv4_ipv6_connected",
+          "mc_modem_main_state": "modem_init_complete",
+          "network_signalbar": "4",
+          "network_provider_fullname": "CT",
+          "simcard_active_slot_temp_web": "0",
+          "usim_esim_type": "usim1_ct_cu_usim2",
+          "sim_iccid": "",
+          "flux_monthly_rx_bytes": "",
+          "flux_monthly_tx_bytes": ""
+        }
+        """#
+
+        let transport = MockTransport()
+        transport.handler = { _ in
+            (200, state.lock.withLock { state.jsonPayload })
+        }
+        let creds = InMemoryCredentialStore()
+        let client = RouterClient(transport: transport, credentials: creds)
+        let ledger = TrafficLedgerStore(defaults: defs, storageKey: "ledger", calendar: tzCal)
+        let monitor = GatewayRouteMonitor(
+            routerIPsOverride: { ["192.168.0.1"] },
+            reachableOverride: { $0 == "192.168.0.1" },
+            gatewayMacOverride: { _ in state.lock.withLock { state.activeMac } }
+        )
+        let vm = MiFiViewModel(
+            defaults: defs,
+            credentials: creds,
+            routerClient: client,
+            ledgerStore: ledger,
+            routeMonitor: monitor,
+            nowProvider: { t0.addingTimeInterval(60) }
+        )
+
+        await vm.refreshNow()
+        #expect(vm.snapshot?.activeSim == .sim1)
+        // Unauthenticated MU3353 MUST NOT show old MU3356's SIM1 (21.48/130), SIM2 (20.16/70), or eSIM (3.0/50)!
+        #expect(vm.trafficSummary(for: .sim1).usedBytes == 0)
+        #expect(vm.trafficSummary(for: .sim1).quotaGB == 0)
+        #expect(vm.trafficSummary(for: .sim2).usedBytes == 0)
+        #expect(vm.trafficSummary(for: .sim2).quotaGB == 0)
+        #expect(vm.trafficSummary(for: .esimCT).usedBytes == 0)
+        #expect(vm.totalTrafficUsedGB == 0)
+        #expect(vm.totalTodayTrafficUsedGB == 0)
+
+        // Step 3: User moves physical SIM1 (`89860111111111111111`) from old MU3356 into new MU3353 & unlocks MU3353
+        //         (new MU3353's hardware counter is only 1 GiB, much smaller than old MU3356's 25 GiB!)
+        state.lock.withLock {
+            state.jsonPayload = #"""
+            {
+              "model_name": "MU3353",
+              "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+              "cr_version": "CR_CNMU3353V1.0.0B12",
+              "network_type": "SA",
+              "ppp_status": "ipv4_ipv6_connected",
+              "mc_modem_main_state": "modem_init_complete",
+              "network_signalbar": "4",
+              "network_provider_fullname": "CT",
+              "simcard_active_slot_temp_web": "0",
+              "usim_esim_type": "usim1_ct_cu_usim2",
+              "sim_iccid": "89860111111111111111",
+              "flux_monthly_rx_bytes": "\#(giB)",
+              "flux_monthly_tx_bytes": "0",
+              "flux_monthly_time": "120"
+            }
+            """#
+        }
+        await vm.refreshNow()
+        let inheritedSim1 = vm.trafficSummary(for: .sim1)
+        #expect(abs(inheritedSim1.usedGB - 21.48) < 0.01)
+        #expect(inheritedSim1.quotaGB == 130)
+        #expect(inheritedSim1.hasPossibleGap == false)
+        // Empty SIM2 and built-in eSIM on MU3353 remain completely isolated (`0.00 GB`)!
+        #expect(vm.trafficSummary(for: .sim2).usedBytes == 0)
+        #expect(vm.trafficSummary(for: .sim2).quotaGB == 0)
+        #expect(vm.trafficSummary(for: .esimCT).usedBytes == 0)
+        #expect(abs(vm.totalTrafficUsedGB - 21.48) < 0.01)
+
+        // Consuming +1.50 GiB on MU3353 accumulates smoothly onto the inherited 21.48 GiB -> 22.98 GiB!
+        state.lock.withLock {
+            state.jsonPayload = #"""
+            {
+              "model_name": "MU3353",
+              "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+              "cr_version": "CR_CNMU3353V1.0.0B12",
+              "network_type": "SA",
+              "ppp_status": "ipv4_ipv6_connected",
+              "mc_modem_main_state": "modem_init_complete",
+              "network_signalbar": "4",
+              "network_provider_fullname": "CT",
+              "simcard_active_slot_temp_web": "0",
+              "usim_esim_type": "usim1_ct_cu_usim2",
+              "sim_iccid": "89860111111111111111",
+              "flux_monthly_rx_bytes": "\#(2 * giB)",
+              "flux_monthly_tx_bytes": "\#(giB / 2)",
+              "flux_monthly_time": "180"
+            }
+            """#
+        }
+        await vm.refreshNow()
+        #expect(abs(vm.trafficSummary(for: .sim1).usedGB - 22.98) < 0.01)
+        #expect(abs(vm.totalTodayTrafficUsedGB - 1.50) < 0.01)
+        #expect(abs(vm.totalTrafficUsedGB - 22.98) < 0.01)
+
+        // Step 4: User switches Wi-Fi back to their OLD MU3356 (`mac: aa:bb:cc:11:22:33`, active SIM2):
+        //         Old MU3356 keeps its remaining cards (`SIM2` 20.16/70 GB, `电信 eSIM` 3.00/50 GB), while its now-empty
+        //         `SIM1` slot is unbound (`0.00 GB` / no quota) because physical SIM1 (`89860111111111111111`) was moved
+        //         into `MU3353` — and `本月合计`/`今日合计` MUST NOT double-count the moved card!
+        await client.resetSession()
+        state.lock.withLock {
+            state.activeMac = "aa:bb:cc:11:22:33"
+            state.jsonPayload = #"""
+            {
+              "model_name": "MU3356",
+              "wa_inner_version": "F50ProV1.0.0B28",
+              "cr_version": "MU3356V1.0.0B28",
+              "network_type": "5G",
+              "ppp_status": "ipv4_ipv6_connected",
+              "mc_modem_main_state": "modem_init_complete",
+              "sim_slot": "12",
+              "sim_iccid": "89860222222222222222",
+              "flux_monthly_rx_bytes": "\#(18 * giB)",
+              "flux_monthly_tx_bytes": "\#(2 * giB)",
+              "flux_monthly_time": "3660"
+            }
+            """#
+        }
+        await vm.refreshNow()
+        #expect(abs(vm.trafficSummary(for: .sim2).usedGB - 20.16) < 0.01)
+        #expect(vm.trafficSummary(for: .sim2).quotaGB == 70)
+        #expect(abs(vm.trafficSummary(for: .esimCT).usedGB - 3.0) < 0.01)
+        #expect(vm.trafficSummary(for: .esimCT).quotaGB == 50)
+        #expect(vm.trafficSummary(for: .sim1).usedBytes == 0)
+        #expect(vm.trafficSummary(for: .sim1).quotaGB == 0)
+        #expect(abs(vm.totalTrafficUsedGB - 23.16) < 0.01)
+        #expect(vm.totalTodayTrafficUsedGB == 0)
+
+        // Step 4b: Moving physical SIM1 (`89860111111111111111`) BACK into old MU3356 immediately restores its
+        //          22.98/130 GB ledger on MU3356 and unbinds it from MU3353!
+        state.lock.withLock {
+            state.jsonPayload = #"""
+            {
+              "model_name": "MU3356",
+              "wa_inner_version": "F50ProV1.0.0B28",
+              "cr_version": "MU3356V1.0.0B28",
+              "network_type": "5G",
+              "ppp_status": "ipv4_ipv6_connected",
+              "mc_modem_main_state": "modem_init_complete",
+              "sim_slot": "11",
+              "sim_iccid": "89860111111111111111",
+              "flux_monthly_rx_bytes": "\#(5 * giB)",
+              "flux_monthly_tx_bytes": "0",
+              "flux_monthly_time": "300"
+            }
+            """#
+        }
+        await vm.refreshNow()
+        #expect(abs(vm.trafficSummary(for: .sim1).usedGB - 22.98) < 0.01)
+        #expect(vm.trafficSummary(for: .sim1).quotaGB == 130)
+        #expect(abs(vm.totalTrafficUsedGB - 46.14) < 0.01)
+
+        // Verify MU3353's SIM1 slot was automatically unbound when SIM1 moved back to MU3356
+        let mu3353Scope = "mac:\(ZteCrypto.shortCardHash("5c:ff:a9:73:05:15"))"
+        ledger.setActiveDeviceScope(mu3353Scope, canClaimLegacySlots: false)
+        #expect(ledger.summary(for: .sim1, now: t0.addingTimeInterval(60)).usedBytes == 0)
+        #expect(ledger.summary(for: .sim1, now: t0.addingTimeInterval(60)).quotaGB == 0)
+        let oldMu3356Scope = "mac:\(ZteCrypto.shortCardHash("aa:bb:cc:11:22:33"))"
+        ledger.setActiveDeviceScope(oldMu3356Scope, canClaimLegacySlots: true)
+
+        // Step 4c: Self-healing persisted stale cross-device bindings on reload (upgrade from older build where
+        //          both `mac:OLD` and `mac:NEW` still referenced the moved `iccid:*` in `deviceSlotToCardKey`)
+        do {
+            let healSuite = "com.mifibar.tests.crossDeviceHeal.\(UUID().uuidString)"
+            let healDefs = UserDefaults(suiteName: healSuite)!
+            defer { healDefs.removePersistentDomain(forName: healSuite) }
+            let movedKey = "iccid:\(ZteCrypto.shortCardHash("89860111111111111111"))"
+            let stayKey = "iccid:\(ZteCrypto.shortCardHash("89860222222222222222"))"
+            let staleJson = #"""
+            {
+              "lastObservedCardKey": "\#(stayKey)",
+              "lastActiveSimRaw": "12",
+              "slotToCardKey": { "11": "\#(movedKey)", "12": "\#(stayKey)" },
+              "deviceSlotToCardKey": {
+                "mac:OLD": { "11": "\#(movedKey)", "12": "\#(stayKey)" },
+                "mac:NEW": { "11": "\#(movedKey)" }
+              },
+              "deviceLastActiveSimRaw": { "mac:OLD": "12", "mac:NEW": "11" },
+              "deviceLastObservedCardKey": { "mac:OLD": "\#(stayKey)", "mac:NEW": "\#(movedKey)" },
+              "legacyOwnerDeviceScope": "mac:OLD",
+              "records": {
+                "\#(movedKey)": {
+                  "cardKey": "\#(movedKey)",
+                  "simOptionRaw": "11",
+                  "usedBytes": \#(UInt64(23 * giB)),
+                  "storedCycleKey": 20261201,
+                  "monthlyUsedBytes": \#(UInt64(23 * giB)),
+                  "storedMonthKey": 202612,
+                  "dailyUsedBytes": \#(UInt64(1 * giB)),
+                  "storedDayKey": 20261218,
+                  "lastRawBytes": \#(UInt64(2 * giB)),
+                  "quotaGB": 130,
+                  "resetDay": 1,
+                  "storedCycleStart": \#(t0.timeIntervalSinceReferenceDate),
+                  "pendingDropCount": 0,
+                  "needsReanchor": false,
+                  "lastDeviceScope": "mac:NEW"
+                },
+                "\#(stayKey)": {
+                  "cardKey": "\#(stayKey)",
+                  "simOptionRaw": "12",
+                  "usedBytes": \#(UInt64(20 * giB)),
+                  "storedCycleKey": 20261201,
+                  "monthlyUsedBytes": \#(UInt64(20 * giB)),
+                  "storedMonthKey": 202612,
+                  "dailyUsedBytes": 0,
+                  "storedDayKey": 20261218,
+                  "lastRawBytes": \#(UInt64(20 * giB)),
+                  "quotaGB": 70,
+                  "resetDay": 1,
+                  "storedCycleStart": \#(t0.timeIntervalSinceReferenceDate),
+                  "pendingDropCount": 0,
+                  "needsReanchor": false,
+                  "lastDeviceScope": "mac:OLD"
+                }
+              }
+            }
+            """#
+            healDefs.set(Data(staleJson.utf8), forKey: "ledger")
+            let healedLedger = TrafficLedgerStore(defaults: healDefs, storageKey: "ledger", calendar: tzCal)
+            healedLedger.setActiveDeviceScope("mac:OLD", canClaimLegacySlots: true)
+            #expect(healedLedger.summary(for: .sim1, now: t0).usedBytes == 0)
+            #expect(healedLedger.summary(for: .sim1, now: t0).quotaGB == 0)
+            #expect(abs(healedLedger.summary(for: .sim2, now: t0).usedGB - 20.0) < 0.01)
+            #expect(healedLedger.summary(for: .sim2, now: t0).quotaGB == 70)
+            #expect(abs(healedLedger.totalCurrentMonthUsedGB(now: t0) - 20.0) < 0.01)
+            #expect(healedLedger.totalTodayUsedGB(now: t0) == 0)
+
+            healedLedger.setActiveDeviceScope("mac:NEW", canClaimLegacySlots: false)
+            #expect(abs(healedLedger.summary(for: .sim1, now: t0).usedGB - 23.0) < 0.01)
+            #expect(healedLedger.summary(for: .sim1, now: t0).quotaGB == 130)
+            #expect(abs(healedLedger.totalTodayUsedGB(now: t0) - 1.0) < 0.01)
+        }
+
+        // Step 5: Connecting a SECOND identical MU3356 unit (`mac: dd:ee:ff:44:55:66`) with a fresh SIM card (`4 GiB` device counter)
+        //         keeps Unit 2 isolated from Unit 1's SIM2 & eSIM while importing Unit 2's initial 4 GiB counter!
+        await client.resetSession()
+        state.lock.withLock {
+            state.activeMac = "dd:ee:ff:44:55:66"
+            state.jsonPayload = #"""
+            {
+              "model_name": "MU3356",
+              "wa_inner_version": "F50ProV1.0.0B28",
+              "cr_version": "MU3356V1.0.0B28",
+              "network_type": "5G",
+              "ppp_status": "ipv4_ipv6_connected",
+              "mc_modem_main_state": "modem_init_complete",
+              "sim_slot": "11",
+              "sim_iccid": "89860999999999999999",
+              "flux_monthly_rx_bytes": "\#(3 * giB)",
+              "flux_monthly_tx_bytes": "\#(1 * giB)",
+              "flux_monthly_time": "900"
+            }
+            """#
+        }
+        await vm.refreshNow()
+        #expect(abs(vm.trafficSummary(for: .sim1).usedGB - 4.0) < 0.01)
+        #expect(vm.trafficSummary(for: .sim2).usedBytes == 0)
+        #expect(vm.trafficSummary(for: .esimCT).usedBytes == 0)
+        #expect(abs(vm.totalTrafficUsedGB - 4.0) < 0.01)
+    }
+
+    @Test("MU3353 live-device regressions: non-zero psw_fail_num_str with login_lock_time=258, standalone station_list, {} web_http_enstr_set & 0041 UTF-16 hex SMS")
+    @MainActor
+    func mu3353PostLoginCooldownStandaloneStationsAndHexSmsRegression() async throws {
+        let keyAttrs: [CFString: Any] = [
+            kSecAttrKeyType: kSecAttrKeyTypeRSA,
+            kSecAttrKeySizeInBits: 2048
+        ]
+        let privKey = try #require(SecKeyCreateRandomKey(keyAttrs as CFDictionary, nil))
+        let pubKey = try #require(SecKeyCopyPublicKey(privKey))
+        let pubDer = try #require(SecKeyCopyExternalRepresentation(pubKey, nil) as Data?)
+        let pubPem = "-----BEGIN RSA PUBLIC KEY-----\n\(pubDer.base64EncodedString())\n-----END RSA PUBLIC KEY-----"
+
+        final class LiveQuirkMu3353Transport: RouterHTTPTransport, @unchecked Sendable {
+            let lock = NSLock()
+            let privKey: SecKey
+            let pubPem: String
+            var activeZsidn: String?
+            var serverAesKey: Data?
+            var remAttempts: String = "5"
+            var lockTimeSec: String = "258" // Live MU3353 active timer even when psw_fail_num_str == "5"!
+
+            init(privKey: SecKey, pubPem: String) {
+                self.privKey = privKey
+                self.pubPem = pubPem
+            }
+
+            func send(_ request: URLRequest, isWrite: Bool) async throws -> (Data, HTTPURLResponse) {
+                let q = request.url?.query ?? ""
+                let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+                let isAuthed: Bool = lock.withLock {
+                    guard let tok = activeZsidn else { return false }
+                    return cookie.contains("zsidn=\(tok)")
+                }
+                let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+
+                if request.httpMethod == "POST" {
+                    let body = request.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                    let pairs = Dictionary(
+                        uniqueKeysWithValues: body.split(separator: "&").compactMap { kv -> (String, String)? in
+                            let parts = kv.split(separator: "=", maxSplits: 1).map(String.init)
+                            guard parts.count == 2 else { return nil }
+                            return (parts[0].removingPercentEncoding ?? parts[0], parts[1].removingPercentEncoding ?? parts[1])
+                        }
+                    )
+                    if pairs["goformId"] == "LOGIN" {
+                        let expectedDigest = ZteCrypto.loginPasswordDigest(password: "sticker_ok", ld: "LD_QUIRK")
+                        if pairs["password"] == expectedDigest {
+                            let tok = "SID_Q_\(UUID().uuidString)"
+                            lock.withLock {
+                                activeZsidn = tok
+                                remAttempts = "5"
+                                lockTimeSec = "299"
+                            }
+                            let loginHttp = HTTPURLResponse(
+                                url: request.url!,
+                                statusCode: 200,
+                                httpVersion: "HTTP/1.1",
+                                headerFields: ["Set-Cookie": "zsidn=\(tok); path=/; HttpOnly"]
+                            )!
+                            return (Data(#"{"result":"0"}"#.utf8), loginHttp)
+                        }
+                        lock.withLock {
+                            remAttempts = "4"
+                            lockTimeSec = "300"
+                        }
+                        return (Data(#"{"result":"3"}"#.utf8), http)
+                    }
+                    if pairs["goformId"] == "web_http_enstr_set" {
+                        guard isAuthed,
+                              let enstr = pairs["web_enstr"],
+                              let cipherData = Data(base64Encoded: enstr),
+                              let plainData = SecKeyCreateDecryptedData(privKey, .rsaEncryptionPKCS1, cipherData as CFData, nil) as Data?,
+                              let hexStr = String(data: plainData, encoding: .utf8),
+                              hexStr.count == 64 else {
+                            return (Data(#"{"result":"failure"}"#.utf8), http)
+                        }
+                        var rawBytes: [UInt8] = []
+                        var idx = hexStr.startIndex
+                        while idx < hexStr.endIndex {
+                            let next = hexStr.index(idx, offsetBy: 2)
+                            guard let b = UInt8(hexStr[idx..<next], radix: 16) else {
+                                return (Data(#"{"result":"failure"}"#.utf8), http)
+                            }
+                            rawBytes.append(b)
+                            idx = next
+                        }
+                        lock.withLock { serverAesKey = Data(rawBytes) }
+                        // Live `he()` in `service.js` does not require `"result":"success"` (`{}` or `{"result":""}` is valid)
+                        return (Data(#"{}"#.utf8), http)
+                    }
+                    return (Data(#"{"result":"failure"}"#.utf8), http)
+                }
+
+                if q.contains("cmd=LD") {
+                    return (Data(#"{"LD":"LD_QUIRK"}"#.utf8), http)
+                }
+                if q.contains("cmd=RD") {
+                    return (Data((isAuthed ? #"{"RD":"RD_QUIRK"}"# : #"{"RD":""}"#).utf8), http)
+                }
+                if q.contains("cmd=web_crt_get") {
+                    guard isAuthed else { return (Data(#"{"web_crt_get":""}"#.utf8), http) }
+                    let obj: [String: String] = [
+                        "result": pubPem,
+                        "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+                        "cr_version": "CR_CNMU3353V1.0.0B12"
+                    ]
+                    return (try! JSONSerialization.data(withJSONObject: obj), http)
+                }
+                if q.contains("psw_fail_num_str") && !q.contains("loginfo") {
+                    let (rem, lt) = lock.withLock { (remAttempts, lockTimeSec) }
+                    return (Data(#"{"psw_fail_num_str":"\#(rem)","login_lock_time":"\#(lt)"}"#.utf8), http)
+                }
+                if q.contains("loginfo") {
+                    let (rem, lt) = lock.withLock { (remAttempts, lockTimeSec) }
+                    let cr = isAuthed ? "CR_CNMU3353V1.0.0B12" : ""
+                    let log = isAuthed ? "ok" : ""
+                    return (Data(#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"\#(cr)","loginfo":"\#(log)","login_lock_time":"\#(lt)","psw_fail_num_str":"\#(rem)"}"#.utf8), http)
+                }
+                // Standalone `cmd=station_list` WITHOUT `multi_data=1`
+                if q == "isTest=false&cmd=station_list" {
+                    guard isAuthed else { return (Data(#"{"station_list":""}"#.utf8), http) }
+                    return (Data(#"{"station_list":[{"mac_addr":"9e:3f:42:50:c5:47","hostname":"MacBook-Pro","ip_addr":"192.168.0.23","ssid_index":"2"}]}"#.utf8), http)
+                }
+                if q == "isTest=false&cmd=lan_station_list" {
+                    guard isAuthed else { return (Data(#"{"lan_station_list":""}"#.utf8), http) }
+                    return (Data(#"{"lan_station_list":[{"mac_addr":"aa:bb:cc:dd:ee:02","hostname":"USB-Client","ip_addr":"192.168.0.55"}]}"#.utf8), http)
+                }
+                if q.contains("cmd=hostNameList") {
+                    guard isAuthed else { return (Data(#"{"devices":[]}"#.utf8), http) }
+                    return (Data(#"{"devices":[{"mac":"9e:3f:42:50:c5:47","hostname":"我的 Mac"}]}"#.utf8), http)
+                }
+                if q.contains("cmd=queryDeviceAccessControlList") {
+                    guard isAuthed else { return (Data(#"{}"#.utf8), http) }
+                    return (Data(#"{"AclMode":"2","WhiteMacList":"","WhiteNameList":"","BlackMacList":"","BlackNameList":""}"#.utf8), http)
+                }
+                if q.contains("cmd=sms_capacity_info") {
+                    guard isAuthed else {
+                        return (Data(#"{"sms_nv_total":"100","sms_sim_total":"40","sms_nv_rev_total":"0","sms_nv_send_total":"0","sms_nv_draftbox_total":"0","sms_sim_rev_total":"0","sms_sim_send_total":"0","sms_sim_draftbox_total":"0"}"#.utf8), http)
+                    }
+                    return (Data(#"{"sms_nv_total":"100","sms_sim_total":"40","sms_nv_rev_total":"1","sms_nv_send_total":"0","sms_nv_draftbox_total":"0","sms_sim_rev_total":"1","sms_sim_send_total":"0","sms_sim_draftbox_total":"0"}"#.utf8), http)
+                }
+                if q.contains("cmd=sms_data_total") {
+                    let key = lock.withLock { serverAesKey }
+                    guard isAuthed, let key else {
+                        return (Data(#"{"sms_data_total":""}"#.utf8), http)
+                    }
+                    if q.contains("mem_store=0") {
+                        let encSimNum = ZteCrypto.aes256GcmRedEncrypt("10001", key: key)!
+                        let encSimBody = ZteCrypto.aes256GcmRedEncrypt(SmsComposerHelper.encodeUnicodeHex("SIM历史短信"), key: key)!
+                        return (Data(#"{"messages":[{"id":"2","number":"\#(encSimNum)","content":"\#(encSimBody)","date":"26,12,17,12,00,00,+32","tag":"0","received_all_concat_sms":"1"}]}"#.utf8), http)
+                    }
+                    // `"5427"` (UTF-16BE `"吧"`) is ALSO valid Base64 of valid UTF-8 bytes `[0xE7, 0x8D, 0xBB]` (`"獻"`):
+                    // `decodeRedDecryptedSmsContent` MUST decode UTF-16BE Hex first!
+                    let encNvNum = ZteCrypto.aes256GcmRedEncrypt("10000", key: key)!
+                    let encNvBody = ZteCrypto.aes256GcmRedEncrypt("5427", key: key)!
+                    let encAlphaBody = ZteCrypto.aes256GcmRedEncrypt("0041", key: key)!
+                    return (Data(#"{"messages":[{"id":"9","number":"\#(encNvNum)","content":"\#(encNvBody)","date":"26,12,18,17,35,00,+32","tag":"1","received_all_concat_sms":"1"},{"id":"8","number":"CMCC","content":"\#(encAlphaBody)","date":"26,12,18,17,30,00,+32","tag":"0","received_all_concat_sms":"1"}]}"#.utf8), http)
+                }
+
+                // `multi_data=1` overview ALWAYS returns `"station_list": ""` on live MU3353 even when logged in!
+                if isAuthed {
+                    return (Data(#"""
+                    {
+                      "model_name": "MU3353",
+                      "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+                      "cr_version": "CR_CNMU3353V1.0.0B12",
+                      "hardware_version": "MU3353HW1.0",
+                      "network_type": "SA",
+                      "ppp_status": "ipv4_ipv6_connected",
+                      "mc_modem_main_state": "modem_init_complete",
+                      "network_signalbar": "4",
+                      "network_provider_fullname": "CT",
+                      "simcard_active_slot_temp_web": "0",
+                      "usim_esim_type": "usim1_ct_cu_usim2",
+                      "sim_iccid": "89860324991234567890",
+                      "ThermSensorTemp_0": "45",
+                      "flux_monthly_rx_bytes": "1073741824",
+                      "flux_monthly_tx_bytes": "536870912",
+                      "flux_monthly_time": "3600",
+                      "sms_unread_num": "0",
+                      "sms_dev_unread_num": "1",
+                      "sms_sim_unread_num": "0",
+                      "Z5g_rsrp": "-96",
+                      "Z5g_rsrq": "-16",
+                      "Z5g_SINR": "-4",
+                      "network_Z5g_CELLINFO_band": "n1",
+                      "ppp_qci": "9",
+                      "ppp_5g_dl_qam": "QPSK",
+                      "ppp_5g_ul_qam": "64QAM",
+                      "user_ip_addr": "192.168.0.23",
+                      "station_list": ""
+                    }
+                    """#.utf8), http)
+                }
+                return (Data(#"""
+                {
+                  "model_name": "MU3353",
+                  "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+                  "cr_version": "",
+                  "network_type": "SA",
+                  "ppp_status": "ipv4_ipv6_connected",
+                  "mc_modem_main_state": "modem_init_complete",
+                  "network_signalbar": "4",
+                  "network_provider_fullname": "CT",
+                  "simcard_active_slot_temp_web": "0",
+                  "usim_esim_type": "usim1_ct_cu_usim2",
+                  "flux_monthly_rx_bytes": "",
+                  "flux_monthly_tx_bytes": "",
+                  "sms_unread_num": "0",
+                  "Z5g_rsrp": "-96",
+                  "station_list": ""
+                }
+                """#.utf8), http)
+            }
+
+            func resetCookies() {
+                lock.withLock {
+                    activeZsidn = nil
+                    serverAesKey = nil
+                }
+            }
+        }
+
+        let suiteName = "com.mifibar.tests.mu3353quirk.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        final class MutableNow: @unchecked Sendable {
+            let lock = NSLock()
+            var now: Date
+            init(_ now: Date) { self.now = now }
+            func get() -> Date { lock.withLock { now } }
+            func advance(_ sec: TimeInterval) { lock.withLock { now = now.addingTimeInterval(sec) } }
+        }
+
+        let transport = LiveQuirkMu3353Transport(privKey: privKey, pubPem: pubPem)
+        let creds = InMemoryCredentialStore(initial: ["192.168.0.1": "old_wrong_pwd"])
+        let clock = MutableNow(Date(timeIntervalSince1970: 1_766_050_000))
+        let client = RouterClient(
+            transport: transport,
+            credentials: creds,
+            pollSleepNs: 1_000_000,
+            nowProvider: { clock.get() }
+        )
+        let ledger = TrafficLedgerStore(defaults: defaults, storageKey: "ledger.mu3353quirk")
+        let routeMonitor = GatewayRouteMonitor(
+            routerIPsOverride: { ["192.168.0.1"] },
+            reachableOverride: { $0 == "192.168.0.1" },
+            gatewayMacOverride: { _ in "5c:ff:a9:73:05:15" }
+        )
+        let vm = MiFiViewModel(
+            defaults: defaults,
+            credentials: creds,
+            routerClient: client,
+            ledgerStore: ledger,
+            routeMonitor: routeMonitor,
+            backgroundSampling: .disabled,
+            nowProvider: { clock.get() }
+        )
+        vm.popoverDidOpen()
+        defer { vm.popoverDidClose() }
+
+        // 1. Initial poll with stale old-router password fails once (`remAttempts = 4`, `lockTimeSec = 300`):
+        //    MUST report badPassword ("密码错误"), NOT false "保护冷却"!
+        await vm.refreshNow()
+        #expect(vm.snapshot?.readAuthErrorMessage?.contains("保护冷却") != true)
+        #expect(vm.snapshot?.readAuthErrorMessage?.contains("密码错误") == true)
+
+        // 2. Saving the right password while `lockTimeSec == 300` & `remAttempts == 4` succeeds immediately (no 300s block!),
+        //    and unlocks telemetry, standalone `station_list` connected devices, and `"0041"` -> `"A"` + SIM SMS!
+        let saved = await vm.saveAndTestConnection(gatewayIP: "192.168.0.1", password: "sticker_ok")
+        #expect(saved == true)
+        #expect(vm.snapshot?.readAuthErrorMessage == nil)
+        #expect(vm.snapshot?.cpuTempC == 45)
+        #expect(vm.snapshot?.unreadSmsCount == 1)
+        #expect(vm.onlineDevices.count == 2)
+        #expect(vm.onlineDevices.first?.name == "我的 Mac")
+        #expect(vm.onlineDevices.first?.isSelf == true)
+        #expect(vm.onlineDevices.last?.name == "USB-Client")
+        #expect(vm.smsItems.count == 3)
+        #expect(vm.smsItems[0].body == "吧")
+        #expect(vm.smsItems[1].number == "CMCC")
+        #expect(vm.smsItems[1].body == "A")
+        #expect(vm.smsItems[2].body == "SIM历史短信")
+
+        // 3. Browser Web UI login kicks `activeZsidn` while `login_lock_time` is `258` and `psw_fail_num_str` is `"5"`:
+        //    next poll MUST re-authenticate seamlessly with 0 false "保护冷却" banner, and keep `onlineDevices` intact!
+        transport.lock.withLock {
+            transport.activeZsidn = nil
+            transport.serverAesKey = nil
+            transport.lockTimeSec = "258"
+            transport.remAttempts = "5"
+        }
+        await vm.refreshNow()
+        #expect(vm.snapshot?.readAuthErrorMessage == nil)
+        #expect(vm.snapshot?.cpuTempC == 45)
+        #expect(vm.onlineDevices.count == 2)
+
+        // 4. Paired positive case: genuine 5-strike lockout (`psw_fail_num_str == "0"` and `login_lock_time == "120"`)
+        //    DOES surface "保护冷却", and automatically recovers once cooldown expires without re-entering password!
+        transport.lock.withLock {
+            transport.activeZsidn = nil
+            transport.serverAesKey = nil
+            transport.remAttempts = "0"
+            transport.lockTimeSec = "120"
+        }
+        await vm.refreshNow()
+        #expect(vm.snapshot?.readAuthErrorMessage?.contains("保护冷却") == true)
+
+        transport.lock.withLock {
+            transport.remAttempts = "5"
+            transport.lockTimeSec = "-1"
+        }
+        // Without calling `clearReadAuthLatch` / `refreshNow()`, advancing past cooldown automatically expires the latch on normal poll:
+        clock.advance(60)
+        let stillCooling = try await client.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(stillCooling.snapshot.readAuthErrorMessage?.contains("60") == true)
+        clock.advance(65)
+        let autoUnlocked = try await client.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(autoUnlocked.snapshot.readAuthErrorMessage == nil)
+        #expect(autoUnlocked.snapshot.cpuTempC == 45)
+    }
+
+    @Test("MU3353 write fixes: EDIT_HOSTNAME preserves station_list MAC casing, exact-case hostNameList precedence, single-line/escaped/raw-LF SPKI PEM, session-reuse cr_version refresh & zero plaintext SEND_SMS fallback")
+    @MainActor
+    func mu3353RenameCasePreservationAndRedEncryptSmsHardening() async throws {
+        // 1. RSA PEM/DER edge-format parsing: single-line SPKI, doubly-escaped `\n`, bare Base64, and Hex DER
+        let keyAttrs: [CFString: Any] = [
+            kSecAttrKeyType: kSecAttrKeyTypeRSA,
+            kSecAttrKeySizeInBits: 2048
+        ]
+        let privKey = try #require(SecKeyCreateRandomKey(keyAttrs as CFDictionary, nil))
+        let pubKey = try #require(SecKeyCopyPublicKey(privKey))
+        let pkcs1Der = try #require(SecKeyCopyExternalRepresentation(pubKey, nil) as Data?)
+
+        // Wrap PKCS#1 RSAPublicKey DER in X.509 SubjectPublicKeyInfo (SEQUENCE { algId(rsaEncryption, NULL), BIT STRING(0x00 || pkcs1) })
+        func derLength(_ n: Int) -> [UInt8] {
+            if n < 0x80 { return [UInt8(n)] }
+            if n < 0x100 { return [0x81, UInt8(n)] }
+            return [0x82, UInt8((n >> 8) & 0xFF), UInt8(n & 0xFF)]
+        }
+        let algId: [UInt8] = [0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00]
+        let bitStringBody = [UInt8(0x00)] + Array(pkcs1Der)
+        let bitString = [UInt8(0x03)] + derLength(bitStringBody.count) + bitStringBody
+        let spkiBody = algId + bitString
+        let spkiDer = Data([UInt8(0x30)] + derLength(spkiBody.count) + spkiBody)
+        let spkiB64 = spkiDer.base64EncodedString()
+        let spkiHex = spkiDer.map { String(format: "%02x", $0) }.joined()
+
+        let singleLineSpkiPem = "-----BEGIN PUBLIC KEY-----\(spkiB64)-----END PUBLIC KEY-----"
+        let escapedNewlineSpkiPem = "-----BEGIN PUBLIC KEY-----\\n\(spkiB64)\\n-----END PUBLIC KEY-----"
+        let multiLineSpkiPem = "-----BEGIN PUBLIC KEY-----\n\(spkiB64)\n-----END PUBLIC KEY-----"
+
+        let sampleSecret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        for pemVariant in [singleLineSpkiPem, escapedNewlineSpkiPem, multiLineSpkiPem, spkiB64, spkiHex] {
+            let ct = try #require(ZteCrypto.rsaEncryptPKCS1Base64(plaintextUTF8: sampleSecret, publicKeyPEM: pemVariant))
+            let ctData = try #require(Data(base64Encoded: ct))
+            let ptData = try #require(SecKeyCreateDecryptedData(privKey, .rsaEncryptionPKCS1, ctData as CFData, nil) as Data?)
+            #expect(String(data: ptData, encoding: .utf8) == sampleSecret)
+        }
+
+        // 2. `EDIT_HOSTNAME` preserves uppercase `station_list.mac_addr` casing & `hostNameList` prefers exact-case match
+        final class Mu3353WriteFixTransport: RouterHTTPTransport, @unchecked Sendable {
+            let lock = NSLock()
+            let privKey: SecKey
+            let rawMultilineSpkiPem: String
+            var activeZsidn: String?
+            var serverAesKey: Data?
+            var crtMode: String = "raw_lf_result" // "raw_lf_result" | "web_crt_get_key" | "empty"
+            var omitCrOnLoginfo: Bool = false
+            var failNextSendSms: Bool = false
+            var hostEntries: [(mac: String, hostname: String)] = [
+                ("9E:3F:42:50:C5:47", "大写匹配名"),
+                ("9e:3f:42:50:c5:47", "旧小写残留名")
+            ]
+            var lastRenameMac: String?
+            var sendSmsBodies: [String] = []
+            var webEnstrCount: Int = 0
+            var lastDecryptedSmsTo: String?
+            var lastDecryptedSmsHex: String?
+
+            init(privKey: SecKey, rawMultilineSpkiPem: String) {
+                self.privKey = privKey
+                self.rawMultilineSpkiPem = rawMultilineSpkiPem
+            }
+
+            func send(_ request: URLRequest, isWrite: Bool) async throws -> (Data, HTTPURLResponse) {
+                let q = request.url?.query ?? ""
+                let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+                let isAuthed = lock.withLock {
+                    activeZsidn.map { cookie.contains("zsidn=\($0)") } ?? false
+                }
+                let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+
+                if request.httpMethod == "POST" {
+                    let body = request.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                    let pairs = Dictionary(
+                        uniqueKeysWithValues: body.split(separator: "&").compactMap { kv -> (String, String)? in
+                            let parts = kv.split(separator: "=", maxSplits: 1).map(String.init)
+                            guard parts.count == 2 else { return nil }
+                            return (parts[0].removingPercentEncoding ?? parts[0], parts[1].removingPercentEncoding ?? parts[1])
+                        }
+                    )
+                    if pairs["goformId"] == "LOGIN" {
+                        let tok = "SID_WF_\(UUID().uuidString)"
+                        lock.withLock { activeZsidn = tok }
+                        let loginHttp = HTTPURLResponse(
+                            url: request.url!,
+                            statusCode: 200,
+                            httpVersion: "HTTP/1.1",
+                            headerFields: ["Set-Cookie": "zsidn=\(tok); HttpOnly"]
+                        )!
+                        return (Data(#"{"result":"0"}"#.utf8), loginHttp)
+                    }
+                    let expectedAD = ZteCrypto.writeADSignature(
+                        waInnerVersion: "BD_CNMU3353V1.0.0B12",
+                        crVersion: "CR_CNMU3353V1.0.0B12",
+                        rd: "RD_WF_3353"
+                    )
+                    guard isAuthed, pairs["AD"] == expectedAD else {
+                        return (Data(#"{"result":"failure"}"#.utf8), http)
+                    }
+                    if pairs["goformId"] == "EDIT_HOSTNAME" {
+                        let submittedMac = pairs["mac"] ?? ""
+                        let submittedName = pairs["hostname"] ?? ""
+                        lock.withLock {
+                            lastRenameMac = submittedMac
+                            if let idx = hostEntries.firstIndex(where: { $0.mac == submittedMac }) {
+                                hostEntries[idx] = (submittedMac, submittedName)
+                            } else {
+                                hostEntries.append((submittedMac, submittedName))
+                            }
+                        }
+                        return (Data(#"{"result":"success"}"#.utf8), http)
+                    }
+                    if pairs["goformId"] == "web_http_enstr_set" {
+                        guard let enstr = pairs["web_enstr"],
+                              let cipherData = Data(base64Encoded: enstr),
+                              let plainData = SecKeyCreateDecryptedData(privKey, .rsaEncryptionPKCS1, cipherData as CFData, nil) as Data?,
+                              let hexStr = String(data: plainData, encoding: .utf8),
+                              hexStr.count == 64 else {
+                            return (Data(#"{"result":"failure"}"#.utf8), http)
+                        }
+                        var rawBytes: [UInt8] = []
+                        var idx = hexStr.startIndex
+                        while idx < hexStr.endIndex {
+                            let next = hexStr.index(idx, offsetBy: 2)
+                            guard let b = UInt8(hexStr[idx..<next], radix: 16) else {
+                                return (Data(#"{"result":"failure"}"#.utf8), http)
+                            }
+                            rawBytes.append(b)
+                            idx = next
+                        }
+                        lock.withLock {
+                            webEnstrCount += 1
+                            serverAesKey = Data(rawBytes)
+                        }
+                        return (Data(#"{"result":"success"}"#.utf8), http)
+                    }
+                    if pairs["goformId"] == "SEND_SMS" {
+                        let shouldFail = lock.withLock { () -> Bool in
+                            sendSmsBodies.append(body)
+                            if failNextSendSms {
+                                failNextSendSms = false
+                                return true
+                            }
+                            return false
+                        }
+                        if shouldFail {
+                            return (Data(#"{"result":"failure"}"#.utf8), http)
+                        }
+                        let key = lock.withLock { serverAesKey }
+                        guard let key,
+                              let encNum = pairs["Number"],
+                              let encMsg = pairs["MessageBody"],
+                              let decNum = ZteCrypto.aes256GcmRedDecrypt(encNum, key: key),
+                              let decMsg = ZteCrypto.aes256GcmRedDecrypt(encMsg, key: key) else {
+                            return (Data(#"{"result":"failure"}"#.utf8), http)
+                        }
+                        lock.withLock {
+                            lastDecryptedSmsTo = decNum
+                            lastDecryptedSmsHex = decMsg
+                        }
+                        return (Data(#"{"result":"success"}"#.utf8), http)
+                    }
+                    return (Data(#"{"result":"failure"}"#.utf8), http)
+                }
+
+                if q.contains("cmd=LD") { return (Data(#"{"LD":"LD_WF"}"#.utf8), http) }
+                if q.contains("cmd=RD") { return (Data(#"{"RD":"RD_WF_3353"}"#.utf8), http) }
+                if q.contains("cmd=sms_cmd_status_info") { return (Data(#"{"sms_cmd_status_result":"3"}"#.utf8), http) }
+                if q == "isTest=false&cmd=wa_inner_version,cr_version&multi_data=1" {
+                    return (Data(#"{"wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12"}"#.utf8), http)
+                }
+                if q.contains("cmd=web_crt_get") {
+                    let mode = lock.withLock { crtMode }
+                    if mode == "empty" {
+                        return (Data(#"{"web_crt_get":""}"#.utf8), http)
+                    }
+                    if mode == "web_crt_get_key" {
+                        let single = rawMultilineSpkiPem.replacingOccurrences(of: "\n", with: "")
+                        return (Data(#"{"web_crt_get":"\#(single)"}"#.utf8), http)
+                    }
+                    // Intentionally emit raw unescaped `\n` bytes inside JSON string literal (C `snprintf` firmware quirk!)
+                    let rawJson = "{\"result\":\"\(rawMultilineSpkiPem)\",\"wa_inner_version\":\"BD_CNMU3353V1.0.0B12\",\"cr_version\":\"CR_CNMU3353V1.0.0B12\"}"
+                    return (Data(rawJson.utf8), http)
+                }
+                if q.contains("loginfo") {
+                    let omitCr = lock.withLock { omitCrOnLoginfo }
+                    let cr = (isAuthed && !omitCr) ? "CR_CNMU3353V1.0.0B12" : ""
+                    let log = isAuthed ? "ok" : ""
+                    return (Data(#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"\#(cr)","loginfo":"\#(log)","login_lock_time":"-1","psw_fail_num_str":"5"}"#.utf8), http)
+                }
+                if q == "isTest=false&cmd=station_list" {
+                    return (Data(#"{"station_list":[{"mac_addr":"9E:3F:42:50:C5:47","hostname":"MacBook-Pro","ip_addr":"192.168.0.23","ssid_index":"2"}]}"#.utf8), http)
+                }
+                if q == "isTest=false&cmd=lan_station_list" {
+                    return (Data(#"{"lan_station_list":[]}"#.utf8), http)
+                }
+                if q.contains("cmd=hostNameList") {
+                    let items = lock.withLock { hostEntries }
+                        .map { #"{"mac":"\#($0.mac)","hostname":"\#($0.hostname)"}"# }
+                        .joined(separator: ",")
+                    return (Data(#"{"devices":[\#(items)]}"#.utf8), http)
+                }
+                if q.contains("cmd=queryDeviceAccessControlList") {
+                    return (Data(#"{"AclMode":"2","WhiteMacList":"","WhiteNameList":"","BlackMacList":"","BlackNameList":""}"#.utf8), http)
+                }
+                return (Data(#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12","network_type":"SA","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","simcard_active_slot_temp_web":"0","usim_esim_type":"PSIM;CT;CU","flux_monthly_rx_bytes":"100","flux_monthly_tx_bytes":"50","station_list":""}"#.utf8), http)
+            }
+
+            func resetCookies() {
+                lock.withLock {
+                    activeZsidn = nil
+                    serverAesKey = nil
+                }
+            }
+        }
+
+        let suiteName = "com.mifibar.tests.mu3353writefix.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let transport = Mu3353WriteFixTransport(privKey: privKey, rawMultilineSpkiPem: multiLineSpkiPem)
+        let creds = InMemoryCredentialStore(initial: ["192.168.0.1": "admin_ok"])
+        let client = RouterClient(transport: transport, credentials: creds, pollSleepNs: 1_000_000)
+        let ledger = TrafficLedgerStore(defaults: defaults, storageKey: "ledger.mu3353writefix")
+        let routeMonitor = GatewayRouteMonitor(
+            routerIPsOverride: { ["192.168.0.1"] },
+            reachableOverride: { $0 == "192.168.0.1" },
+            gatewayMacOverride: { _ in "5c:ff:a9:73:05:99" }
+        )
+        let vm = MiFiViewModel(
+            defaults: defaults,
+            credentials: creds,
+            routerClient: client,
+            ledgerStore: ledger,
+            routeMonitor: routeMonitor,
+            backgroundSampling: .disabled
+        )
+        vm.popoverDidOpen()
+        defer { vm.popoverDidClose() }
+        vm.selectedTab = .devices
+        await vm.refreshNow()
+
+        // 2a. Exact-case `hostNameList` match wins over trailing stale lowercase entry
+        let dev = try #require(vm.onlineDevices.first)
+        #expect(dev.wireMac == "9e:3f:42:50:c5:47")
+        #expect(dev.rawWireMac == "9E:3F:42:50:C5:47")
+        #expect(dev.name == "大写匹配名")
+
+        // 2b. Renaming sends uppercase `9E:3F:42:50:C5:47` (matching `station_list.mac_addr`) so Web UI `e.mac == t` updates too!
+        let renamed = await vm.renameDevice(dev, to: "书房 Mac")
+        #expect(renamed == true)
+        #expect(transport.lock.withLock { transport.lastRenameMac } == "9E:3F:42:50:C5:47")
+        #expect(vm.onlineDevices.first?.name == "书房 Mac")
+        vm.popoverDidClose()
+
+        // 3. `sendSms` negotiates key from raw-LF JSON `web_crt_get`, AND succeeds even when session-reuse `loginfo` omits `cr_version`!
+        transport.lock.withLock { transport.omitCrOnLoginfo = true }
+        try await client.sendSms(
+            ip: "192.168.0.1",
+            recipient: "18066084615",
+            body: "你好",
+            activeSim: .sim1,
+            scheme: .f50ProDualPhysicalAndEsim,
+            smsUsed: 0,
+            smsTotal: 100
+        )
+        #expect(transport.lock.withLock { transport.webEnstrCount } >= 1)
+        #expect(transport.lock.withLock { transport.lastDecryptedSmsTo } == "18066084615")
+        #expect(transport.lock.withLock { transport.lastDecryptedSmsHex } == "4F60597D")
+
+        // 4. Stale key rejection (`{"result":"failure"}`): MUST NOT auto-retry non-idempotent POST,
+        //    evicts cached key, and next manual `sendSms` re-negotiates via `web_crt_get` fallback key and succeeds!
+        let countBeforeFail = transport.lock.withLock { transport.sendSmsBodies.count }
+        let enstrBeforeFail = transport.lock.withLock { transport.webEnstrCount }
+        transport.lock.withLock {
+            transport.failNextSendSms = true
+            transport.crtMode = "web_crt_get_key"
+        }
+        await #expect(throws: RouterClientError.self) {
+            try await client.sendSms(
+                ip: "192.168.0.1",
+                recipient: "18066084615",
+                body: "测试1",
+                activeSim: .sim1,
+                scheme: .f50ProDualPhysicalAndEsim,
+                smsUsed: 0,
+                smsTotal: 100
+            )
+        }
+        #expect(transport.lock.withLock { transport.sendSmsBodies.count } == countBeforeFail + 1)
+
+        try await client.sendSms(
+            ip: "192.168.0.1",
+            recipient: "18066084615",
+            body: "测试2",
+            activeSim: .sim1,
+            scheme: .f50ProDualPhysicalAndEsim,
+            smsUsed: 0,
+            smsTotal: 100
+        )
+        #expect(transport.lock.withLock { transport.webEnstrCount } == enstrBeforeFail + 1)
+        #expect(transport.lock.withLock { transport.lastDecryptedSmsHex } == SmsComposerHelper.encodeUnicodeHex("测试2"))
+
+        // 5. Empty `web_crt_get` on `MU3353` MUST fail explicitly and NEVER fall back to plaintext `SEND_SMS`!
+        await client.resetSession()
+        transport.lock.withLock { transport.crtMode = "empty" }
+        let countBeforeBlocked = transport.lock.withLock { transport.sendSmsBodies.count }
+        do {
+            try await client.sendSms(
+                ip: "192.168.0.1",
+                recipient: "18066084615",
+                body: "禁止明文",
+                activeSim: .sim1,
+                scheme: .f50ProDualPhysicalAndEsim,
+                smsUsed: 0,
+                smsTotal: 100
+            )
+            Issue.record("Expected MU3353 sendSms to fail when RED_ENCRYPT key negotiation fails")
+        } catch let err as RouterClientError {
+            if case .writeRejected(let msg) = err {
+                #expect(msg.contains("短信加密通道协商失败"))
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+        #expect(transport.lock.withLock { transport.sendSmsBodies.count } == countBeforeBlocked)
+    }
+
+    @Test("MU3353 carrier short-code normalization (CT/CMCC/CUCC/CBN -> Chinese) and idle QAM 0 suppression")
+    func mu3353CarrierCodeNormalizationAndIdleQamZeroGuard() throws {
+        let cases: [(raw: String, expected: String)] = [
+            ("CT", "中国电信"),
+            ("ct", "中国电信"),
+            ("CHN-CT", "中国电信"),
+            ("CMCC", "中国移动"),
+            ("CUCC", "中国联通"),
+            ("CBN", "中国广电"),
+            ("SoftBank", "SoftBank"),
+            ("", "未注册运营商")
+        ]
+        for item in cases {
+            let json = #"""
+            {
+              "model_name": "MU3353",
+              "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+              "cr_version": "CR_CNMU3353V1.0.0B12",
+              "network_type": "SA",
+              "ppp_status": "ipv4_ipv6_connected",
+              "mc_modem_main_state": "modem_init_complete",
+              "network_signalbar": "4",
+              "network_provider_fullname": "\#(item.raw)",
+              "simcard_active_slot_temp_web": "0",
+              "usim_esim_type": "usim1_ct_cu",
+              "Z5g_rsrp": "-105",
+              "Z5g_SINR": "-5",
+              "Z5g_rsrq": "-17",
+              "network_Z5g_CELLINFO_band": "1",
+              "ppp_qci": "9",
+              "ppp_5g_dl_qam": "0",
+              "ppp_5g_ul_qam": "0"
+            }
+            """#
+            let parsed = try TelemetryParser.parseOverview(data: Data(json.utf8))
+            #expect(parsed.snapshot.carrierName == item.expected)
+            #expect(parsed.snapshot.modulationSummary == "调制 —")
+            #expect(parsed.snapshot.compactModulationText == nil)
+        }
+
+        // Verify `mu3353CmdList` stays within GoAhead 680B budget and parses 5G SA/NSA `bandwidth` / `nr5g_nsa_bandwidth`
+        #expect(TelemetryParser.mu3353CmdList.utf8.count <= 680)
+        let mu3353Fields = Set(TelemetryParser.mu3353CmdList.split(separator: ",").map(String.init))
+        #expect(mu3353Fields.contains("bandwidth"))
+        #expect(mu3353Fields.contains("nr5g_nsa_bandwidth"))
+
+        let bwCases: [(netType: String, bw: String, nsaBw: String, expectedBandSummary: String)] = [
+            ("SA", "40", "", "N1 · 40MHz"),
+            ("SA", "40MHz", "", "N1 · 40MHz"),
+            ("SA", "100 MHz", "", "N1 · 100MHz"),
+            ("SA", "40000", "", "N1 · 40MHz"),
+            ("SA", "0", "", "N1"),
+            ("ENDC", "20", "100MHz", "B3+N1 · 100MHz")
+        ]
+        for bwCase in bwCases {
+            let json = #"""
+            {
+              "model_name": "MU3353",
+              "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+              "cr_version": "CR_CNMU3353V1.0.0B12",
+              "network_type": "\#(bwCase.netType)",
+              "ppp_status": "ipv4_ipv6_connected",
+              "mc_modem_main_state": "modem_init_complete",
+              "network_signalbar": "4",
+              "network_provider_fullname": "CT",
+              "simcard_active_slot_temp_web": "0",
+              "usim_esim_type": "usim1_ct_cu",
+              "Z5g_rsrp": "-97",
+              "Z5g_SINR": "-4",
+              "Z5g_rsrq": "-17",
+              "network_Z5g_CELLINFO_band": "1",
+              "wan_active_band": "LTE BAND 3",
+              "bandwidth": "\#(bwCase.bw)",
+              "nr5g_nsa_bandwidth": "\#(bwCase.nsaBw)",
+              "ppp_qci": "9"
+            }
+            """#
+            let parsed = try TelemetryParser.parseOverview(data: Data(json.utf8))
+            #expect(parsed.snapshot.bandSummary == bwCase.expectedBandSummary)
+            #expect(parsed.snapshot.qciLabel == "QCI 9")
+        }
+    }
+
+    // MARK: - 57. S2: macOS Keychain read denial latch prevents 2.5s prompt storm and recovers on manual refresh
+
+    @Test("S2: Keychain read denial latches MU3353 & F40 to 1 readPassword across 3 polls and recovers on refreshNow / clearReadAuthLatch")
+    @MainActor
+    func keychainReadDenialPreventsStormAndRecoversOnManualRefresh() async throws {
+        final class DeniedOnceCredentialStore: CredentialStoring, @unchecked Sendable {
+            let lock = NSLock()
+            var denyNext = true
+            var readCount = 0
+            var resetCount = 0
+            var storedPassword: String
+
+            init(password: String) {
+                self.storedPassword = password
+            }
+
+            func hasPassword(for gatewayIP: String) -> Bool { true }
+
+            func readPassword(for gatewayIP: String) -> String? {
+                lock.withLock {
+                    readCount += 1
+                    if denyNext {
+                        return nil
+                    }
+                    return storedPassword
+                }
+            }
+
+            func savePassword(_ password: String, for gatewayIP: String) throws {
+                lock.withLock {
+                    storedPassword = password
+                    denyNext = false
+                }
+            }
+
+            func deletePassword(for gatewayIP: String) {
+                lock.withLock {
+                    storedPassword = ""
+                    denyNext = false
+                }
+            }
+
+            func wasReadDenied(for gatewayIP: String) -> Bool {
+                lock.withLock { denyNext }
+            }
+
+            func resetAccessDenial(for gatewayIP: String) {
+                lock.withLock {
+                    resetCount += 1
+                    denyNext = false
+                }
+            }
+        }
+
+        // 1. MU3353: 3 consecutive foreground polls invoke `readPassword` ONLY ONCE, 0 LOGIN POSTs, then `clearReadAuthLatch` recovers!
+        let mu3353Transport = MockTransport()
+        let mu3353Lock = NSLock()
+        var mu3353Authed = false
+        var mu3353LoginCount = 0
+        mu3353Transport.handler = { req in
+            let q = req.url?.query ?? ""
+            if req.httpMethod == "POST" {
+                let body = req.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                if body.contains("goformId=LOGIN") {
+                    mu3353Lock.withLock {
+                        mu3353LoginCount += 1
+                        mu3353Authed = true
+                    }
+                    return (200, #"{"result":"0"}"#)
+                }
+                return (200, "{}")
+            }
+            if q.contains("cmd=LD") { return (200, #"{"LD":"LD_S2"}"#) }
+            if q.contains("cmd=web_crt_get") { return (200, #"{"web_crt_get":""}"#) }
+            if q.contains("loginfo") {
+                return (200, #"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12","loginfo":"","login_lock_time":"-1","psw_fail_num_str":"5"}"#)
+            }
+            let authed = mu3353Lock.withLock { mu3353Authed }
+            if authed {
+                return (200, #"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12","hardware_version":"MU3353HW1.0","network_type":"SA","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","network_signalbar":"4","network_provider_fullname":"CT","simcard_active_slot_temp_web":"0","usim_esim_type":"PSIM;CT;CU","ThermSensorTemp_0":"44","flux_monthly_rx_bytes":"100","flux_monthly_tx_bytes":"50"}"#)
+            }
+            return (200, #"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"","network_type":"SA","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","network_signalbar":"4","network_provider_fullname":"CT","simcard_active_slot_temp_web":"0","usim_esim_type":"PSIM;CT;CU","flux_monthly_rx_bytes":"","flux_monthly_tx_bytes":""}"#)
+        }
+
+        let muCreds = DeniedOnceCredentialStore(password: "secret_s2_ok")
+        let muClient = RouterClient(transport: mu3353Transport, credentials: muCreds, pollSleepNs: 1_000_000)
+
+        for _ in 0..<3 {
+            let res = try await muClient.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+            #expect(res.snapshot.readAuthErrorMessage?.contains("钥匙串访问被拒绝") == true)
+        }
+        #expect(muCreds.lock.withLock { muCreds.readCount } == 1)
+        #expect(mu3353Lock.withLock { mu3353LoginCount } == 0)
+
+        // Manual refresh / `clearReadAuthLatch` resets Keychain denial and unlocks seamlessly
+        await muClient.clearReadAuthLatch(for: "192.168.0.1")
+        let unlocked = try await muClient.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(muCreds.lock.withLock { muCreds.resetCount } == 1)
+        #expect(unlocked.snapshot.readAuthErrorMessage == nil)
+        #expect(unlocked.snapshot.cpuTempC == 44)
+        #expect(mu3353Lock.withLock { mu3353LoginCount } == 1)
+
+        // 2. F40 RedCap: same 1-shot readPassword latch across 3 polls, then recovers on `clearReadAuthLatch`
+        let f40Transport = MockTransport()
+        let f40Lock = NSLock()
+        var f40Authed = false
+        var f40LoginCount = 0
+        f40Transport.handler = { req in
+            let q = req.url?.query ?? ""
+            if req.httpMethod == "POST" {
+                f40Lock.withLock {
+                    f40LoginCount += 1
+                    f40Authed = true
+                }
+                return (200, #"{"result":"0"}"#)
+            }
+            if q.contains("cmd=LD") { return (200, #"{"LD":"LD_F40"}"#) }
+            if q.contains("loginfo") {
+                return (200, #"{"model_name":"MU3650","device_market_name":"F40","wa_inner_version":"BD_F40V1.0","cr_version":"CR_F40","loginfo":"","login_lock_time":"-1","psw_fail_num_str":"5"}"#)
+            }
+            let authed = f40Lock.withLock { f40Authed }
+            if authed {
+                return (200, #"{"model_name":"MU3650","device_market_name":"F40","wa_inner_version":"BD_F40V1.0","cr_version":"CR_F40","network_type":"SA","ppp_status":"ipv4_connected","mc_modem_main_state":"modem_init_complete","network_signalbar":"4","network_provider_fullname":"CT","sim_slot":"11","flux_monthly_rx_bytes":"500","flux_monthly_tx_bytes":"200"}"#)
+            }
+            return (200, #"{"model_name":"MU3650","device_market_name":"F40","wa_inner_version":"BD_F40V1.0","cr_version":"","imei":"860000000000001","network_type":"","ppp_status":""}"#)
+        }
+        let f40Creds = DeniedOnceCredentialStore(password: "f40_pwd_ok")
+        let f40Client = RouterClient(transport: f40Transport, credentials: f40Creds, pollSleepNs: 1_000_000)
+
+        for _ in 0..<3 {
+            let res = try await f40Client.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+            #expect(res.snapshot.isLockedAwaitingReadPassword == true)
+            #expect(res.snapshot.readAuthErrorMessage?.contains("钥匙串访问被拒绝") == true)
+        }
+        #expect(f40Creds.lock.withLock { f40Creds.readCount } == 1)
+        #expect(f40Lock.withLock { f40LoginCount } == 0)
+
+        await f40Client.clearReadAuthLatch(for: "192.168.0.1")
+        let f40Unlocked = try await f40Client.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(f40Unlocked.snapshot.isLockedAwaitingReadPassword == false)
+        #expect(f40Unlocked.snapshot.readAuthErrorMessage == nil)
+        #expect(f40Lock.withLock { f40LoginCount } == 1)
+    }
+
+    // MARK: - 58. S3 + S5 + M6 + Low#2: Upgrade-safe init scope, ARP retention & model->mac upgrade, cross-device delayed ICCID, offline preconfig
+
+    @Test("S3+S5+M6: init() never claims legacy scope before HTTP, sticky MAC across ARP miss, model->mac upgrade, cross-device delayed ICCID & MU3353 offline preconfig")
+    @MainActor
+    func ledgerUpgradeInitSafeScopeRetentionModelToMacCrossDeviceDelayAndOfflinePreconfig() async throws {
+        var tzCal = Calendar(identifier: .gregorian)
+        tzCal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let t0 = tzCal.date(from: DateComponents(year: 2026, month: 12, day: 18, hour: 12, minute: 0, second: 0))!
+        let giB: UInt64 = 1_073_741_824
+
+        // Helper to seed a v1.1.7 unscoped MU3356 ledger + cached MU3356 snapshot (with stale readAuthErrorMessage) and NO cachedDeviceScope
+        func makeV117UpgradeFixtures(suite: String) throws -> (UserDefaults, TrafficLedgerStore) {
+            let defs = UserDefaults(suiteName: suite)!
+            let seedLedger = TrafficLedgerStore(defaults: defs, storageKey: "ledger", calendar: tzCal)
+            seedLedger.saveQuota(for: .sim1, quotaGB: 130, resetDay: 1, now: t0)
+            seedLedger.ingestReading(
+                sim: .sim1, iccid: "89860111111111111111", modemMainState: "modem_init_complete",
+                isSwitchingSim: false, rxBytes: 21 * giB, txBytes: 0, monthlyTimeSeconds: 1000, now: t0
+            )
+            seedLedger.saveQuota(for: .sim2, quotaGB: 70, resetDay: 1, now: t0)
+            seedLedger.ingestReading(
+                sim: .sim2, iccid: "89860222222222222222", modemMainState: "modem_init_complete",
+                isSwitchingSim: false, rxBytes: 20 * giB, txBytes: 0, monthlyTimeSeconds: 1000, now: t0
+            )
+            seedLedger.calibrateUsage(for: .sim2, usedGB: 20.0, currentOnlineRawBytes: 20 * giB, isCurrentlyActiveCard: true, now: t0)
+            seedLedger.saveQuota(for: .esimCT, quotaGB: 50, resetDay: 1, now: t0)
+            seedLedger.calibrateUsage(for: .esimCT, usedGB: 3.0, currentOnlineRawBytes: 3 * giB, isCurrentlyActiveCard: true, now: t0)
+            seedLedger.flushIfNeeded(now: t0)
+
+            var cachedSnap = try TelemetryParser.parseOverview(data: Data(#"""
+            {"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","network_type":"5G","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","sim_slot":"12","sim_iccid":"89860222222222222222"}
+            """#.utf8)).snapshot
+            cachedSnap.readAuthErrorMessage = "stale transient error"
+            defs.set("192.168.0.1", forKey: "com.mifibar.pref.gatewayIP")
+            defs.set("192.168.0.1", forKey: "com.mifibar.cache.snapshotIP")
+            defs.set(try JSONEncoder().encode(cachedSnap), forKey: "com.mifibar.cache.snapshot")
+            defs.removeObject(forKey: "com.mifibar.cache.deviceScope")
+            return (defs, TrafficLedgerStore(defaults: defs, storageKey: "ledger", calendar: tzCal))
+        }
+
+        final class ArpStateBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _arpMac: String?
+            private var _isNew3353: Bool
+            private var _rxNow: UInt64
+            init(arpMac: String? = nil, isNew3353: Bool = false, rxNow: UInt64 = 0) {
+                _arpMac = arpMac
+                _isNew3353 = isNew3353
+                _rxNow = rxNow
+            }
+            var arpMac: String? {
+                get { lock.withLock { _arpMac } }
+                set { lock.withLock { _arpMac = newValue } }
+            }
+            var isNew3353: Bool {
+                get { lock.withLock { _isNew3353 } }
+                set { lock.withLock { _isNew3353 = newValue } }
+            }
+            var rxNow: UInt64 {
+                get { lock.withLock { _rxNow } }
+                set { lock.withLock { _rxNow = newValue } }
+            }
+        }
+
+        // S3-A: Offline upgrade launch (ARP nil) -> init() clears stale readAuthErrorMessage, does NOT claim legacyOwner,
+        //       then reconnecting to real MU3356 (ARP returns real MAC) preserves legacy SIM1/SIM2/eSIM!
+        do {
+            let suite = "com.mifibar.tests.s3a.\(UUID().uuidString)"
+            let (defs, ledger) = try makeV117UpgradeFixtures(suite: suite)
+            defer { defs.removePersistentDomain(forName: suite) }
+
+            let box = ArpStateBox(arpMac: nil)
+            let transport = MockTransport()
+            transport.handler = { _ in
+                (200, #"{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","network_type":"5G","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","sim_slot":"12","sim_iccid":"89860222222222222222","flux_monthly_rx_bytes":"\#(20 * giB)","flux_monthly_tx_bytes":"0","flux_monthly_time":"1100"}"#)
+            }
+            let client = RouterClient(transport: transport, credentials: InMemoryCredentialStore(), pollSleepNs: 1_000_000)
+            let monitor = GatewayRouteMonitor(
+                routerIPsOverride: { ["192.168.0.1"] },
+                reachableOverride: { $0 == "192.168.0.1" },
+                gatewayMacOverride: { _ in box.arpMac }
+            )
+            let vm = MiFiViewModel(
+                defaults: defs, credentials: InMemoryCredentialStore(), routerClient: client,
+                ledgerStore: ledger, routeMonitor: monitor, backgroundSampling: .disabled, nowProvider: { t0 }
+            )
+            #expect(vm.snapshot?.readAuthErrorMessage == nil)
+            #expect(ledger.activeDeviceScope == nil)
+            #expect(defs.string(forKey: "com.mifibar.cache.deviceScope") == nil)
+            #expect(abs(vm.trafficSummary(for: .esimCT).usedGB - 3.0) < 0.01)
+
+            // Now come online on real MU3356 with real MAC
+            box.arpMac = "AA:BB:CC:11:22:33"
+            await vm.refreshNow()
+            let expectedOldScope = "mac:\(ZteCrypto.shortCardHash("aa:bb:cc:11:22:33"))"
+            #expect(ledger.activeDeviceScope == expectedOldScope)
+            #expect(abs(vm.trafficSummary(for: .sim1).usedGB - 21.0) < 0.01)
+            #expect(abs(vm.trafficSummary(for: .sim2).usedGB - 20.0) < 0.01)
+            #expect(abs(vm.trafficSummary(for: .esimCT).usedGB - 3.0) < 0.01)
+        }
+
+        // S3-B: Upgrading while connected to brand-new MU3353 (ARP returns MU3353 MAC) MUST NOT let MU3353 hijack old MU3356 legacy ledger!
+        do {
+            let suite = "com.mifibar.tests.s3b.\(UUID().uuidString)"
+            let (defs, ledger) = try makeV117UpgradeFixtures(suite: suite)
+            defer { defs.removePersistentDomain(forName: suite) }
+
+            let box = ArpStateBox(arpMac: "5c:ff:a9:73:05:15", isNew3353: true)
+            let transport = MockTransport()
+            transport.handler = { _ in
+                if box.isNew3353 {
+                    return (200, #"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12","network_type":"SA","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","simcard_active_slot_temp_web":"1","usim_esim_type":"PSIM;CT;CU","flux_monthly_rx_bytes":"\#(giB)","flux_monthly_tx_bytes":"0","flux_monthly_time":"120"}"#)
+                }
+                return (200, #"{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","network_type":"5G","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","sim_slot":"12","sim_iccid":"89860222222222222222","flux_monthly_rx_bytes":"\#(20 * giB)","flux_monthly_tx_bytes":"0","flux_monthly_time":"1200"}"#)
+            }
+            let client = RouterClient(transport: transport, credentials: InMemoryCredentialStore(), pollSleepNs: 1_000_000)
+            let monitor = GatewayRouteMonitor(
+                routerIPsOverride: { ["192.168.0.1"] },
+                reachableOverride: { $0 == "192.168.0.1" },
+                gatewayMacOverride: { _ in box.arpMac }
+            )
+            let vm = MiFiViewModel(
+                defaults: defs, credentials: InMemoryCredentialStore(), routerClient: client,
+                ledgerStore: ledger, routeMonitor: monitor, backgroundSampling: .disabled, nowProvider: { t0 }
+            )
+            // Immediately after init(), NO legacy claim happened yet
+            #expect(ledger.activeDeviceScope == nil)
+
+            // First real HTTP poll sees MU3353 -> MU3353 gets its own isolated 1 GiB eSIM ledger (NOT old MU3356's 3 GiB!)
+            await vm.refreshNow()
+            #expect(abs(vm.trafficSummary(for: .esimCT).usedGB - 1.0) < 0.01)
+            #expect(vm.trafficSummary(for: .sim2).usedBytes == 0)
+
+            // Switching back to old MU3356 restores ALL old SIM1/SIM2/eSIM records intact!
+            await client.resetSession()
+            box.isNew3353 = false
+            box.arpMac = "aa:bb:cc:11:22:33"
+            await vm.refreshNow()
+            #expect(abs(vm.trafficSummary(for: .sim1).usedGB - 21.0) < 0.01)
+            #expect(abs(vm.trafficSummary(for: .sim2).usedGB - 20.0) < 0.01)
+            #expect(abs(vm.trafficSummary(for: .esimCT).usedGB - 3.0) < 0.01)
+        }
+
+        // S5-A + S5-B: Cold start `model:MU3353@192.168.0.1` -> ARP arrives -> upgrades to `mac:<hash>`;
+        //              subsequent transient ARP `nil` stays sticky on `mac:<hash>` without splitting back to `model:`!
+        do {
+            let suite = "com.mifibar.tests.s5ab.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suite)!
+            defer { defs.removePersistentDomain(forName: suite) }
+
+            let box = ArpStateBox(arpMac: nil, rxNow: 5 * giB)
+            let transport = MockTransport()
+            transport.handler = { _ in
+                let rx = box.rxNow
+                return (200, #"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12","network_type":"SA","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","simcard_active_slot_temp_web":"1","usim_esim_type":"PSIM;CT;CU","flux_monthly_rx_bytes":"\#(rx)","flux_monthly_tx_bytes":"0","flux_monthly_time":"300"}"#)
+            }
+            let ledger = TrafficLedgerStore(defaults: defs, storageKey: "ledger", calendar: tzCal)
+            let client = RouterClient(transport: transport, credentials: InMemoryCredentialStore(), pollSleepNs: 1_000_000)
+            let monitor = GatewayRouteMonitor(
+                routerIPsOverride: { ["192.168.0.1"] },
+                reachableOverride: { $0 == "192.168.0.1" },
+                gatewayMacOverride: { _ in box.arpMac }
+            )
+            let vm = MiFiViewModel(
+                defaults: defs, credentials: InMemoryCredentialStore(), routerClient: client,
+                ledgerStore: ledger, routeMonitor: monitor, backgroundSampling: .disabled, nowProvider: { t0 }
+            )
+            await vm.refreshNow()
+            #expect(ledger.activeDeviceScope == "model:MU3353@192.168.0.1")
+            vm.saveLocalQuota(for: .esimCT, quotaGB: 50, resetDay: 5)
+            #expect(abs(vm.trafficSummary(for: .esimCT).usedGB - 5.0) < 0.01)
+
+            // ARP arrives -> one-time upgrade `model:MU3353@192.168.0.1` -> `mac:<hash>` with +0.5 GiB live delta preserved!
+            box.arpMac = "5C:FF:A9:73:05:15"
+            box.rxNow = 5 * giB + giB / 2
+            await vm.refreshNow()
+            let expectedMacScope = "mac:\(ZteCrypto.shortCardHash("5c:ff:a9:73:05:15"))"
+            #expect(ledger.activeDeviceScope == expectedMacScope)
+            #expect(abs(vm.trafficSummary(for: .esimCT).usedGB - 5.5) < 0.01)
+            #expect(vm.trafficSummary(for: .esimCT).quotaGB == 50)
+            #expect(vm.trafficSummary(for: .esimCT).resetDay == 5)
+
+            // Transient ARP miss (`nil`) stays sticky on `mac:<hash>` and keeps accumulating +0.25 GiB -> 5.75 GiB!
+            box.arpMac = nil
+            box.rxNow = 5 * giB + (3 * giB) / 4
+            await vm.refreshNow()
+            #expect(ledger.activeDeviceScope == expectedMacScope)
+            #expect(abs(vm.trafficSummary(for: .esimCT).usedGB - 5.75) < 0.01)
+        }
+
+        // S5-C: Cross-device SIM move into `.dualSlot01` with delayed ICCID MUST NOT pollute counters or flag `hasPossibleGap`!
+        do {
+            let suite = "com.mifibar.tests.s5c.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suite)!
+            defer { defs.removePersistentDomain(forName: suite) }
+
+            let ledger = TrafficLedgerStore(defaults: defs, storageKey: "ledger", calendar: tzCal)
+            ledger.setActiveDeviceScope("mac:dev1", canClaimLegacySlots: true)
+            ledger.saveQuota(for: .sim1, scheme: .f50ProDualPhysicalAndEsim, quotaGB: 100, resetDay: 1, now: t0)
+            ledger.ingestReading(
+                sim: .sim1, iccid: "89860111111111111111", modemMainState: "modem_init_complete",
+                isSwitchingSim: false, rxBytes: 20 * giB, txBytes: 0, monthlyTimeSeconds: 3600,
+                scheme: .f50ProDualPhysicalAndEsim, now: t0
+            )
+            #expect(abs(ledger.summary(for: .sim1, scheme: .f50ProDualPhysicalAndEsim, now: t0).usedGB - 20.0) < 0.01)
+
+            // Move physical SIM1 into Device 2 (`.dualSlot01`): Tick 1 arrives without ICCID (`3 GiB` counter on Device 2)
+            ledger.setActiveDeviceScope("mac:dev2", canClaimLegacySlots: false)
+            ledger.ingestReading(
+                sim: .sim1, iccid: "", modemMainState: "modem_init_complete",
+                isSwitchingSim: false, rxBytes: 3 * giB, txBytes: 0, monthlyTimeSeconds: 600,
+                scheme: .dualSlot01, now: t0.addingTimeInterval(60)
+            )
+            // Tick 2: real ICCID arrives (`3.2 GiB` on Device 2) -> MUST stay 20.0 GiB (NO +3 GiB pollution, NO false gap!)
+            ledger.ingestReading(
+                sim: .sim1, iccid: "89860111111111111111", modemMainState: "modem_init_complete",
+                isSwitchingSim: false, rxBytes: 3 * giB + giB / 5, txBytes: 0, monthlyTimeSeconds: 660,
+                scheme: .dualSlot01, now: t0.addingTimeInterval(120)
+            )
+            let afterMove = ledger.summary(for: .sim1, scheme: .dualSlot01, now: t0.addingTimeInterval(120))
+            #expect(abs(afterMove.usedGB - 20.0) < 0.01)
+            #expect(afterMove.quotaGB == 100)
+            #expect(afterMove.hasPossibleGap == false)
+
+            // Tick 3: +0.5 GiB on Device 2 accumulates cleanly -> 20.5 GiB
+            ledger.ingestReading(
+                sim: .sim1, iccid: "89860111111111111111", modemMainState: "modem_init_complete",
+                isSwitchingSim: false, rxBytes: 3 * giB + (7 * giB) / 10, txBytes: 0, monthlyTimeSeconds: 720,
+                scheme: .dualSlot01, now: t0.addingTimeInterval(180)
+            )
+            let afterDelta = ledger.summary(for: .sim1, scheme: .dualSlot01, now: t0.addingTimeInterval(180))
+            #expect(abs(afterDelta.usedGB - 20.5) < 0.01)
+            #expect(afterDelta.hasPossibleGap == false)
+        }
+
+        // M6: Fresh install with pure offline preconfig preserves quota & calibration when first connected device is MU3353!
+        do {
+            let suite = "com.mifibar.tests.m6.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suite)!
+            defer { defs.removePersistentDomain(forName: suite) }
+
+            let ledger = TrafficLedgerStore(defaults: defs, storageKey: "ledger", calendar: tzCal)
+            // Pure offline preconfiguration (`activeDeviceScope == nil`, zero sampled history)
+            ledger.saveQuota(for: .sim1, quotaGB: 120, resetDay: 15, now: t0)
+            ledger.saveQuota(for: .esimCT, quotaGB: 50, resetDay: 5, now: t0)
+            ledger.calibrateUsage(for: .esimCT, usedGB: 8.5, currentOnlineRawBytes: nil, isCurrentlyActiveCard: false, now: t0)
+
+            // First connected device is MU3353 (`canClaimLegacySlots == false`)
+            ledger.setActiveDeviceScope("mac:fresh3353", canClaimLegacySlots: false)
+            ledger.ingestReading(
+                sim: .sim1, iccid: "89860399999999999999", modemMainState: "modem_init_complete",
+                isSwitchingSim: false, rxBytes: 2 * giB, txBytes: 0, monthlyTimeSeconds: 300, now: t0
+            )
+            let sim1 = ledger.summary(for: .sim1, now: t0)
+            #expect(sim1.quotaGB == 120)
+            #expect(sim1.resetDay == 15)
+            #expect(abs(sim1.usedGB - 2.0) < 0.01)
+
+            let esim = ledger.summary(for: .esimCT, now: t0)
+            #expect(esim.quotaGB == 50)
+            #expect(esim.resetDay == 5)
+            #expect(abs(esim.usedGB - 8.5) < 0.01)
+        }
+    }
+
+    // MARK: - 59. S4 + M1 + M3 + Low#1: Auth latch in tab queries, RED_ENCRYPT debounce/JSON check, device swap eviction & cold ACL guard
+
+    @Test("S4+M1+M3+Low#1: Tab auth latching, steady-state 0-loginfo, RED_ENCRYPT HTML rejection & retry debounce, swap eviction, cold ACL 0-LOGIN & F40 cooldown")
+    @MainActor
+    func mu3353AuthLatchDeviceSwapEvictionColdAclAndRedEncryptValidation() async throws {
+        // 1. Cold-cache `blockDevice` on `MU3356` with incomplete `{}` ACL sends 0 LOGIN POSTs;
+        //    cold-cache `blockDevice` on `MU3353` with wrong password propagates `.badPassword` (not generic ACL error)!
+        let guest = ConnectedDevice(
+            id: "aa:bb:cc:dd:ee:44", displayMac: "AA:BB:CC:DD:EE:44", wireMac: "aa:bb:cc:dd:ee:44",
+            name: "Guest", ip: "192.168.0.44", isSelf: false
+        )
+        let localId = LocalNetworkIdentity(ipv4Addresses: ["192.168.0.23"], macAddressesLower: ["9e:3f:42:50:c5:47"])
+
+        let t3356 = MockTransport()
+        t3356.handler = { req in
+            let q = req.url?.query ?? ""
+            if q.contains("queryDeviceAccessControlList") { return (200, "{}") }
+            if q.contains("model_name") {
+                return (200, #"{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28"}"#)
+            }
+            return (200, "{}")
+        }
+        let c3356 = RouterClient(transport: t3356, credentials: InMemoryCredentialStore(initial: ["192.168.0.1": "wrong"]), pollSleepNs: 1_000_000)
+        await #expect(throws: RouterClientError.self) {
+            try await c3356.blockDevice(ip: "192.168.0.1", device: guest, userIpAddr: "192.168.0.23", localIdentity: localId)
+        }
+        #expect(!t3356.recordedRequests.contains(where: { $0.method == "POST" && $0.body.contains("goformId=LOGIN") }))
+
+        let t3353 = MockTransport()
+        t3353.handler = { req in
+            let q = req.url?.query ?? ""
+            if req.httpMethod == "POST" { return (200, #"{"result":"3"}"#) }
+            if q.contains("queryDeviceAccessControlList") { return (200, #"{"queryDeviceAccessControlList":""}"#) }
+            if q.contains("cmd=LD") { return (200, #"{"LD":"LD_ACL"}"#) }
+            if q.contains("psw_fail_num_str") && !q.contains("loginfo") {
+                return (200, #"{"psw_fail_num_str":"4","login_lock_time":"300"}"#)
+            }
+            if q.contains("model_name") {
+                return (200, #"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"","loginfo":"","login_lock_time":"-1","psw_fail_num_str":"5"}"#)
+            }
+            return (200, "{}")
+        }
+        let c3353 = RouterClient(transport: t3353, credentials: InMemoryCredentialStore(initial: ["192.168.0.1": "wrong"]), pollSleepNs: 1_000_000)
+        do {
+            try await c3353.blockDevice(ip: "192.168.0.1", device: guest, userIpAddr: "192.168.0.23", localIdentity: localId)
+            Issue.record("Expected cold MU3353 blockDevice to propagate badPassword")
+        } catch let err as RouterClientError {
+            if case .badPassword(let rem) = err {
+                #expect(rem == 4)
+            } else {
+                Issue.record("Expected .badPassword, got \(err)")
+            }
+        }
+
+        // 2. S4 + Low#1: Unlocked MU3353 sets `hasActiveReadSessionByIP` -> steady-state `fetchDevicesAndAcl` sends 0 `loginfo` GETs;
+        //    HTML `web_http_enstr_set` response is rejected and debounced so repeated `fetchSmsAndCapacity` calls do not loop `web_http_enstr_set`!
+        let spkiPem = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5wN4S1ZfVk23jmmJ4GMk\n52cz45UEV3Sd7J7vZkEkTCn4xAwsOMppFyigma8rtM3OvEGQ8ENAFaGPme3oAH2e\n5tr2zluC5KFicXndXX9bxZCLbuoJJrKM/HvIjP28Aye1G9g/olUT7h9yCIg7pLGR\nHxFlFa1PEMUp3D1Rh2Aj7ccTY7CvpeOvyqfaTx712IumezY8xdLFPayJvnW6v89x\na241PnJE3V2tRcv4IBR97SpxDHEUI8P7KyNmYh8a0tloPdr+2LFK8dOQ3Icg3smL\nX5RQe5HqYyU7SeW8VYpVgee/aZrsNTRQHVlnrhS8WkVpxvRZ+4419vOBceWrMts1\nAwIDAQAB\n-----END PUBLIC KEY-----"
+        let s4Lock = NSLock()
+        var s4LoginfoCount = 0
+        var s4EnstrPostCount = 0
+        var s4EnstrResponse = "<html>500 Internal Error</html>"
+        var s4SwapTo3356 = false
+        let tS4 = MockTransport()
+        tS4.handler = { req in
+            let q = req.url?.query ?? ""
+            if req.httpMethod == "POST" {
+                let body = req.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                if body.contains("web_http_enstr_set") {
+                    let resp = s4Lock.withLock { () -> String in
+                        s4EnstrPostCount += 1
+                        return s4EnstrResponse
+                    }
+                    return (200, resp)
+                }
+                return (200, #"{"result":"0"}"#)
+            }
+            if q.contains("loginfo") {
+                s4Lock.withLock { s4LoginfoCount += 1 }
+                return (200, #"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12","loginfo":"ok","login_lock_time":"-1","psw_fail_num_str":"5"}"#)
+            }
+            if q.contains("cmd=web_crt_get") {
+                return (200, #"{"web_crt_get":"\#(spkiPem.replacingOccurrences(of: "\n", with: "\\n"))"}"#)
+            }
+            if q.contains("cmd=RD") { return (200, #"{"RD":"RD_S4"}"#) }
+            if q.contains("cmd=station_list") { return (200, #"{"station_list":[]}"#) }
+            if q.contains("cmd=lan_station_list") { return (200, #"{"lan_station_list":[]}"#) }
+            if q.contains("cmd=hostNameList") { return (200, #"{"devices":[]}"#) }
+            if q.contains("cmd=queryDeviceAccessControlList") {
+                return (200, #"{"AclMode":"2","WhiteMacList":"","WhiteNameList":"","BlackMacList":"","BlackNameList":""}"#)
+            }
+            if q.contains("cmd=sms_capacity_info") {
+                return (200, #"{"sms_nv_total":"100","sms_nv_rev_total":"0","sms_nv_send_total":"0","sms_nv_draftbox_total":"0"}"#)
+            }
+            if q.contains("cmd=sms_data_total") { return (200, #"{"messages":[]}"#) }
+            if s4Lock.withLock({ s4SwapTo3356 }) {
+                return (200, #"{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","network_type":"5G","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","sim_slot":"11","flux_monthly_rx_bytes":"10","flux_monthly_tx_bytes":"5"}"#)
+            }
+            return (200, #"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12","network_type":"SA","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","simcard_active_slot_temp_web":"0","usim_esim_type":"PSIM;CT;CU","flux_monthly_rx_bytes":"100","flux_monthly_tx_bytes":"50"}"#)
+        }
+        let cS4 = RouterClient(transport: tS4, credentials: InMemoryCredentialStore(initial: ["192.168.0.1": "admin_s4"]), pollSleepNs: 1_000_000)
+
+        // Warm unlocked MU3353 overview marks session active -> steady-state `fetchDevicesAndAcl` sends 0 `loginfo` GETs!
+        _ = try await cS4.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        _ = try await cS4.fetchDevicesAndAcl(ip: "192.168.0.1", rawStations: [], userIpAddr: "192.168.0.23", localIdentity: localId)
+        #expect(s4Lock.withLock { s4LoginfoCount } == 0)
+
+        // Repeated `fetchSmsAndCapacity` when `web_http_enstr_set` returns HTML rejects HTML & debounces to 1 negotiation!
+        _ = try await cS4.fetchSmsAndCapacity(ip: "192.168.0.1")
+        _ = try await cS4.fetchSmsAndCapacity(ip: "192.168.0.1")
+        _ = try await cS4.fetchSmsAndCapacity(ip: "192.168.0.1")
+        #expect(s4Lock.withLock { s4EnstrPostCount } == 1)
+
+        // Unknown non-empty rejection code `"denied"` on `web_http_enstr_set` is also rejected by `sendSms` (zero plaintext fallback)
+        s4Lock.withLock { s4EnstrResponse = #"{"result":"denied"}"# }
+        await #expect(throws: RouterClientError.self) {
+            try await cS4.sendSms(ip: "192.168.0.1", recipient: "10001", body: "hi", activeSim: .sim1, smsUsed: 0, smsTotal: 100)
+        }
+
+        // M1.3: `resetSession(preservingIP: "192.168.0.1")` keeps cached SMS result for kept IP;
+        // M3.1: Same-IP swap from MU3353 -> MU3356 triggers full eviction and switches cleanly to MU3356!
+        await cS4.resetSession(preservingIP: "192.168.0.1")
+        s4Lock.withLock { s4SwapTo3356 = true }
+        let swapped = try await cS4.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(swapped.snapshot.modelName == "MU3356")
+
+        // 3. M1.1: F40 reactive re-login `.lockedOut` sets timed cooldown latch and auto-expires once clock advances
+        final class TestClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Date
+            init(_ value: Date) { self.value = value }
+            var now: Date {
+                get { lock.withLock { value } }
+                set { lock.withLock { value = newValue } }
+            }
+        }
+        let clockBox = TestClockBox(Date(timeIntervalSince1970: 1_800_000_000))
+        let f40StateLock = NSLock()
+        var f40UnlockedOnce = false
+        var f40Expired = false
+        var f40StillLockedOut = true
+        let tF40 = MockTransport()
+        tF40.handler = { req in
+            let q = req.url?.query ?? ""
+            if req.httpMethod == "POST" {
+                f40StateLock.withLock {
+                    f40UnlockedOnce = true
+                    f40Expired = false
+                }
+                return (200, #"{"result":"0"}"#)
+            }
+            if q.contains("cmd=LD") { return (200, #"{"LD":"LD_F40_M1"}"#) }
+            if q.contains("loginfo") {
+                let locked = f40StateLock.withLock { f40StillLockedOut && f40Expired }
+                if locked {
+                    return (200, #"{"model_name":"MU3650","device_market_name":"F40","wa_inner_version":"BD_F40V1.0","cr_version":"CR_F40","loginfo":"","login_lock_time":"120","psw_fail_num_str":"0"}"#)
+                }
+                return (200, #"{"model_name":"MU3650","device_market_name":"F40","wa_inner_version":"BD_F40V1.0","cr_version":"CR_F40","loginfo":"","login_lock_time":"-1","psw_fail_num_str":"5"}"#)
+            }
+            let (unlocked, expired) = f40StateLock.withLock { (f40UnlockedOnce, f40Expired) }
+            if unlocked && !expired {
+                return (200, #"{"model_name":"MU3650","device_market_name":"F40","wa_inner_version":"BD_F40V1.0","cr_version":"CR_F40","network_type":"SA","ppp_status":"ipv4_connected","mc_modem_main_state":"modem_init_complete","network_signalbar":"4","network_provider_fullname":"CT","sim_slot":"11","flux_monthly_rx_bytes":"50","flux_monthly_tx_bytes":"25"}"#)
+            }
+            return (200, #"{"model_name":"MU3650","device_market_name":"F40","wa_inner_version":"BD_F40V1.0","cr_version":"","imei":"860000000000001","network_type":"","ppp_status":""}"#)
+        }
+        let cF40 = RouterClient(
+            transport: tF40,
+            credentials: InMemoryCredentialStore(initial: ["192.168.0.1": "f40_pass"]),
+            pollSleepNs: 1_000_000,
+            nowProvider: { clockBox.now }
+        )
+        let firstF40 = try await cF40.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(firstF40.snapshot.isLockedAwaitingReadPassword == false)
+
+        // Cookie expires while router is locked out for 120s
+        f40StateLock.withLock { f40Expired = true }
+        let latchedF40 = try await cF40.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(latchedF40.snapshot.readAuthErrorMessage?.contains("保护冷却") == true)
+
+        // At +60s still cooling with ~60s countdown
+        f40StateLock.withLock { f40StillLockedOut = false }
+        clockBox.now = clockBox.now.addingTimeInterval(60)
+        let midF40 = try await cF40.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(midF40.snapshot.readAuthErrorMessage?.contains("60") == true)
+
+        // At +125s cooldown auto-expires and unlocks without re-entering password!
+        clockBox.now = clockBox.now.addingTimeInterval(65)
+        let recoveredF40 = try await cF40.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
+        #expect(recoveredF40.snapshot.isLockedAwaitingReadPassword == false)
+        #expect(recoveredF40.snapshot.readAuthErrorMessage == nil)
+    }
+
+    // MARK: - 60. S6 + M1.2 + M4 + M5 + Low#3: Cmd budget, PSIM, LTE bw fallback, "5427" collision, alphanumeric sender, temp & carrier/QAM
+
+    @Test("S6+M1.2+M4+M5+Low#3: mu3353CmdList <=38 fields with sms_dev/sim_unread_num, PSIM slot retention, LTE bw fallback, 5427 collision, alphanumeric sender, ThermSensorTemp_0 fallback & carrier/QAM tokens")
+    func parserAuditFixesCmdBudgetPsimLteBwCollision5427AlphanumericSenderAndTempFallback() throws {
+        // S6.1: `mu3353CmdList` strictly <= 38 fields & <= 680 bytes, with `sms_dev_unread_num` & `sms_sim_unread_num`
+        let fields = TelemetryParser.mu3353CmdList.split(separator: ",").map(String.init)
+        let fieldSet = Set(fields)
+        #expect(fields.count <= 38)
+        #expect(TelemetryParser.mu3353CmdList.utf8.count <= 680)
+        #expect(fieldSet.contains("sms_dev_unread_num"))
+        #expect(fieldSet.contains("sms_sim_unread_num"))
+        #expect(!fieldSet.contains("nr_rsrp"))
+        #expect(!fieldSet.contains("nr_rsrq"))
+        #expect(!fieldSet.contains("Nr_snr"))
+        #expect(!fieldSet.contains("station_list"))
+        #expect(!fieldSet.contains("cpu_temp"))
+        #expect(!fieldSet.contains("monthly_rx_bytes"))
+        #expect(!fieldSet.contains("monthly_tx_bytes"))
+
+        // S6.2: `usim_esim_type: "PSIM;CT;CU"` retains `.sim1` even after switching active slot to eSIM CT (`"1"`)
+        let psimJson = #"""
+        {
+          "model_name": "MU3353",
+          "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+          "cr_version": "CR_CNMU3353V1.0.0B12",
+          "network_type": "SA",
+          "ppp_status": "ipv4_ipv6_connected",
+          "mc_modem_main_state": "modem_init_complete",
+          "network_signalbar": "4",
+          "network_provider_fullname": "--",
+          "Operator": "CHN-CMCC",
+          "simcard_active_slot_temp_web": "1",
+          "usim_esim_type": "PSIM;CT;CU",
+          "cpu_temp": "--",
+          "ThermSensorTemp_0": "46",
+          "Z5g_rsrp": "-95",
+          "ppp_5g_dl_qam": "0QAM",
+          "ppp_5g_ul_qam": "255"
+        }
+        """#
+        let psimParsed = try TelemetryParser.parseOverview(data: Data(psimJson.utf8))
+        #expect(psimParsed.snapshot.activeSim == .esimCT)
+        #expect(psimParsed.snapshot.supportedCards == [.sim1, .esimCT, .esimCU])
+        // M5: invalid non-empty `cpu_temp: "--"` does not mask valid `ThermSensorTemp_0: "46"`
+        #expect(psimParsed.snapshot.cpuTempC == 46)
+        // Low#3: placeholder `"--"` falls back to `Operator: "CHN-CMCC"` -> `"中国移动"`, and `"0QAM"`/`"255"` suppressed
+        #expect(psimParsed.snapshot.carrierName == "中国移动")
+        #expect(psimParsed.snapshot.compactModulationText == nil)
+
+        // Low#3: additional carrier short codes (`CTCC`, `CHN-CBN`) & `"QAM0"` suppression
+        for (code, expected) in [("CTCC", "中国电信"), ("CHN-CBN", "中国广电")] {
+            let carrierJson = #"""
+            {"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12","network_type":"SA","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","network_provider_fullname":"\#(code)","simcard_active_slot_temp_web":"0","usim_esim_type":"PSIM;CT;CU","ppp_5g_dl_qam":"QAM0","ppp_5g_ul_qam":"0"}
+            """#
+            let p = try TelemetryParser.parseOverview(data: Data(carrierJson.utf8))
+            #expect(p.snapshot.carrierName == expected)
+            #expect(p.snapshot.compactModulationText == nil)
+        }
+
+        // M1.2: 4G LTE `Lte_bands_widths: "0"` falls back to `bandwidth: "20MHz"` -> `"B3 · 20MHz"`
+        let lteBwJson = #"""
+        {
+          "model_name": "MU3353",
+          "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+          "cr_version": "CR_CNMU3353V1.0.0B12",
+          "network_type": "LTE",
+          "ppp_status": "ipv4_ipv6_connected",
+          "mc_modem_main_state": "modem_init_complete",
+          "network_signalbar": "4",
+          "network_provider_fullname": "CT",
+          "simcard_active_slot_temp_web": "0",
+          "usim_esim_type": "PSIM;CT;CU",
+          "wan_active_band": "LTE BAND 3",
+          "Lte_bands_widths": "0",
+          "bandwidth": "20MHz",
+          "network_lte_rsrp": "-92"
+        }
+        """#
+        let lteParsed = try TelemetryParser.parseOverview(data: Data(lteBwJson.utf8))
+        #expect(lteParsed.snapshot.bandSummary == "B3 · 20MHz")
+
+        // M4: Real Base64-UTF8 collision vector `"5427"` (UTF-16BE `"吧"` vs Base64 UTF-8 `"獻"`) + alphanumeric senders `"CMCC"` / `"Apple"`
+        let (aesKey, _) = ZteCrypto.generateRedEncryptSessionKey()
+        let enc5427 = ZteCrypto.aes256GcmRedEncrypt("5427", key: aesKey)!
+        let smsJson = #"""
+        {"messages":[
+          {"id":"3","number":"CMCC","content":"5427","date":"26,12,18,18,00,00,+32","tag":"1","received_all_concat_sms":"1"},
+          {"id":"2","number":"Apple","content":"\#(enc5427)","date":"26,12,18,17,55,00,+32","tag":"0","received_all_concat_sms":"1"}
+        ]}
+        """#
+        let withKey = TelemetryParser.parseSmsListWithStatus(data: Data(smsJson.utf8), redEncryptKey: aesKey, decoder: JSONDecoder())
+        #expect(withKey.hadDecryptionFailure == false)
+        #expect(withKey.items.count == 2)
+        #expect(withKey.items[0].number == "CMCC")
+        #expect(withKey.items[0].body == "吧")
+        #expect(withKey.items[1].number == "Apple")
+        #expect(withKey.items[1].body == "吧")
+
+        let plainOnly = TelemetryParser.parseSmsListWithStatus(data: Data(#"{"messages":[{"id":"1","number":"10001","content":"5427","date":"26,12,18,18,00,00,+32","tag":"1","received_all_concat_sms":"1"}]}"#.utf8), redEncryptKey: nil, decoder: JSONDecoder())
+        #expect(plainOnly.hadDecryptionFailure == false)
+        #expect(plainOnly.items.first?.body == "吧")
     }
 }

@@ -34,6 +34,7 @@ public final class TrafficLedgerStore {
         public var hasPendingUsageEdit: Bool?
         public var gapCycleKey: Int?
         public var lastGapAt: Date?
+        public var lastDeviceScope: String?
 
         public init(
             cardKey: String,
@@ -59,7 +60,8 @@ public final class TrafficLedgerStore {
             hasPendingQuotaEdit: Bool? = nil,
             hasPendingUsageEdit: Bool? = nil,
             gapCycleKey: Int? = nil,
-            lastGapAt: Date? = nil
+            lastGapAt: Date? = nil,
+            lastDeviceScope: String? = nil
         ) {
             self.cardKey = cardKey
             self.simOptionRaw = simOptionRaw
@@ -85,6 +87,7 @@ public final class TrafficLedgerStore {
             self.hasPendingUsageEdit = hasPendingUsageEdit
             self.gapCycleKey = gapCycleKey
             self.lastGapAt = lastGapAt
+            self.lastDeviceScope = lastDeviceScope
         }
     }
 
@@ -167,6 +170,10 @@ public final class TrafficLedgerStore {
         var lastActiveSimRaw: String?
         var slotToCardKey: [String: String]
         var records: [String: CardRecord]
+        var deviceSlotToCardKey: [String: [String: String]]?
+        var deviceLastActiveSimRaw: [String: String]?
+        var deviceLastObservedCardKey: [String: String]?
+        var legacyOwnerDeviceScope: String?
     }
 
     private let defaults: UserDefaults
@@ -175,6 +182,11 @@ public final class TrafficLedgerStore {
     private var state: PersistedState
     private let jsonEncoder = JSONEncoder()
     private let jsonDecoder = JSONDecoder()
+
+    /// Active hardware MiFi device scope (`nil` in unscoped legacy mode; `"mac:<hash>"` / `"model:<name>@<ip>"` in multi-device mode).
+    /// Isolates per-device slot bindings, built-in eSIM records, and daily/monthly device totals while allowing physical SIMs
+    /// (`iccid:<hash>`) moved across routers to automatically inherit their quota and billing-cycle usage.
+    public private(set) var activeDeviceScope: String?
 
     // Dirty-write coalescing for pure-idle (`delta == 0`) polls & O(1) read summary cache
     private static let idlePersistIntervalSeconds: TimeInterval = 60.0
@@ -213,13 +225,364 @@ public final class TrafficLedgerStore {
         if let data = defaults.data(forKey: storageKey),
            let loaded = try? self.jsonDecoder.decode(PersistedState.self, from: data) {
             self.state = loaded
+            if self.reconcileCrossDevicePhysicalSlotBindings() {
+                self.markStateMutated()
+                self.persist()
+            }
         } else {
             self.state = PersistedState(
                 lastObservedCardKey: nil,
                 lastActiveSimRaw: nil,
                 slotToCardKey: [:],
-                records: [:]
+                records: [:],
+                deviceSlotToCardKey: nil,
+                deviceLastActiveSimRaw: nil,
+                deviceLastObservedCardKey: nil,
+                legacyOwnerDeviceScope: nil
             )
+        }
+    }
+
+    private func hasOnlyPureOfflinePreconfigState() -> Bool {
+        guard state.slotToCardKey.isEmpty,
+              state.lastActiveSimRaw == nil,
+              state.lastObservedCardKey == nil,
+              (state.deviceSlotToCardKey ?? [:]).isEmpty,
+              (state.deviceLastActiveSimRaw ?? [:]).isEmpty,
+              (state.deviceLastObservedCardKey ?? [:]).isEmpty,
+              !state.records.isEmpty else {
+            return false
+        }
+        for (key, rec) in state.records {
+            guard key.hasPrefix("slot:"),
+                  rec.lastSampleAt == nil,
+                  rec.lastDeviceScope == nil,
+                  (rec.hasPendingQuotaEdit == true || rec.hasPendingUsageEdit == true) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func hasPersistedState(forDeviceScope scope: String) -> Bool {
+        if state.legacyOwnerDeviceScope == scope {
+            return true
+        }
+        if let slots = state.deviceSlotToCardKey?[scope], !slots.isEmpty {
+            return true
+        }
+        if state.deviceLastActiveSimRaw?[scope] != nil {
+            return true
+        }
+        if state.deviceLastObservedCardKey?[scope] != nil {
+            return true
+        }
+        let devPrefix = "dev:\(scope):"
+        for (key, rec) in state.records {
+            if key.hasPrefix(devPrefix) || rec.lastDeviceScope == scope {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// One-time smooth upgrade from a temporary `model:<MODEL>@<IP>` scope (created when ARP was temporarily unavailable)
+    /// to a newly discovered hardware `mac:<hash>` scope, without losing eSIM records or swallowing live deltas.
+    @discardableResult
+    public func migrateDeviceScopeIfNeeded(from oldScope: String, to newScope: String) -> Bool {
+        let fromTrimmed = oldScope.trimmingCharacters(in: .whitespacesAndNewlines)
+        let toTrimmed = newScope.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !fromTrimmed.isEmpty, !toTrimmed.isEmpty, fromTrimmed != toTrimmed else {
+            return false
+        }
+        guard hasPersistedState(forDeviceScope: fromTrimmed),
+              !hasPersistedState(forDeviceScope: toTrimmed) else {
+            return false
+        }
+
+        let oldPrefix = "dev:\(fromTrimmed):"
+        let newPrefix = "dev:\(toTrimmed):"
+
+        if state.legacyOwnerDeviceScope == fromTrimmed {
+            state.legacyOwnerDeviceScope = toTrimmed
+        }
+
+        var remappedKeys: [String: String] = [:]
+        let oldKeys = Array(state.records.keys)
+        for key in oldKeys {
+            guard var rec = state.records[key] else { continue }
+            if key.hasPrefix(oldPrefix) {
+                let suffix = String(key.dropFirst(oldPrefix.count))
+                let targetKey: String = {
+                    if state.legacyOwnerDeviceScope == toTrimmed, !suffix.isEmpty, state.records[suffix] == nil {
+                        return suffix
+                    }
+                    return newPrefix + suffix
+                }()
+                state.records.removeValue(forKey: key)
+                rec.cardKey = targetKey
+                rec.lastDeviceScope = toTrimmed
+                state.records[targetKey] = rec
+                remappedKeys[key] = targetKey
+            } else if rec.lastDeviceScope == fromTrimmed {
+                rec.lastDeviceScope = toTrimmed
+                state.records[key] = rec
+            }
+        }
+
+        let remapCardKey: (String) -> String = { k in
+            if let mapped = remappedKeys[k] { return mapped }
+            if k.hasPrefix(oldPrefix) {
+                let suffix = String(k.dropFirst(oldPrefix.count))
+                return (self.state.legacyOwnerDeviceScope == toTrimmed && !suffix.isEmpty)
+                    ? suffix
+                    : (newPrefix + suffix)
+            }
+            return k
+        }
+
+        if var allSlots = state.deviceSlotToCardKey, let oldMap = allSlots.removeValue(forKey: fromTrimmed) {
+            var updatedMap: [String: String] = [:]
+            for (slotKey, cardKey) in oldMap {
+                updatedMap[slotKey] = remapCardKey(cardKey)
+            }
+            allSlots[toTrimmed] = updatedMap
+            state.deviceSlotToCardKey = allSlots
+            if state.legacyOwnerDeviceScope == toTrimmed {
+                state.slotToCardKey = updatedMap
+            }
+        }
+        if var simMap = state.deviceLastActiveSimRaw, let oldSim = simMap.removeValue(forKey: fromTrimmed) {
+            simMap[toTrimmed] = oldSim
+            state.deviceLastActiveSimRaw = simMap
+        }
+        if var obsMap = state.deviceLastObservedCardKey, let oldObs = obsMap.removeValue(forKey: fromTrimmed) {
+            let mappedObs = remapCardKey(oldObs)
+            obsMap[toTrimmed] = mappedObs
+            state.deviceLastObservedCardKey = obsMap
+            if state.legacyOwnerDeviceScope == toTrimmed {
+                state.lastObservedCardKey = mappedObs
+            }
+        }
+
+        if activeDeviceScope == fromTrimmed {
+            activeDeviceScope = toTrimmed
+        }
+        markStateMutated()
+        persist()
+        return true
+    }
+
+    /// Switches the active MiFi device scope for per-device slot bindings and totals.
+    /// When upgrading from pre-multi-device storage (`legacyOwnerDeviceScope == nil`), the first eligible legacy device
+    /// (`canClaimLegacySlots == true`, i.e. non-`MU3353`) claims the unnamespaced `slotToCardKey` bindings seamlessly.
+    /// On a fresh install containing only pure offline pre-configured `slot:*` records (zero sampled history),
+    /// even the first `MU3353` safely migrates those pre-configured records into its own device namespace.
+    public func setActiveDeviceScope(_ scope: String?, canClaimLegacySlots: Bool = true) {
+        let trimmed = scope?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextScope = (trimmed?.isEmpty == false) ? trimmed : nil
+        var persistedChanged = false
+
+        if let s = nextScope, state.legacyOwnerDeviceScope == nil {
+            if canClaimLegacySlots {
+                let hasLegacyState = !state.slotToCardKey.isEmpty
+                    || state.lastActiveSimRaw != nil
+                    || state.lastObservedCardKey != nil
+                    || state.records.keys.contains(where: { $0.hasPrefix("slot:") })
+                if hasLegacyState {
+                    state.legacyOwnerDeviceScope = s
+                    var slotMaps = state.deviceSlotToCardKey ?? [:]
+                    if slotMaps[s] == nil {
+                        slotMaps[s] = state.slotToCardKey
+                    }
+                    state.deviceSlotToCardKey = slotMaps
+
+                    if let lastSim = state.lastActiveSimRaw {
+                        var simMap = state.deviceLastActiveSimRaw ?? [:]
+                        if simMap[s] == nil {
+                            simMap[s] = lastSim
+                        }
+                        state.deviceLastActiveSimRaw = simMap
+                    }
+                    if let lastObs = state.lastObservedCardKey {
+                        var obsMap = state.deviceLastObservedCardKey ?? [:]
+                        if obsMap[s] == nil {
+                            obsMap[s] = lastObs
+                        }
+                        state.deviceLastObservedCardKey = obsMap
+                    }
+                    persistedChanged = true
+                }
+            } else if hasOnlyPureOfflinePreconfigState() {
+                let preconfigKeys = Array(state.records.keys)
+                for oldKey in preconfigKeys {
+                    guard var rec = state.records.removeValue(forKey: oldKey) else { continue }
+                    let newKey = "dev:\(s):\(oldKey)"
+                    rec.cardKey = newKey
+                    rec.lastDeviceScope = s
+                    state.records[newKey] = rec
+                }
+                persistedChanged = true
+            }
+        }
+
+        if reconcileCrossDevicePhysicalSlotBindings() {
+            persistedChanged = true
+        }
+
+        if activeDeviceScope != nextScope {
+            activeDeviceScope = nextScope
+            markStateMutated()
+        }
+        if persistedChanged {
+            markStateMutated()
+            persist()
+        }
+    }
+
+    /// Unbinds a physical SIM (`iccid:*`) from every other router's slot map when it is observed live on `keepingScope`,
+    /// because one physical SIM card cannot simultaneously sit inside two routers.
+    @discardableResult
+    private func unbindPhysicalCardFromOtherDevices(_ cardKey: String, keepingScope: String?) -> Bool {
+        guard cardKey.hasPrefix("iccid:") else { return false }
+        var changed = false
+
+        if var allDeviceSlots = state.deviceSlotToCardKey {
+            var anyDeviceMapChanged = false
+            for scope in Array(allDeviceSlots.keys) where scope != keepingScope {
+                guard var otherMap = allDeviceSlots[scope] else { continue }
+                let beforeCount = otherMap.count
+                otherMap = otherMap.filter { $0.value != cardKey }
+                if otherMap.count != beforeCount {
+                    allDeviceSlots[scope] = otherMap
+                    if state.legacyOwnerDeviceScope == scope {
+                        state.slotToCardKey = otherMap
+                    }
+                    anyDeviceMapChanged = true
+                    changed = true
+                }
+            }
+            if anyDeviceMapChanged {
+                state.deviceSlotToCardKey = allDeviceSlots
+            }
+        }
+
+        if let active = keepingScope, state.legacyOwnerDeviceScope != active {
+            let beforeLegacyCount = state.slotToCardKey.count
+            state.slotToCardKey = state.slotToCardKey.filter { $0.value != cardKey }
+            if state.slotToCardKey.count != beforeLegacyCount {
+                changed = true
+            }
+        }
+
+        return changed
+    }
+
+    /// Self-heals persisted stale cross-device slot bindings where a physical SIM (`iccid:*`)
+    /// is still listed in an older device's slot map even though `record.lastDeviceScope` proves
+    /// the card has already been moved to a different router.
+    @discardableResult
+    private func reconcileCrossDevicePhysicalSlotBindings() -> Bool {
+        var changed = false
+
+        if var allDeviceSlots = state.deviceSlotToCardKey {
+            var anyDeviceMapChanged = false
+            for scope in Array(allDeviceSlots.keys) {
+                guard var slotMap = allDeviceSlots[scope] else { continue }
+                let beforeCount = slotMap.count
+                slotMap = slotMap.filter { _, boundCardKey in
+                    guard boundCardKey.hasPrefix("iccid:"),
+                          let ownerScope = state.records[boundCardKey]?.lastDeviceScope,
+                          !ownerScope.isEmpty else {
+                        return true
+                    }
+                    return ownerScope == scope
+                }
+                if slotMap.count != beforeCount {
+                    allDeviceSlots[scope] = slotMap
+                    if state.legacyOwnerDeviceScope == scope {
+                        state.slotToCardKey = slotMap
+                    }
+                    anyDeviceMapChanged = true
+                    changed = true
+                }
+            }
+            if anyDeviceMapChanged {
+                state.deviceSlotToCardKey = allDeviceSlots
+            }
+        }
+
+        let legacyOwner = state.legacyOwnerDeviceScope
+        let beforeLegacyCount = state.slotToCardKey.count
+        state.slotToCardKey = state.slotToCardKey.filter { _, boundCardKey in
+            guard boundCardKey.hasPrefix("iccid:"),
+                  let ownerScope = state.records[boundCardKey]?.lastDeviceScope,
+                  !ownerScope.isEmpty else {
+                return true
+            }
+            return ownerScope == legacyOwner
+        }
+        if state.slotToCardKey.count != beforeLegacyCount {
+            changed = true
+        }
+
+        return changed
+    }
+
+    private var currentSlotToCardKey: [String: String] {
+        get {
+            guard let scope = activeDeviceScope else { return state.slotToCardKey }
+            return state.deviceSlotToCardKey?[scope] ?? [:]
+        }
+        set {
+            guard let scope = activeDeviceScope else {
+                state.slotToCardKey = newValue
+                return
+            }
+            var all = state.deviceSlotToCardKey ?? [:]
+            all[scope] = newValue
+            state.deviceSlotToCardKey = all
+            if state.legacyOwnerDeviceScope == scope {
+                state.slotToCardKey = newValue
+            }
+        }
+    }
+
+    private var currentLastActiveSimRaw: String? {
+        get {
+            guard let scope = activeDeviceScope else { return state.lastActiveSimRaw }
+            return state.deviceLastActiveSimRaw?[scope]
+        }
+        set {
+            guard let scope = activeDeviceScope else {
+                state.lastActiveSimRaw = newValue
+                return
+            }
+            var all = state.deviceLastActiveSimRaw ?? [:]
+            all[scope] = newValue
+            state.deviceLastActiveSimRaw = all
+            if state.legacyOwnerDeviceScope == scope {
+                state.lastActiveSimRaw = newValue
+            }
+        }
+    }
+
+    private var currentLastObservedCardKey: String? {
+        get {
+            guard let scope = activeDeviceScope else { return state.lastObservedCardKey }
+            return state.deviceLastObservedCardKey?[scope]
+        }
+        set {
+            guard let scope = activeDeviceScope else {
+                state.lastObservedCardKey = newValue
+                return
+            }
+            var all = state.deviceLastObservedCardKey ?? [:]
+            all[scope] = newValue
+            state.deviceLastObservedCardKey = all
+            if state.legacyOwnerDeviceScope == scope {
+                state.lastObservedCardKey = newValue
+            }
         }
     }
 
@@ -353,15 +716,44 @@ public final class TrafficLedgerStore {
         }
     }
 
+    private func effectiveFallbackSlotKey(for sim: SimCardOption, scheme: SimSlotScheme) -> String {
+        let base = Self.fallbackSlotKey(for: sim, scheme: scheme)
+        guard let scope = activeDeviceScope else { return base }
+        if state.legacyOwnerDeviceScope == scope {
+            return base
+        }
+        return "dev:\(scope):\(base)"
+    }
+
+    private func effectiveCanonicalCardKey(
+        sim: SimCardOption,
+        iccid: String,
+        scheme: SimSlotScheme
+    ) -> String? {
+        if sim.isBuiltInESIM(for: scheme) {
+            return effectiveFallbackSlotKey(for: sim, scheme: scheme)
+        }
+        let trimmed = iccid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count >= 10 {
+            return "iccid:\(ZteCrypto.shortCardHash(trimmed))"
+        }
+        switch scheme {
+        case .f50ProDualPhysicalAndEsim, .v50SinglePhysicalAndEsim:
+            return nil
+        case .dualSlot01, .singlePhysical:
+            return effectiveFallbackSlotKey(for: sim, scheme: scheme)
+        }
+    }
+
     private func storageKeyForOption(_ option: SimCardOption, scheme: SimSlotScheme = .f50ProDualPhysicalAndEsim) -> String {
         if option.isBuiltInESIM(for: scheme) {
-            return Self.fallbackSlotKey(for: option, scheme: scheme)
+            return effectiveFallbackSlotKey(for: option, scheme: scheme)
         }
         let bindingKey = Self.slotBindingKey(for: option, scheme: scheme)
-        if let bound = state.slotToCardKey[bindingKey] {
+        if let bound = currentSlotToCardKey[bindingKey] {
             return bound
         }
-        return Self.fallbackSlotKey(for: option, scheme: scheme)
+        return effectiveFallbackSlotKey(for: option, scheme: scheme)
     }
 
     private func defaultSimOption(for scheme: SimSlotScheme) -> SimCardOption {
@@ -576,16 +968,16 @@ public final class TrafficLedgerStore {
               let sim = sim,
               let rx = rxBytes,
               let tx = txBytes,
-              let cardKey = Self.canonicalCardKey(sim: sim, iccid: iccid, scheme: scheme) else {
+              let cardKey = effectiveCanonicalCardKey(sim: sim, iccid: iccid, scheme: scheme) else {
             return
         }
 
         let current = rx &+ tx
         let todayStart = dayStart(for: now)
         let curMonthStart = monthStart(for: now)
-        let isFirstEverCard = (state.lastObservedCardKey == nil)
-        let previousCardKey = state.lastObservedCardKey
-        let fallbackSlotKey = Self.fallbackSlotKey(for: sim, scheme: scheme)
+        let isFirstEverCard = (currentLastObservedCardKey == nil)
+        let previousCardKey = currentLastObservedCardKey
+        let fallbackSlotKey = effectiveFallbackSlotKey(for: sim, scheme: scheme)
         var migratedFromLiveFallbackSlot = false
 
         // Migrate or merge any offline pre-configured quota/calibration (or live pre-ICCID slot record) once real ICCID arrives
@@ -619,7 +1011,14 @@ public final class TrafficLedgerStore {
                 }
                 existing.hasPendingQuotaEdit = nil
                 existing.hasPendingUsageEdit = nil
-                if previousCardKey == fallbackSlotKey && preconfig.hasPendingUsageEdit != true && !existing.needsReanchor {
+                let existingFromDifferentDevice: Bool = {
+                    guard let curScope = activeDeviceScope else { return false }
+                    if let prevScope = existing.lastDeviceScope {
+                        return prevScope != curScope
+                    }
+                    return state.legacyOwnerDeviceScope != curScope
+                }()
+                if !existingFromDifferentDevice && previousCardKey == fallbackSlotKey && preconfig.hasPendingUsageEdit != true && !existing.needsReanchor {
                     migratedFromLiveFallbackSlot = true
                     // Preserve any confirmed net delta (e.g. reboot or cross-midnight usage) accumulated while ICCID was temporarily absent
                     if let preSampleAt = preconfig.lastSampleAt {
@@ -709,9 +1108,10 @@ public final class TrafficLedgerStore {
             }
         }
 
-        // If a physical SIM was moved from one physical tray to the other within the same slot scheme namespace, unbind the old tray slot first
+        // If a physical SIM was moved from one physical tray to the other within the same device & slot scheme namespace, unbind the old tray slot first
         let bindingKey = Self.slotBindingKey(for: sim, scheme: scheme)
-        for (slotKey, boundKey) in state.slotToCardKey where boundKey == cardKey && slotKey != bindingKey {
+        var slotMap = currentSlotToCardKey
+        for (slotKey, boundKey) in slotMap where boundKey == cardKey && slotKey != bindingKey {
             let sameNamespace: Bool = {
                 switch scheme {
                 case .f50ProDualPhysicalAndEsim, .v50SinglePhysicalAndEsim:
@@ -723,16 +1123,22 @@ public final class TrafficLedgerStore {
                 }
             }()
             if sameNamespace {
-                state.slotToCardKey.removeValue(forKey: slotKey)
+                slotMap.removeValue(forKey: slotKey)
                 structuralChange = true
             }
         }
-        if state.slotToCardKey[bindingKey] != cardKey {
-            state.slotToCardKey[bindingKey] = cardKey
+        if slotMap[bindingKey] != cardKey {
+            slotMap[bindingKey] = cardKey
             structuralChange = true
         }
-        if state.lastActiveSimRaw != sim.rawValue {
-            state.lastActiveSimRaw = sim.rawValue
+        if structuralChange {
+            currentSlotToCardKey = slotMap
+        }
+        if unbindPhysicalCardFromOtherDevices(cardKey, keepingScope: activeDeviceScope) {
+            structuralChange = true
+        }
+        if currentLastActiveSimRaw != sim.rawValue {
+            currentLastActiveSimRaw = sim.rawValue
             structuralChange = true
         }
 
@@ -757,23 +1163,33 @@ public final class TrafficLedgerStore {
                 resetDay: 1,
                 storedCycleStart: cycleStart,
                 pendingDropCount: 0,
-                needsReanchor: false
+                needsReanchor: false,
+                lastDeviceScope: activeDeviceScope
             )
             state.records[cardKey] = created
-            state.lastObservedCardKey = cardKey
+            currentLastObservedCardKey = cardKey
             markStateMutated()
             persist(now: now)
             return
         }
 
         let recordBefore = record
+        let movedAcrossDevices: Bool = {
+            guard let curScope = activeDeviceScope else { return false }
+            if let prevScope = record.lastDeviceScope {
+                return prevScope != curScope
+            }
+            return state.legacyOwnerDeviceScope != curScope
+        }()
         record.simOptionRaw = sim.rawValue
+        record.lastDeviceScope = activeDeviceScope
         let prevSampleAt = record.lastSampleAt
         let curCycleStart = billingCycleStart(for: now, resetDay: record.resetDay)
 
         // Built-in eSIM pre-configured with quota (without usage calibration) before first-ever connection
         // imports the initial device counter consistently with physical SIMs.
         let hadFirstConnectQuotaOnly = isFirstEverCard
+            && !movedAcrossDevices
             && record.hasPendingQuotaEdit == true
             && record.hasPendingUsageEdit != true
 
@@ -789,8 +1205,8 @@ public final class TrafficLedgerStore {
         record.hasPendingQuotaEdit = nil
         record.hasPendingUsageEdit = nil
 
-        // Card switch (manual or `dual_sim_smart_switch`) or offline calibration re-anchor: anchor only (`delta = 0`)
-        if (previousCardKey != cardKey && !migratedFromLiveFallbackSlot) || record.needsReanchor {
+        // Card switch (manual or `dual_sim_smart_switch`), cross-router SIM move, or offline calibration re-anchor: anchor only (`delta = 0`)
+        if movedAcrossDevices || (previousCardKey != cardKey && !migratedFromLiveFallbackSlot) || record.needsReanchor {
             record.lastRawBytes = current
             record.lastRawTime = monthlyTimeSeconds
             record.lastSampleAt = now
@@ -800,7 +1216,7 @@ public final class TrafficLedgerStore {
             record.pendingDropTime = nil
             record.needsReanchor = false
             state.records[cardKey] = record
-            state.lastObservedCardKey = cardKey
+            currentLastObservedCardKey = cardKey
             markStateMutated()
             persist(now: now)
             return
@@ -966,8 +1382,9 @@ public final class TrafficLedgerStore {
         }
 
         let meaningfulChange = structuralChange
-            || state.lastObservedCardKey != cardKey
+            || currentLastObservedCardKey != cardKey
             || record.simOptionRaw != recordBefore.simOptionRaw
+            || record.lastDeviceScope != recordBefore.lastDeviceScope
             || record.usedBytes != recordBefore.usedBytes
             || record.monthlyUsedBytes != recordBefore.monthlyUsedBytes
             || record.dailyUsedBytes != recordBefore.dailyUsedBytes
@@ -985,7 +1402,7 @@ public final class TrafficLedgerStore {
             || record.lastGapAt != recordBefore.lastGapAt
 
         state.records[cardKey] = record
-        state.lastObservedCardKey = cardKey
+        currentLastObservedCardKey = cardKey
         if meaningfulChange {
             markStateMutated()
             persist(now: now)
@@ -1004,7 +1421,7 @@ public final class TrafficLedgerStore {
     // MARK: - Queries & Local Mutations
 
     public var recordedLastActiveSim: SimCardOption? {
-        guard let raw = state.lastActiveSimRaw else { return nil }
+        guard let raw = currentLastActiveSimRaw else { return nil }
         return SimCardOption(rawValue: raw)
     }
 
@@ -1068,7 +1485,7 @@ public final class TrafficLedgerStore {
         let clampedDay = min(28, max(1, resetDay))
         let cleanQuota = Self.sanitizeGB(quotaGB)
         let key = storageKeyForOption(card, scheme: scheme)
-        let fallbackKey = Self.fallbackSlotKey(for: card, scheme: scheme)
+        let fallbackKey = effectiveFallbackSlotKey(for: card, scheme: scheme)
         let newCycle = billingCycleStart(for: now, resetDay: clampedDay)
         let newCycleKey = cycleKey(for: now, resetDay: clampedDay)
         let todayStart = dayStart(for: now)
@@ -1093,7 +1510,7 @@ public final class TrafficLedgerStore {
             // Preserve `usedBytes`, `monthlyUsedBytes`, and `dailyUsedBytes` on mid-month `resetDay` edit
             rec.storedCycleStart = newCycle
             rec.storedCycleKey = newCycleKey
-            if (key == fallbackKey && !card.isBuiltInESIM(for: scheme)) || (state.lastObservedCardKey == nil && rec.lastSampleAt == nil) {
+            if (key == fallbackKey && !card.isBuiltInESIM(for: scheme)) || (currentLastObservedCardKey == nil && rec.lastSampleAt == nil) {
                 rec.hasPendingQuotaEdit = true
             }
             state.records[key] = rec
@@ -1115,7 +1532,8 @@ public final class TrafficLedgerStore {
                 storedCycleStart: newCycle,
                 pendingDropCount: 0,
                 needsReanchor: true,
-                hasPendingQuotaEdit: true
+                hasPendingQuotaEdit: true,
+                lastDeviceScope: activeDeviceScope
             )
         }
         markStateMutated()
@@ -1159,7 +1577,7 @@ public final class TrafficLedgerStore {
         let clampedUsed = Self.sanitizeGB(usedGB)
         let targetBytes = UInt64(clampedUsed * SimTrafficSummary.bytesPerGiB)
         let key = storageKeyForOption(card, scheme: scheme)
-        let fallbackKey = Self.fallbackSlotKey(for: card, scheme: scheme)
+        let fallbackKey = effectiveFallbackSlotKey(for: card, scheme: scheme)
         let hasLiveAnchor = isCurrentlyActiveCard && currentOnlineRawBytes != nil
         let todayStart = dayStart(for: now)
 
@@ -1176,6 +1594,7 @@ public final class TrafficLedgerStore {
             if let raw = currentOnlineRawBytes, isCurrentlyActiveCard {
                 rec.lastRawBytes = raw
                 rec.lastSampleAt = now
+                rec.lastDeviceScope = activeDeviceScope
                 rec.needsReanchor = false
                 rec.hasPendingQuotaEdit = nil
                 rec.hasPendingUsageEdit = nil
@@ -1184,7 +1603,7 @@ public final class TrafficLedgerStore {
                 rec.needsReanchor = true
                 if !card.isBuiltInESIM(for: scheme) && key == fallbackKey {
                     rec.hasPendingUsageEdit = true
-                } else if state.lastObservedCardKey == nil {
+                } else if currentLastObservedCardKey == nil {
                     rec.hasPendingUsageEdit = true
                 }
             }
@@ -1211,7 +1630,8 @@ public final class TrafficLedgerStore {
                 storedCycleStart: cycleStart,
                 pendingDropCount: 0,
                 needsReanchor: !hasLiveAnchor,
-                hasPendingUsageEdit: !hasLiveAnchor ? true : nil
+                hasPendingUsageEdit: !hasLiveAnchor ? true : nil,
+                lastDeviceScope: activeDeviceScope
             )
         }
         markStateMutated()
@@ -1227,7 +1647,7 @@ public final class TrafficLedgerStore {
         now: Date = Date()
     ) {
         let key = storageKeyForOption(card, scheme: scheme)
-        let fallbackKey = Self.fallbackSlotKey(for: card, scheme: scheme)
+        let fallbackKey = effectiveFallbackSlotKey(for: card, scheme: scheme)
         let hasLiveAnchor = isCurrentlyActiveCard && currentOnlineRawBytes != nil
         let todayStart = dayStart(for: now)
 
@@ -1246,6 +1666,7 @@ public final class TrafficLedgerStore {
             if let raw = currentOnlineRawBytes, isCurrentlyActiveCard {
                 rec.lastRawBytes = raw
                 rec.lastSampleAt = now
+                rec.lastDeviceScope = activeDeviceScope
                 rec.needsReanchor = false
                 rec.hasPendingQuotaEdit = nil
                 rec.hasPendingUsageEdit = nil
@@ -1254,7 +1675,7 @@ public final class TrafficLedgerStore {
                 rec.needsReanchor = true
                 if !card.isBuiltInESIM(for: scheme) && key == fallbackKey {
                     rec.hasPendingUsageEdit = true
-                } else if state.lastObservedCardKey == nil {
+                } else if currentLastObservedCardKey == nil {
                     rec.hasPendingUsageEdit = true
                 }
             }
@@ -1281,7 +1702,8 @@ public final class TrafficLedgerStore {
                 storedCycleStart: cycleStart,
                 pendingDropCount: 0,
                 needsReanchor: !hasLiveAnchor,
-                hasPendingUsageEdit: !hasLiveAnchor ? true : nil
+                hasPendingUsageEdit: !hasLiveAnchor ? true : nil,
+                lastDeviceScope: activeDeviceScope
             )
         }
         markStateMutated()

@@ -11,6 +11,13 @@ public protocol CredentialStoring: Sendable {
     func readPassword(for gatewayIP: String) -> String?
     func savePassword(_ password: String, for gatewayIP: String) throws
     func deletePassword(for gatewayIP: String)
+    func wasReadDenied(for gatewayIP: String) -> Bool
+    func resetAccessDenial(for gatewayIP: String)
+}
+
+public extension CredentialStoring {
+    func wasReadDenied(for gatewayIP: String) -> Bool { false }
+    func resetAccessDenial(for gatewayIP: String) {}
 }
 
 /// Classic macOS file-based Keychain store (`SecItem*` WITHOUT `kSecUseDataProtectionKeychain`,
@@ -32,6 +39,7 @@ public final class ClassicKeychainStore: CredentialStoring, @unchecked Sendable 
     private let lock = NSLock()
     private var memoryCache: [String: String] = [:]
     private var existenceCache: [String: Bool] = [:]
+    private var deniedReadByIP: Set<String> = []
 
     public init(serviceName: String = "com.mifibar.router") {
         self.serviceName = serviceName
@@ -41,6 +49,23 @@ public final class ClassicKeychainStore: CredentialStoring, @unchecked Sendable 
     public func invalidateExistenceCache() {
         lock.lock()
         existenceCache.removeAll()
+        lock.unlock()
+    }
+
+    public func wasReadDenied(for gatewayIP: String) -> Bool {
+        let ip = gatewayIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ip.isEmpty else { return false }
+        lock.lock()
+        let denied = deniedReadByIP.contains(ip)
+        lock.unlock()
+        return denied
+    }
+
+    public func resetAccessDenial(for gatewayIP: String) {
+        let ip = gatewayIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ip.isEmpty else { return }
+        lock.lock()
+        deniedReadByIP.remove(ip)
         lock.unlock()
     }
 
@@ -94,6 +119,14 @@ public final class ClassicKeychainStore: CredentialStoring, @unchecked Sendable 
             lock.unlock()
             return cached
         }
+        if existenceCache[ip] == false {
+            lock.unlock()
+            return nil
+        }
+        if deniedReadByIP.contains(ip) {
+            lock.unlock()
+            return nil
+        }
         lock.unlock()
 
         var query = baseQuery(for: ip)
@@ -105,6 +138,13 @@ public final class ClassicKeychainStore: CredentialStoring, @unchecked Sendable 
         if status == errSecItemNotFound {
             lock.lock()
             existenceCache[ip] = false
+            deniedReadByIP.remove(ip)
+            lock.unlock()
+            return nil
+        }
+        if status == errSecAuthFailed || status == errSecUserCanceled || status == errSecInteractionNotAllowed {
+            lock.lock()
+            deniedReadByIP.insert(ip)
             lock.unlock()
             return nil
         }
@@ -118,6 +158,7 @@ public final class ClassicKeychainStore: CredentialStoring, @unchecked Sendable 
         lock.lock()
         memoryCache[ip] = password
         existenceCache[ip] = true
+        deniedReadByIP.remove(ip)
         lock.unlock()
         return password
     }
@@ -146,6 +187,7 @@ public final class ClassicKeychainStore: CredentialStoring, @unchecked Sendable 
         lock.lock()
         memoryCache[ip] = password
         existenceCache[ip] = !password.isEmpty
+        deniedReadByIP.remove(ip)
         lock.unlock()
     }
 
@@ -156,6 +198,7 @@ public final class ClassicKeychainStore: CredentialStoring, @unchecked Sendable 
         lock.lock()
         memoryCache.removeValue(forKey: ip)
         existenceCache[ip] = false
+        deniedReadByIP.remove(ip)
         lock.unlock()
     }
 }
@@ -362,6 +405,157 @@ public enum LocalNetworkInspector {
         }
         return false
     }
+
+    private static func preferredInterfaceIndices(forGatewayIP gatewayIP: String, targetU32: UInt32) -> Set<UInt16> {
+        var indices = Set<UInt16>()
+        if let store = SCDynamicStoreCreate(nil, "com.mifibar.arpif" as CFString, nil, nil),
+           let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/[^/]+/IPv4" as CFString) as? [String] {
+            for key in keys.sorted() {
+                guard let dict = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any],
+                      let router = (dict["Router"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      router == gatewayIP,
+                      let ifName = (dict["InterfaceName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !ifName.isEmpty,
+                      isPhysicalOrUsbLanInterface(ifName) else {
+                    continue
+                }
+                let idx = if_nametoindex(ifName)
+                if idx > 0 && idx <= UInt32(UInt16.max) {
+                    indices.insert(UInt16(idx))
+                }
+            }
+        }
+        if !indices.isEmpty {
+            return indices
+        }
+
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else {
+            return indices
+        }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+            guard let namePtr = current.pointee.ifa_name else { continue }
+            let name = String(cString: namePtr)
+            guard isPhysicalOrUsbLanInterface(name),
+                  let addr = current.pointee.ifa_addr,
+                  let mask = current.pointee.ifa_netmask,
+                  addr.pointee.sa_family == UInt8(AF_INET),
+                  mask.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let ipU32 = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
+            }
+            let maskU32 = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
+            }
+            if (ipU32 & 0xFFFF_0000) == 0xA9FE_0000 || maskU32 < 0xFF00_0000 {
+                continue
+            }
+            if (ipU32 & maskU32) == (targetU32 & maskU32) {
+                let idx = if_nametoindex(name)
+                if idx > 0 && idx <= UInt32(UInt16.max) {
+                    indices.insert(UInt16(idx))
+                }
+            }
+        }
+        return indices
+    }
+
+    /// Zero-packet BSD kernel ARP cache lookup (`sysctl` `NET_RT_FLAGS` / `RTF_LLINFO`) for `gatewayIP`.
+    /// Returns normalized lowercase hardware MAC (`"5c:ff:a9:73:05:15"`) to distinguish multiple physical MiFi units sharing `192.168.0.1`.
+    public static func gatewayHardwareMac(forIPv4 gatewayIP: String) -> String? {
+        let trimmedIP = gatewayIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard GatewayIPValidator.isValidRFC1918(trimmedIP) else { return nil }
+        var targetAddr = in_addr()
+        guard trimmedIP.withCString({ inet_pton(AF_INET, $0, &targetAddr) }) == 1 else {
+            return nil
+        }
+        let targetBytes: [UInt8] = withUnsafeBytes(of: targetAddr.s_addr) { Array($0) }
+        guard targetBytes.count == 4 else { return nil }
+        let targetU32 = UInt32(bigEndian: targetAddr.s_addr)
+        let preferredIfIndices = preferredInterfaceIndices(forGatewayIP: trimmedIP, targetU32: targetU32)
+
+        // CTL_NET (4), PF_ROUTE (17), 0, AF_INET (2), NET_RT_FLAGS (2), RTF_LLINFO (0x400)
+        var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, AF_INET, 2, 0x400]
+        var needed: Int = 0
+        guard sysctl(&mib, 6, nil, &needed, nil, 0) == 0, needed > 0, needed <= 4_194_304 else {
+            return nil
+        }
+        var buf = [UInt8](repeating: 0, count: needed + 256)
+        var actual = buf.count
+        guard sysctl(&mib, 6, &buf, &actual, nil, 0) == 0, actual > 0 else {
+            return nil
+        }
+
+        // `struct rt_msghdr` is 92 bytes on Darwin (arm64 & x86_64):
+        // rtm_msglen @ 0 (u_short), rtm_index @ 4 (u_short), rtm_addrs @ 12 (int; RTA_DST=0x1, RTA_GATEWAY=0x2)
+        let rtmHeaderLen = 92
+        let rtaDstAndGatewayMask = 0x3
+        var offset = 0
+        var fallbackMac: String?
+        while offset + rtmHeaderLen <= actual {
+            let msglen = Int(buf[offset]) | (Int(buf[offset + 1]) << 8)
+            if msglen < rtmHeaderLen || offset + msglen > actual {
+                break
+            }
+            let entryEnd = offset + msglen
+            let rtmIndex = UInt16(buf[offset + 4]) | (UInt16(buf[offset + 5]) << 8)
+            let rtmAddrs = Int(buf[offset + 12])
+                | (Int(buf[offset + 13]) << 8)
+                | (Int(buf[offset + 14]) << 16)
+                | (Int(buf[offset + 15]) << 24)
+            let saOffset = offset + rtmHeaderLen
+            if (rtmAddrs & rtaDstAndGatewayMask) == rtaDstAndGatewayMask,
+               saOffset + 8 <= entryEnd {
+                let sinLen = Int(buf[saOffset])
+                let sinFamily = Int32(buf[saOffset + 1])
+                if sinFamily == AF_INET,
+                   sinLen >= 8,
+                   saOffset + sinLen <= entryEnd,
+                   buf[saOffset + 4] == targetBytes[0],
+                   buf[saOffset + 5] == targetBytes[1],
+                   buf[saOffset + 6] == targetBytes[2],
+                   buf[saOffset + 7] == targetBytes[3] {
+                    let alignedSinLen = (sinLen + 3) & ~3
+                    let sdlOffset = saOffset + alignedSinLen
+                    if sdlOffset + 8 <= entryEnd {
+                        let sdlLen = Int(buf[sdlOffset])
+                        let sdlFamily = Int32(buf[sdlOffset + 1])
+                        let sdlIndex = UInt16(buf[sdlOffset + 2]) | (UInt16(buf[sdlOffset + 3]) << 8)
+                        let nlen = Int(buf[sdlOffset + 5])
+                        let alen = Int(buf[sdlOffset + 6])
+                        let macStart = sdlOffset + 8 + nlen
+                        if sdlFamily == AF_LINK,
+                           alen == 6,
+                           sdlLen >= 8 + nlen + 6,
+                           sdlOffset + sdlLen <= entryEnd,
+                           macStart + 6 <= entryEnd {
+                            let macBytes = Array(buf[macStart..<(macStart + 6)])
+                            if macBytes.contains(where: { $0 != 0 }) && !macBytes.allSatisfy({ $0 == 0xFF }) {
+                                let rawMac = macBytes.map { String(format: "%02x", $0) }.joined(separator: ":")
+                                if let norm = MacAddressHelper.normalize(rawMac) {
+                                    let entryIfIndex = (rtmIndex != 0) ? rtmIndex : sdlIndex
+                                    if !preferredIfIndices.isEmpty && preferredIfIndices.contains(entryIfIndex) {
+                                        return norm.wireLower
+                                    }
+                                    if fallbackMac == nil {
+                                        fallbackMac = norm.wireLower
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            offset += msglen
+        }
+        return fallbackMac
+    }
 }
 
 // MARK: - Zero-Packet SCDynamicStore + Sleep/Wake Monitor
@@ -387,13 +581,16 @@ public final class GatewayRouteMonitor {
     public var onSleepOrWake: (@Sendable () -> Void)?
     private let routerIPsOverride: (@Sendable () -> [String])?
     private let reachableOverride: (@Sendable (String) -> Bool)?
+    private let gatewayMacOverride: (@Sendable (String) -> String?)?
 
     public init(
         routerIPsOverride: (@Sendable () -> [String])? = nil,
-        reachableOverride: (@Sendable (String) -> Bool)? = nil
+        reachableOverride: (@Sendable (String) -> Bool)? = nil,
+        gatewayMacOverride: (@Sendable (String) -> String?)? = nil
     ) {
         self.routerIPsOverride = routerIPsOverride
         self.reachableOverride = reachableOverride
+        self.gatewayMacOverride = gatewayMacOverride
     }
 
     private func withQueryStore<T>(_ body: (SCDynamicStore?) -> T) -> T {
@@ -512,6 +709,16 @@ public final class GatewayRouteMonitor {
         return withQueryStore { store in
             LocalNetworkInspector.activeRouterIPs(dynamicStore: store)
         }
+    }
+
+    public func lookupGatewayMac(gatewayIP: String) -> String? {
+        if let gatewayMacOverride {
+            return gatewayMacOverride(gatewayIP)
+        }
+        if routerIPsOverride != nil || reachableOverride != nil {
+            return nil
+        }
+        return LocalNetworkInspector.gatewayHardwareMac(forIPv4: gatewayIP)
     }
 
     deinit {

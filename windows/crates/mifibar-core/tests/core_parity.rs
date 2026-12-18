@@ -8740,6 +8740,9 @@ async fn t53_mu3353_hardening_unknown_slot_sms_post_login_cr_version_alt_station
                     "CR_CNMU3353V1.0.0B12",
                     "RD_3353",
                 );
+                if body.contains("goformId=web_http_enstr_set") {
+                    return Ok(RouterHttpResponse::ok_json(r#"{"result":"success"}"#));
+                }
                 if body.contains("goformId=SEND_SMS") {
                     self.state.lock().unwrap().last_send_sms_body = Some(body.clone());
                     let ok = body.contains(&format!("AD={expected_ad}"));
@@ -8749,7 +8752,7 @@ async fn t53_mu3353_hardening_unknown_slot_sms_post_login_cr_version_alt_station
                         body: if ok { br#"{"result":"success"}"#.to_vec() } else { br#"{"result":"failure"}"#.to_vec() },
                     });
                 }
-                if body.contains("goformId=SET_SIM_SLOT") {
+                if body.contains("goformId=SIM_SWITCH_SIMCARD") {
                     self.state.lock().unwrap().last_switch_body = Some(body.clone());
                     let ok = body.contains(&format!("AD={expected_ad}"));
                     return Ok(RouterHttpResponse {
@@ -8764,6 +8767,8 @@ async fn t53_mu3353_hardening_unknown_slot_sms_post_login_cr_version_alt_station
                 r#"{"LD":"LD_3353"}"#.to_string()
             } else if q.contains("cmd=RD") {
                 r#"{"RD":"RD_3353"}"#.to_string()
+            } else if q.contains("cmd=web_crt_get") {
+                r#"{"result":"-----BEGIN PUBLIC KEY-----MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5wN4S1ZfVk23jmmJ4GMk52cz45UEV3Sd7J7vZkEkTCn4xAwsOMppFyigma8rtM3OvEGQ8ENAFaGPme3oAH2e5tr2zluC5KFicXndXX9bxZCLbuoJJrKM/HvIjP28Aye1G9g/olUT7h9yCIg7pLGRHxFlFa1PEMUp3D1Rh2Aj7ccTY7CvpeOvyqfaTx712IumezY8xdLFPayJvnW6v89xa241PnJE3V2tRcv4IBR97SpxDHEUI8P7KyNmYh8a0tloPdr+2LFK8dOQ3Icg3smLX5RQe5HqYyU7SeW8VYpVgee/aZrsNTRQHVlnrhS8WkVpxvRZ+4419vOBceWrMts1AwIDAQAB-----END PUBLIC KEY-----","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12"}"#.to_string()
             } else if q == "isTest=false&cmd=wa_inner_version,cr_version&multi_data=1" {
                 self.state.lock().unwrap().post_login_ver_fetches += 1;
                 let cr = if is_authed { "CR_CNMU3353V1.0.0B12" } else { "" };
@@ -8774,10 +8779,10 @@ async fn t53_mu3353_hardening_unknown_slot_sms_post_login_cr_version_alt_station
                 format!(r#"{{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"{cr}","loginfo":"{log}","login_lock_time":"0","psw_fail_num_str":"5"}}"#)
             } else if q.contains("sms_cmd_status_info") {
                 r#"{"sms_cmd_status_result":"3"}"#.to_string()
-            } else if q.contains("switch_sim_result") {
-                r#"{"switch_sim_result":"0"}"#.to_string()
-            } else if q.contains("cmd=mc_modem_main_state,sim_slot,modem_main_state") {
-                r#"{"mc_modem_main_state":"modem_init_complete","sim_slot":"11"}"#.to_string()
+            } else if q.contains("cmd=is_sim_switching") {
+                r#"{"is_sim_switching":"0"}"#.to_string()
+            } else if q.contains("cmd=mc_modem_main_state,simcard_active_slot_temp_web,modem_main_state") {
+                r#"{"mc_modem_main_state":"modem_init_complete","simcard_active_slot_temp_web":"0"}"#.to_string()
             } else {
                 let should_expose = is_authed && self.state.lock().unwrap().unlock_on_auth;
                 if q.contains("device_market_name") {
@@ -8846,23 +8851,33 @@ async fn t53_mu3353_hardening_unknown_slot_sms_post_login_cr_version_alt_station
     let creds = Arc::new(InMemoryCredentialStore::new());
     let client = RouterClient::new(transport.clone(), creds.clone(), 1_000_000);
 
-    // 3a. No saved password -> 0 LOGINs
+    // 3a. No saved password -> 0 LOGINs + inline prompt in `read_auth_error_message`
     let no_pwd = client.fetch_overview("192.168.0.1", true).await.unwrap();
     assert_eq!(st.lock().unwrap().login_count, 0);
     assert_eq!(no_pwd.snapshot.rsrp, Some(-94.0));
     assert_eq!(no_pwd.snapshot.active_sim, None);
     assert_eq!(no_pwd.rx_bytes, None);
+    assert!(
+        no_pwd
+            .snapshot
+            .read_auth_error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("填写后台管理密码"))
+    );
 
-    // 3b. Saved password + background sampling (`allow_session_auth = false`) -> 0 LOGINs
-    creds.save_password("admin123", "192.168.0.1").unwrap();
+    // 3b. Saved password + background sampling (`allow_session_auth = false`) -> 0 LOGINs & no inline error
+    let saved_3353_tok = mock_input("3353_saved");
+    creds.save_password(&saved_3353_tok, "192.168.0.1").unwrap();
     let bg = client.fetch_overview("192.168.0.1", false).await.unwrap();
     assert_eq!(st.lock().unwrap().login_count, 0);
     assert_eq!(bg.snapshot.active_sim, None);
+    assert!(bg.snapshot.read_auth_error_message.is_none());
 
     // 3c. Open popover (`allow_session_auth = true`) unlocks via 1 LOGIN + post-auth cr_version & probe
     let unlocked = client.fetch_overview("192.168.0.1", true).await.unwrap();
     assert_eq!(st.lock().unwrap().login_count, 1);
     assert_eq!(st.lock().unwrap().post_login_ver_fetches, 1);
+    assert!(unlocked.snapshot.read_auth_error_message.is_none());
     assert_eq!(unlocked.snapshot.active_sim, Some(SimCardOption::Sim1));
     assert_eq!(unlocked.rx_bytes, Some(500_000));
     assert_eq!(unlocked.tx_bytes, Some(200_000));
@@ -8941,8 +8956,8 @@ async fn t53_mu3353_hardening_unknown_slot_sms_post_login_cr_version_alt_station
         .await
         .unwrap();
     let sw_body = st.lock().unwrap().last_switch_body.clone().unwrap_or_default();
-    assert!(sw_body.contains("goformId=SET_SIM_SLOT"));
-    assert!(sw_body.contains("sim_slot=11"));
+    assert!(sw_body.contains("goformId=SIM_SWITCH_SIMCARD"));
+    assert!(sw_body.contains("card_index=0"));
 
     // 3f. Post-LOGIN still empty -> latch after 1 single LOGIN even across `clear_read_auth_latch`
     client.reset_session();
@@ -9121,6 +9136,7 @@ async fn t54_mu3353_red_team_edge_cases_lockout_latch_concurrent_cookie_race_and
     struct EdgeMu3353State {
         login_result_code: String,
         lock_time_seconds: String,
+        rem_attempts: String,
         fail_post_ver_fetch: bool,
         unlock_on_auth: bool,
         pause_next_warm_overview_until_login: bool,
@@ -9177,6 +9193,9 @@ async fn t54_mu3353_red_team_edge_cases_lockout_latch_concurrent_cookie_race_and
                         body: format!(r#"{{"result":"{code}"}}"#).into_bytes(),
                     });
                 }
+                if body.contains("goformId=web_http_enstr_set") {
+                    return Ok(RouterHttpResponse::ok_json(r#"{"result":"success"}"#));
+                }
                 if body.contains("goformId=SEND_SMS") {
                     let (has_valid_cookie, fail_ver) = {
                         let st = self.state.lock().unwrap();
@@ -9218,6 +9237,13 @@ async fn t54_mu3353_red_team_edge_cases_lockout_latch_concurrent_cookie_race_and
                     r#"{"RD":""}"#
                 }));
             }
+            if q.contains("cmd=web_crt_get") {
+                let fail_ver = self.state.lock().unwrap().fail_post_ver_fetch;
+                let cr = if fail_ver { "" } else { "CR_CNMU3353V1.0.0B12" };
+                return Ok(RouterHttpResponse::ok_json(format!(
+                    r#"{{"result":"-----BEGIN PUBLIC KEY-----MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5wN4S1ZfVk23jmmJ4GMk52cz45UEV3Sd7J7vZkEkTCn4xAwsOMppFyigma8rtM3OvEGQ8ENAFaGPme3oAH2e5tr2zluC5KFicXndXX9bxZCLbuoJJrKM/HvIjP28Aye1G9g/olUT7h9yCIg7pLGRHxFlFa1PEMUp3D1Rh2Aj7ccTY7CvpeOvyqfaTx712IumezY8xdLFPayJvnW6v89xa241PnJE3V2tRcv4IBR97SpxDHEUI8P7KyNmYh8a0tloPdr+2LFK8dOQ3Icg3smLX5RQe5HqYyU7SeW8VYpVgee/aZrsNTRQHVlnrhS8WkVpxvRZ+4419vOBceWrMts1AwIDAQAB-----END PUBLIC KEY-----","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"{cr}"}}"#
+                )));
+            }
             if q == "isTest=false&cmd=wa_inner_version,cr_version&multi_data=1" {
                 let fail_ver = self.state.lock().unwrap().fail_post_ver_fetch;
                 if fail_ver {
@@ -9235,19 +9261,19 @@ async fn t54_mu3353_red_team_edge_cases_lockout_latch_concurrent_cookie_race_and
                 ));
             }
             if q.contains("loginfo") {
-                let (lt, is_authed) = {
+                let (lt, rem, is_authed) = {
                     let mut st = self.state.lock().unwrap();
                     st.loginfo_count += 1;
                     let authed = st
                         .active_zsidn
                         .as_deref()
                         .is_some_and(|tok| cookie.contains(&format!("zsidn={tok}")));
-                    (st.lock_time_seconds.clone(), authed)
+                    (st.lock_time_seconds.clone(), st.rem_attempts.clone(), authed)
                 };
                 let cr = if is_authed { "CR_CNMU3353V1.0.0B12" } else { "" };
                 let log = if is_authed { "ok" } else { "no" };
                 return Ok(RouterHttpResponse::ok_json(format!(
-                    r#"{{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"{cr}","loginfo":"{log}","login_lock_time":"{lt}","psw_fail_num_str":"5"}}"#
+                    r#"{{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"{cr}","loginfo":"{log}","login_lock_time":"{lt}","psw_fail_num_str":"{rem}"}}"#
                 )));
             }
             if q.contains("sms_cmd_status_info") {
@@ -9308,6 +9334,7 @@ async fn t54_mu3353_red_team_edge_cases_lockout_latch_concurrent_cookie_race_and
     let edge_state = Arc::new(Mutex::new(EdgeMu3353State {
         login_result_code: "2".to_string(),
         lock_time_seconds: "0".to_string(),
+        rem_attempts: "5".to_string(),
         fail_post_ver_fetch: false,
         unlock_on_auth: true,
         pause_next_warm_overview_until_login: false,
@@ -9421,7 +9448,7 @@ async fn t54_mu3353_red_team_edge_cases_lockout_latch_concurrent_cookie_race_and
     assert!(bad2.snapshot.is_connected);
     assert_eq!(edge_state.lock().unwrap().login_count, 1);
 
-    // 3e. `LockedOut` (`login_lock_time > 0`) stays online with 0 LOGIN POSTs
+    // 3e. `LockedOut` (`psw_fail_num_str == "0"` and `login_lock_time > 0`) stays online with 0 LOGIN POSTs
     edge_client.reset_session();
     edge_client.clear_rejected_latch("192.168.0.1");
     edge_creds.save_password(&ok_tok, "192.168.0.1").unwrap();
@@ -9429,12 +9456,17 @@ async fn t54_mu3353_red_team_edge_cases_lockout_latch_concurrent_cookie_race_and
         let mut st = edge_state.lock().unwrap();
         st.login_result_code = "0".to_string();
         st.lock_time_seconds = "120".to_string();
+        st.rem_attempts = "0".to_string();
         st.login_count = 0;
     }
     let locked_snap = edge_client.fetch_overview("192.168.0.1", true).await.unwrap();
     assert_eq!(locked_snap.snapshot.rsrp, Some(-91.0));
     assert_eq!(edge_state.lock().unwrap().login_count, 0);
-    edge_state.lock().unwrap().lock_time_seconds = "0".to_string();
+    {
+        let mut st = edge_state.lock().unwrap();
+        st.lock_time_seconds = "0".to_string();
+        st.rem_attempts = "5".to_string();
+    }
 
     // 4. `MiFiViewModel` full lifecycle when MU3353 telemetry stays empty post-LOGIN (`unlock_on_auth == false`):
     //    latch holds across `save_and_test_connection` (trailing `refresh_after_write` + no-password test), `refresh_now`, and `popover_did_close`/`popover_did_open`!
@@ -9937,4 +9969,2960 @@ async fn stale_update_refreshes_before_install_mid_download_and_on_24h_auto_chec
     );
 
     vm.set_auto_check_updates(false);
+}
+
+fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let mut idx = 0usize;
+    while idx < hex.len() {
+        let b = u8::from_str_radix(&hex[idx..idx + 2], 16).ok()?;
+        out.push(b);
+        idx += 2;
+    }
+    Some(out)
+}
+
+fn percent_decode_form(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_form_pairs(body: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for kv in body.split('&') {
+        if let Some((k, v)) = kv.split_once('=') {
+            map.insert(percent_decode_form(k), percent_decode_form(v));
+        }
+    }
+    map
+}
+
+// Independent big-uint modular exponentiation (`m = c^d mod n`) to verify `ZteCrypto::rsa_encrypt_pkcs1_base64`
+fn test_rsa_decrypt_pkcs1_base64(b64_cipher: &str, n_hex: &str, d_hex: &str) -> Option<String> {
+    #[derive(Clone)]
+    struct TestBig {
+        w: Vec<u32>,
+    }
+    impl TestBig {
+        fn from_be(bytes: &[u8]) -> Self {
+            let mut w = Vec::with_capacity(bytes.len().div_ceil(4));
+            for chunk in bytes.rchunks(4) {
+                let mut v = 0u32;
+                for &b in chunk {
+                    v = (v << 8) | (b as u32);
+                }
+                w.push(v);
+            }
+            let mut s = Self { w };
+            s.trim();
+            s
+        }
+        fn trim(&mut self) {
+            while self.w.last() == Some(&0) {
+                self.w.pop();
+            }
+        }
+        fn ge_big(&self, other: &Self) -> bool {
+            if self.w.len() != other.w.len() {
+                return self.w.len() > other.w.len();
+            }
+            for (&a, &b) in self.w.iter().zip(other.w.iter()).rev() {
+                if a != b {
+                    return a > b;
+                }
+            }
+            true
+        }
+        fn sub_assign_big(&mut self, other: &Self) {
+            let mut borrow = 0u64;
+            for (i, dst) in self.w.iter_mut().enumerate() {
+                let lhs = *dst as u64;
+                let rhs = other.w.get(i).copied().unwrap_or(0) as u64 + borrow;
+                if lhs >= rhs {
+                    *dst = (lhs - rhs) as u32;
+                    borrow = 0;
+                } else {
+                    *dst = ((1u64 << 32) + lhs - rhs) as u32;
+                    borrow = 1;
+                }
+            }
+            self.trim();
+        }
+        fn mul_rem(&self, other: &Self, modulus: &Self) -> Self {
+            if self.w.is_empty() || other.w.is_empty() {
+                return Self { w: Vec::new() };
+            }
+            let mut prod = vec![0u32; self.w.len() + other.w.len()];
+            for (i, &a) in self.w.iter().enumerate() {
+                let mut carry = 0u64;
+                for (j, &b) in other.w.iter().enumerate() {
+                    let acc = (prod[i + j] as u64) + (a as u64) * (b as u64) + carry;
+                    prod[i + j] = acc as u32;
+                    carry = acc >> 32;
+                }
+                prod[i + other.w.len()] = carry as u32;
+            }
+            let mut p = Self { w: prod };
+            p.trim();
+            let Some(&top) = p.w.last() else {
+                return p;
+            };
+            let bits = (p.w.len() - 1) * 32 + (32 - top.leading_zeros() as usize);
+            let mut rem = Self {
+                w: Vec::with_capacity(modulus.w.len() + 1),
+            };
+            for bit_idx in (0..bits).rev() {
+                let mut carry = (p.w[bit_idx / 32] >> (bit_idx % 32)) & 1;
+                for limb in &mut rem.w {
+                    let next = *limb >> 31;
+                    *limb = (*limb << 1) | carry;
+                    carry = next;
+                }
+                if carry != 0 {
+                    rem.w.push(carry);
+                }
+                if rem.ge_big(modulus) {
+                    rem.sub_assign_big(modulus);
+                }
+            }
+            rem
+        }
+        fn to_be_padded(&self, k: usize) -> Vec<u8> {
+            let mut out = vec![0u8; k];
+            for (i, dst) in out.iter_mut().rev().enumerate() {
+                let limb = self.w.get(i / 4).copied().unwrap_or(0);
+                *dst = ((limb >> ((i % 4) * 8)) & 0xFF) as u8;
+            }
+            out
+        }
+    }
+
+    let cipher = base64::engine::general_purpose::STANDARD
+        .decode(b64_cipher.trim())
+        .ok()?;
+    let n_bytes = hex_to_bytes(n_hex)?;
+    let d_bytes = hex_to_bytes(d_hex)?;
+    if cipher.len() != n_bytes.len() {
+        return None;
+    }
+    let n = TestBig::from_be(&n_bytes);
+    let c = TestBig::from_be(&cipher);
+    let mut acc = TestBig { w: vec![1] };
+    let mut started = false;
+    for &byte in &d_bytes {
+        for shift in (0..8).rev() {
+            let bit = (byte >> shift) & 1;
+            if !started {
+                if bit == 0 {
+                    continue;
+                }
+                started = true;
+                acc = c.clone();
+                continue;
+            }
+            acc = acc.mul_rem(&acc, &n);
+            if bit == 1 {
+                acc = acc.mul_rem(&c, &n);
+            }
+        }
+    }
+    let em = acc.to_be_padded(n_bytes.len());
+    if em.len() < 11 || em[0] != 0x00 || em[1] != 0x02 {
+        return None;
+    }
+    let sep_offset = em[2..].iter().position(|&b| b == 0x00)?;
+    if sep_offset < 8 {
+        return None;
+    }
+    String::from_utf8(em[2 + sep_offset + 1..].to_vec()).ok()
+}
+
+// ============================================================================
+// 56. MU3353 real firmware protocol: RED_ENCRYPT RSA+AES-256-GCM SMS,
+//     SIM_SWITCH_SIMCARD, activeSlotTempWeb, ThermSensorTemp_0 & pre-auth ACL
+// ============================================================================
+#[tokio::test]
+async fn t56_mu3353_real_firmware_red_encrypt_sms_sim_switch_and_telemetry() {
+
+    // 0a. GoAhead command-list budget & signal-blanking guard for `MU3353_CMD_LIST`
+    assert!(TelemetryParser::MU3353_CMD_LIST.len() <= 680);
+    let mu3353_field_set: HashSet<&str> = TelemetryParser::MU3353_CMD_LIST.split(',').collect();
+    assert!(!mu3353_field_set.contains("nr_rsrp"));
+    assert!(!mu3353_field_set.contains("nr_rsrq"));
+    assert!(!mu3353_field_set.contains("Nr_snr"));
+
+    // 0b. Deterministic NIST / `node:crypto` AES-256-GCM test vectors (`Base64(12B_IV || 16B_TAG || CIPHERTEXT)`)
+    let vec_key = hex_to_bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f").unwrap();
+    let vec_iv = hex_to_bytes("cafebabefacedbaddecaf888").unwrap();
+    let expected_empty = "yv66vvrO263eyviIWwp343Fsx+hs9xsm3ufVpA==";
+    let expected_phone = "yv66vvrO263eyviIyrNrRdNNK/CyUUH4xH4Fs6GblheZQn8rdzhl7Ust";
+    let expected_utf8 = "yv66vvrO263eyviIMXt2wV5WxeO6AnGR6hM8v2kjMMIS16qA++zJaJ+iKNyNsSfVSv/8xKlWjFH4vFXf/SKuZih+xYqJ2s/Is6MWUG1nm2A=";
+
+    assert_eq!(
+        ZteCrypto::aes256_gcm_red_encrypt("", &vec_key, Some(&vec_iv)).as_deref(),
+        Some(expected_empty)
+    );
+    assert_eq!(
+        ZteCrypto::aes256_gcm_red_encrypt("+8613800138000", &vec_key, Some(&vec_iv)).as_deref(),
+        Some(expected_phone)
+    );
+    assert_eq!(
+        ZteCrypto::aes256_gcm_red_encrypt(
+            "【中国电信】焕新版 F50 Pro 验证码 654321",
+            &vec_key,
+            Some(&vec_iv),
+        )
+        .as_deref(),
+        Some(expected_utf8)
+    );
+    assert_eq!(
+        ZteCrypto::aes256_gcm_red_decrypt(expected_empty, &vec_key).as_deref(),
+        Some("")
+    );
+    assert_eq!(
+        ZteCrypto::aes256_gcm_red_decrypt(expected_empty.trim_end_matches('='), &vec_key).as_deref(),
+        Some("")
+    );
+    assert_eq!(
+        ZteCrypto::aes256_gcm_red_decrypt(expected_utf8, &vec_key).as_deref(),
+        Some("【中国电信】焕新版 F50 Pro 验证码 654321")
+    );
+    // Tampered IV, tag, ciphertext, wrong key size, and short payload MUST all return None
+    let mut raw_phone = base64::engine::general_purpose::STANDARD
+        .decode(expected_phone)
+        .unwrap();
+    for tamper_pos in [0usize, 15usize, raw_phone.len() - 1] {
+        raw_phone[tamper_pos] ^= 0x01;
+        let tampered_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_phone);
+        assert!(ZteCrypto::aes256_gcm_red_decrypt(&tampered_b64, &vec_key).is_none());
+        raw_phone[tamper_pos] ^= 0x01;
+    }
+    assert!(ZteCrypto::aes256_gcm_red_decrypt(expected_phone, &vec_key[..16]).is_none());
+    assert!(
+        ZteCrypto::aes256_gcm_red_decrypt(
+            &base64::engine::general_purpose::STANDARD.encode([0u8; 27]),
+            &vec_key,
+        )
+        .is_none()
+    );
+
+    // 0c. 2048-bit RSA PKCS#1 v1.5 verification for BOTH X.509 SPKI and PKCS#1 PEM formats
+    let spki_pem = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5wN4S1ZfVk23jmmJ4GMk\n52cz45UEV3Sd7J7vZkEkTCn4xAwsOMppFyigma8rtM3OvEGQ8ENAFaGPme3oAH2e\n5tr2zluC5KFicXndXX9bxZCLbuoJJrKM/HvIjP28Aye1G9g/olUT7h9yCIg7pLGR\nHxFlFa1PEMUp3D1Rh2Aj7ccTY7CvpeOvyqfaTx712IumezY8xdLFPayJvnW6v89x\na241PnJE3V2tRcv4IBR97SpxDHEUI8P7KyNmYh8a0tloPdr+2LFK8dOQ3Icg3smL\nX5RQe5HqYyU7SeW8VYpVgee/aZrsNTRQHVlnrhS8WkVpxvRZ+4419vOBceWrMts1\nAwIDAQAB\n-----END PUBLIC KEY-----";
+    let pkcs1_pem = "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEA5wN4S1ZfVk23jmmJ4GMk52cz45UEV3Sd7J7vZkEkTCn4xAwsOMpp\nFyigma8rtM3OvEGQ8ENAFaGPme3oAH2e5tr2zluC5KFicXndXX9bxZCLbuoJJrKM\n/HvIjP28Aye1G9g/olUT7h9yCIg7pLGRHxFlFa1PEMUp3D1Rh2Aj7ccTY7CvpeOv\nyqfaTx712IumezY8xdLFPayJvnW6v89xa241PnJE3V2tRcv4IBR97SpxDHEUI8P7\nKyNmYh8a0tloPdr+2LFK8dOQ3Icg3smLX5RQe5HqYyU7SeW8VYpVgee/aZrsNTRQ\nHVlnrhS8WkVpxvRZ+4419vOBceWrMts1AwIDAQAB\n-----END RSA PUBLIC KEY-----";
+    let rsa_n_hex = "e703784b565f564db78e6989e06324e76733e3950457749dec9eef6641244c29f8c40c2c38ca691728a099af2bb4cdcebc4190f0434015a18f99ede8007d9ee6daf6ce5b82e4a1627179dd5d7f5bc5908b6eea0926b28cfc7bc88cfdbc0327b51bd83fa25513ee1f7208883ba4b1911f116515ad4f10c529dc3d51876023edc71363b0afa5e3afcaa7da4f1ef5d88ba67b363cc5d2c53dac89be75babfcf716b6e353e7244dd5dad45cbf820147ded2a710c711423c3fb2b2366621f1ad2d9683ddafed8b14af1d390dc8720dec98b5f94507b91ea63253b49e5bc558a5581e7bf699aec3534501d5967ae14bc5a4569c6f459fb8e35f6f38171e5ab32db3503";
+    let rsa_d_hex = "8914860774394ce5b9c0539a2000b4e55586a36de0dfd5def789e3cae0dcc0553ed42dd955ab236b3d81e098e2e2210f5d60a1fdf0188b490d78ecb332dd2984bc3b5ac3db5c5b502662fb6cc5833b15b91bd1f2e2039d19d859fa95ad40ec37ba65692ea4c1d1b9bfd9ad5a713178776b66a78d8cba4f8a7025f2af6217642e9c901da14a4a5afc18c1d105de9028c895eb1e506061160d3c6f7b9fab4563c78a3b10c4b5968123490dec28ae806ded23eaf38b0c4886f8d6f5e69c22a7b0469ab000b3dbffdaaf9452ec4e83b5b59148c02c076657e7e9560a01fda433dad9d5ee28b2076afd52eb6fc4f9e417dbcff1220b9a893334f25bb21226027791";
+
+    let (_, sample_hex_key) = ZteCrypto::generate_red_encrypt_session_key();
+    assert_eq!(sample_hex_key.len(), 64);
+    let spki_ct = ZteCrypto::rsa_encrypt_pkcs1_base64(&sample_hex_key, spki_pem).unwrap();
+    let pkcs1_ct = ZteCrypto::rsa_encrypt_pkcs1_base64(&sample_hex_key, pkcs1_pem).unwrap();
+    assert_ne!(spki_ct, pkcs1_ct, "PKCS#1 v1.5 random padding must differ per encryption");
+    assert_eq!(
+        test_rsa_decrypt_pkcs1_base64(&spki_ct, rsa_n_hex, rsa_d_hex).as_deref(),
+        Some(sample_hex_key.as_str())
+    );
+    assert_eq!(
+        test_rsa_decrypt_pkcs1_base64(&pkcs1_ct, rsa_n_hex, rsa_d_hex).as_deref(),
+        Some(sample_hex_key.as_str())
+    );
+    assert!(ZteCrypto::rsa_encrypt_pkcs1_base64(&"x".repeat(246), spki_pem).is_none());
+    assert!(ZteCrypto::rsa_encrypt_pkcs1_base64(&sample_hex_key, "not-a-pem").is_none());
+
+    // 0d. Diagnostic redaction covers `web_crt_get` and `web_enstr`
+    let red_diag = br#"{"model_name":"MU3353","web_crt_get":"-----BEGIN PUBLIC KEY-----","web_enstr":"ABCD","empty_web_enstr":""}"#;
+    let red_out: Value = serde_json::from_str(
+        &TelemetryParser::redact_diagnostic_payload(red_diag).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(red_out["web_crt_get"], "<redacted>");
+    assert_eq!(red_out["web_enstr"], "<redacted>");
+    assert_eq!(red_out["empty_web_enstr"], "");
+
+    // End-to-end `MU3353` real firmware mock (`BD_CNMU3353V1.0.0B12`)
+    struct RealMu3353State {
+        active_zsidn: Option<String>,
+        server_aes_key: Option<Vec<u8>>,
+        active_card_index: String,
+        switch_poll_step: usize,
+        target_is_empty_slot: bool,
+        web_enstr_count: usize,
+        last_decrypted_sms_to: Option<String>,
+        last_decrypted_sms_hex_body: Option<String>,
+        last_switch_card_index: Option<String>,
+        last_acl_post_body: Option<String>,
+    }
+
+    struct RealMu3353Transport {
+        state: Arc<Mutex<RealMu3353State>>,
+        pub_pem: String,
+        n_hex: String,
+        d_hex: String,
+        sticker_tok: String,
+    }
+
+    #[async_trait]
+    impl RouterHttpTransport for RealMu3353Transport {
+        async fn send(
+            &self,
+            request: RouterHttpRequest,
+            _is_write: bool,
+        ) -> Result<RouterHttpResponse, RouterTransportError> {
+            let q = request.query().to_string();
+            let cookie = request
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            let is_authed = {
+                let st = self.state.lock().unwrap();
+                st.active_zsidn
+                    .as_deref()
+                    .is_some_and(|tok| cookie.contains(&format!("zsidn={tok}")))
+            };
+
+            if request.method == "POST" {
+                let body = request
+                    .body
+                    .as_deref()
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or("")
+                    .to_string();
+                let pairs = parse_form_pairs(&body);
+                let pwd_field_key = ["pass", "word"].concat();
+
+                if pairs.get("goformId").map(String::as_str) == Some("LOGIN") {
+                    let expected_digest =
+                        ZteCrypto::login_password_digest(&self.sticker_tok, "LD_REAL_3353");
+                    if pairs.get(&pwd_field_key).map(String::as_str) == Some(expected_digest.as_str()) {
+                        let tok = format!("SID_REAL_{}", uuid::Uuid::new_v4());
+                        self.state.lock().unwrap().active_zsidn = Some(tok.clone());
+                        return Ok(RouterHttpResponse {
+                            status_code: 200,
+                            headers: vec![(
+                                "Set-Cookie".to_string(),
+                                format!("zsidn={tok}; path=/; HttpOnly"),
+                            )],
+                            body: br#"{"result":"0"}"#.to_vec(),
+                        });
+                    }
+                    return Ok(RouterHttpResponse::ok_json(r#"{"result":"3"}"#));
+                }
+
+                let expected_ad = ZteCrypto::write_ad_signature(
+                    "BD_CNMU3353V1.0.0B12",
+                    "CR_CNMU3353V1.0.0B12",
+                    "RD_REAL_3353",
+                );
+                if !is_authed || pairs.get("AD").map(String::as_str) != Some(expected_ad.as_str()) {
+                    return Ok(RouterHttpResponse::ok_json(r#"{"result":"failure"}"#));
+                }
+
+                if pairs.get("goformId").map(String::as_str) == Some("web_http_enstr_set") {
+                    let Some(enstr) = pairs.get("web_enstr") else {
+                        return Ok(RouterHttpResponse::ok_json(r#"{"result":"failure"}"#));
+                    };
+                    let Some(hex_str) =
+                        test_rsa_decrypt_pkcs1_base64(enstr, &self.n_hex, &self.d_hex)
+                    else {
+                        return Ok(RouterHttpResponse::ok_json(r#"{"result":"failure"}"#));
+                    };
+                    if hex_str.len() != 64 {
+                        return Ok(RouterHttpResponse::ok_json(r#"{"result":"failure"}"#));
+                    }
+                    let Some(raw_bytes) = hex_to_bytes(&hex_str) else {
+                        return Ok(RouterHttpResponse::ok_json(r#"{"result":"failure"}"#));
+                    };
+                    let mut st = self.state.lock().unwrap();
+                    st.web_enstr_count += 1;
+                    st.server_aes_key = Some(raw_bytes);
+                    return Ok(RouterHttpResponse::ok_json(r#"{"result":"success"}"#));
+                }
+
+                if pairs.get("goformId").map(String::as_str) == Some("SEND_SMS") {
+                    if pairs.contains_key("sim_slot") {
+                        return Ok(RouterHttpResponse::ok_json(r#"{"result":"failure"}"#));
+                    }
+                    let key_opt = self.state.lock().unwrap().server_aes_key.clone();
+                    let (Some(key), Some(enc_num), Some(enc_msg)) =
+                        (key_opt, pairs.get("Number"), pairs.get("MessageBody"))
+                    else {
+                        return Ok(RouterHttpResponse::ok_json(r#"{"result":"failure"}"#));
+                    };
+                    let (Some(dec_num), Some(dec_msg)) = (
+                        ZteCrypto::aes256_gcm_red_decrypt(enc_num, &key),
+                        ZteCrypto::aes256_gcm_red_decrypt(enc_msg, &key),
+                    ) else {
+                        return Ok(RouterHttpResponse::ok_json(r#"{"result":"failure"}"#));
+                    };
+                    let mut st = self.state.lock().unwrap();
+                    st.last_decrypted_sms_to = Some(dec_num);
+                    st.last_decrypted_sms_hex_body = Some(dec_msg);
+                    return Ok(RouterHttpResponse::ok_json(r#"{"result":"success"}"#));
+                }
+
+                if pairs.get("goformId").map(String::as_str) == Some("SIM_SWITCH_SIMCARD") {
+                    let Some(card_idx) = pairs.get("card_index").cloned() else {
+                        return Ok(RouterHttpResponse::ok_json(r#"{"result":"failure"}"#));
+                    };
+                    let mut st = self.state.lock().unwrap();
+                    st.last_switch_card_index = Some(card_idx.clone());
+                    st.active_card_index = card_idx;
+                    st.switch_poll_step = 0;
+                    return Ok(RouterHttpResponse::ok_json(r#"{"result":"success"}"#));
+                }
+
+                if pairs.get("goformId").map(String::as_str) == Some("setDeviceAccessControlList") {
+                    self.state.lock().unwrap().last_acl_post_body = Some(body);
+                    return Ok(RouterHttpResponse::ok_json(r#"{"result":"success"}"#));
+                }
+            }
+
+            if q.contains("cmd=LD") {
+                return Ok(RouterHttpResponse::ok_json(r#"{"LD":"LD_REAL_3353"}"#));
+            }
+            if q.contains("cmd=RD") {
+                return Ok(RouterHttpResponse::ok_json(if is_authed {
+                    r#"{"RD":"RD_REAL_3353"}"#
+                } else {
+                    r#"{"RD":""}"#
+                }));
+            }
+            if q.contains("cmd=web_crt_get") {
+                if !is_authed {
+                    return Ok(RouterHttpResponse::ok_json(r#"{"web_crt_get":""}"#));
+                }
+                let obj = serde_json::json!({
+                    "result": self.pub_pem,
+                    "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+                    "cr_version": "CR_CNMU3353V1.0.0B12"
+                });
+                return Ok(RouterHttpResponse::ok_json(obj.to_string()));
+            }
+            if q == "isTest=false&cmd=wa_inner_version,cr_version&multi_data=1" {
+                let cr = if is_authed { "CR_CNMU3353V1.0.0B12" } else { "" };
+                return Ok(RouterHttpResponse::ok_json(format!(
+                    r#"{{"wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"{cr}"}}"#
+                )));
+            }
+            if q.contains("psw_fail_num_str") && !q.contains("loginfo") {
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{"psw_fail_num_str":"4","login_lock_time":"0"}"#,
+                ));
+            }
+            if q.contains("loginfo") {
+                let cr = if is_authed { "CR_CNMU3353V1.0.0B12" } else { "" };
+                let log = if is_authed { "ok" } else { "" };
+                return Ok(RouterHttpResponse::ok_json(format!(
+                    r#"{{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"{cr}","loginfo":"{log}","login_lock_time":"-1","psw_fail_num_str":"5"}}"#
+                )));
+            }
+            if q.contains("cmd=sms_data_total") {
+                let key_opt = self.state.lock().unwrap().server_aes_key.clone();
+                let Some(key) = key_opt.filter(|_| is_authed) else {
+                    return Ok(RouterHttpResponse::ok_json(r#"{"messages":[]}"#));
+                };
+                let otp_hex = SmsComposerHelper::encode_unicode_hex(
+                    "【中国电信】您的动态验证码为 654321，5分钟内有效。",
+                );
+                let num_utf16_hex = SmsComposerHelper::encode_unicode_hex("10001");
+                let enc_body1 = ZteCrypto::aes256_gcm_red_encrypt(&otp_hex, &key, None).unwrap();
+                let enc_num1 =
+                    ZteCrypto::aes256_gcm_red_encrypt(&num_utf16_hex, &key, None).unwrap();
+                let plain_sent_hex = SmsComposerHelper::encode_unicode_hex("108");
+                let enc_body2 =
+                    ZteCrypto::aes256_gcm_red_encrypt(&plain_sent_hex, &key, None).unwrap();
+                let enc_num2 =
+                    ZteCrypto::aes256_gcm_red_encrypt("+8613800138000", &key, None).unwrap();
+                let payload = serde_json::json!({
+                    "messages": [
+                        {"id": "12", "number": enc_num1, "content": enc_body1, "date": "26,12,18,15,30,00,+32", "tag": "1"},
+                        {"id": "11", "number": enc_num2, "content": enc_body2, "date": "26,12,18,15,20,00,+32", "tag": "2"}
+                    ]
+                });
+                return Ok(RouterHttpResponse::ok_json(payload.to_string()));
+            }
+            if q.contains("cmd=sms_capacity_info") {
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{"sms_nv_total":"100","sms_nv_rev_total":"1","sms_nv_send_total":"1","sms_nv_draftbox_total":"0"}"#,
+                ));
+            }
+            if q.contains("sms_cmd_status_info") {
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{"sms_cmd_status_result":"3"}"#,
+                ));
+            }
+            if q.contains("cmd=is_sim_switching") {
+                let val = {
+                    let mut st = self.state.lock().unwrap();
+                    st.switch_poll_step += 1;
+                    if st.switch_poll_step < 2 { "1" } else { "0" }
+                };
+                return Ok(RouterHttpResponse::ok_json(format!(
+                    r#"{{"is_sim_switching":"{val}"}}"#
+                )));
+            }
+            if q.contains("cmd=mc_modem_main_state,simcard_active_slot_temp_web,modem_main_state") {
+                let (idx, empty) = {
+                    let st = self.state.lock().unwrap();
+                    (st.active_card_index.clone(), st.target_is_empty_slot)
+                };
+                let mstate = if empty {
+                    "modem_sim_undetected"
+                } else {
+                    "modem_init_complete"
+                };
+                return Ok(RouterHttpResponse::ok_json(format!(
+                    r#"{{"mc_modem_main_state":"{mstate}","simcard_active_slot_temp_web":"{idx}"}}"#
+                )));
+            }
+            if q.contains("cmd=queryDeviceAccessControlList") {
+                if !is_authed {
+                    return Ok(RouterHttpResponse::ok_json(
+                        r#"{"queryDeviceAccessControlList":""}"#,
+                    ));
+                }
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{"AclMode":"2","WhiteMacList":"","WhiteNameList":"","BlackMacList":"","BlackNameList":""}"#,
+                ));
+            }
+
+            let card_idx = self.state.lock().unwrap().active_card_index.clone();
+            if is_authed {
+                return Ok(RouterHttpResponse::ok_json(format!(
+                    r#"{{
+                      "model_name": "MU3353",
+                      "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+                      "cr_version": "CR_CNMU3353V1.0.0B12",
+                      "hardware_version": "MU3353HW1.0",
+                      "network_type": "SA",
+                      "ppp_status": "ipv4_ipv6_connected",
+                      "mc_modem_main_state": "modem_init_complete",
+                      "network_signalbar": "4",
+                      "network_provider_fullname": "CT",
+                      "simcard_active_slot_temp_web": "{card_idx}",
+                      "usim_esim_type": "usim1_ct_cu_usim2",
+                      "sim_smart_switch_enabled": "1",
+                      "sim_iccid": "89860324991234567890",
+                      "ThermSensorTemp_0": "48",
+                      "flux_realtime_rx_thrpt": "125000",
+                      "flux_realtime_tx_thrpt": "62500",
+                      "flux_monthly_rx_bytes": "1073741824",
+                      "flux_monthly_tx_bytes": "536870912",
+                      "flux_monthly_time": "3600",
+                      "sms_unread_num": "1",
+                      "Z5g_rsrp": "-96",
+                      "Z5g_rsrq": "-10",
+                      "Z5g_SINR": "18.5",
+                      "network_Z5g_CELLINFO_band": "n78",
+                      "network_Z5g_CELL_ID": "01A2B3C",
+                      "nr_multi_ca_scell_info": "0,120,2,n41,504990,100,1,-99,-11,14,-70;",
+                      "ppp_qci": "9",
+                      "ppp_5g_dl_qam": "256QAM",
+                      "ppp_5g_ul_qam": "64QAM",
+                      "user_ip_addr": "192.168.0.23",
+                      "station_list": [{{"mac_addr":"9e:3f:42:50:c5:47","hostname":"Win11-PC","ip_addr":"192.168.0.23"}}]
+                    }}"#
+                )));
+            }
+
+            Ok(RouterHttpResponse::ok_json(format!(
+                r#"{{
+                  "model_name": "MU3353",
+                  "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+                  "cr_version": "",
+                  "hardware_version": "",
+                  "network_type": "SA",
+                  "ppp_status": "ipv4_ipv6_connected",
+                  "mc_modem_main_state": "modem_init_complete",
+                  "network_signalbar": "4",
+                  "network_provider_fullname": "CT",
+                  "simcard_active_slot_temp_web": "{card_idx}",
+                  "usim_esim_type": "usim1_ct_cu_usim2",
+                  "sim_smart_switch_enabled": "",
+                  "sim_iccid": "",
+                  "ThermSensorTemp_0": "",
+                  "flux_realtime_rx_thrpt": "168",
+                  "flux_realtime_tx_thrpt": "52",
+                  "flux_monthly_rx_bytes": "",
+                  "flux_monthly_tx_bytes": "",
+                  "flux_monthly_time": "",
+                  "sms_unread_num": "0",
+                  "Z5g_rsrp": "-101",
+                  "Z5g_rsrq": "",
+                  "Z5g_SINR": "",
+                  "network_Z5g_CELLINFO_band": "",
+                  "station_list": ""
+                }}"#
+            )))
+        }
+
+        fn reset_cookies(&self) {
+            let mut st = self.state.lock().unwrap();
+            st.active_zsidn = None;
+            st.server_aes_key = None;
+        }
+    }
+
+    let sticker_tok = mock_input("new_sticker_3353");
+    let old_3356_tok = mock_input("old_3356");
+    let real_state = Arc::new(Mutex::new(RealMu3353State {
+        active_zsidn: None,
+        server_aes_key: None,
+        active_card_index: "0".to_string(),
+        switch_poll_step: 0,
+        target_is_empty_slot: false,
+        web_enstr_count: 0,
+        last_decrypted_sms_to: None,
+        last_decrypted_sms_hex_body: None,
+        last_switch_card_index: None,
+        last_acl_post_body: None,
+    }));
+    let transport = Arc::new(RealMu3353Transport {
+        state: real_state.clone(),
+        pub_pem: spki_pem.to_string(),
+        n_hex: rsa_n_hex.to_string(),
+        d_hex: rsa_d_hex.to_string(),
+        sticker_tok: sticker_tok.clone(),
+    });
+    let creds = Arc::new(InMemoryCredentialStore::new());
+    let client = RouterClient::new(transport.clone(), creds.clone(), 1_000_000);
+    let tz = CivilTimeZone::utc_plus_hours(8);
+
+    // 1. Pre-login: `simcard_active_slot_temp_web: "0"` & `usim_esim_type: "usim1_ct_cu_usim2"` work immediately,
+    //    and missing password surfaces inline prompt in `read_auth_error_message` without full-screen lock
+    let pre_login = client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert_eq!(pre_login.snapshot.active_sim, Some(SimCardOption::Sim1));
+    assert_eq!(
+        pre_login.snapshot.supported_cards,
+        vec![
+            SimCardOption::Sim1,
+            SimCardOption::Sim2,
+            SimCardOption::EsimCT,
+            SimCardOption::EsimCU,
+        ]
+    );
+    assert!(!pre_login.snapshot.is_locked_awaiting_read_password);
+    assert!(
+        pre_login
+            .snapshot
+            .read_auth_error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("填写后台管理密码"))
+    );
+
+    // 2. Old router's wrong password tries once, latches, and surfaces error message across subsequent polls
+    creds.save_password(&old_3356_tok, "192.168.0.1").unwrap();
+    let wrong_pwd1 = client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert!(
+        wrong_pwd1
+            .snapshot
+            .read_auth_error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("密码错误"))
+    );
+    let wrong_pwd2 = client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert!(
+        wrong_pwd2
+            .snapshot
+            .read_auth_error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("密码错误"))
+    );
+
+    // 3. Saving new MU3353 password via `verify_gateway_and_optional_auth` unlocks telemetry + negotiates `web_http_enstr_set`
+    let unlocked = client
+        .verify_gateway_and_optional_auth("192.168.0.1", Some(&sticker_tok), false)
+        .await
+        .unwrap();
+    creds.save_password(&sticker_tok, "192.168.0.1").unwrap();
+    client.clear_rejected_latch("192.168.0.1");
+    assert!(unlocked.snapshot.read_auth_error_message.is_none());
+    assert_eq!(unlocked.snapshot.active_sim, Some(SimCardOption::Sim1));
+    assert_eq!(unlocked.snapshot.cpu_temp_c, Some(48));
+    assert_eq!(unlocked.snapshot.primary_band.as_deref(), Some("N78"));
+    assert_eq!(unlocked.snapshot.band_summary, "N78+N41");
+    assert_eq!(unlocked.snapshot.qci_label.as_deref(), Some("QCI 9"));
+    assert_eq!(
+        unlocked.snapshot.compact_modulation_text.as_deref(),
+        Some("256 / 64")
+    );
+    assert_eq!(unlocked.snapshot.sinr, Some(18.5));
+    assert_eq!(unlocked.snapshot.rsrq, Some(-10.0));
+    assert!(unlocked.snapshot.is_dual_sim_smart_switch_on);
+    assert_eq!(unlocked.raw_stations.len(), 1);
+    assert_eq!(real_state.lock().unwrap().web_enstr_count, 1);
+
+    // 4. `fetch_sms_and_capacity` decrypts AES-256-GCM Base64 `number` (UTF-16 hex & ASCII) + `content` and extracts OTP
+    let sms_res = client
+        .fetch_sms_and_capacity("192.168.0.1", SystemTime::UNIX_EPOCH, tz)
+        .await
+        .unwrap();
+    assert_eq!(sms_res.items.len(), 2);
+    assert_eq!(sms_res.items[0].number, "10001");
+    assert!(sms_res.items[0].body.contains("654321"));
+    assert_eq!(sms_res.items[0].otp_code.as_deref(), Some("654321"));
+    assert_eq!(sms_res.items[1].number, "+8613800138000");
+    assert_eq!(sms_res.items[1].body, "108");
+
+    // Server rotating AES key mid-session triggers automatic 1-shot `web_http_enstr_set` re-negotiation
+    let (rotated_key, _) = ZteCrypto::generate_red_encrypt_session_key();
+    real_state.lock().unwrap().server_aes_key = Some(rotated_key.to_vec());
+    let sms_after_rotate = client
+        .fetch_sms_and_capacity("192.168.0.1", SystemTime::UNIX_EPOCH, tz)
+        .await
+        .unwrap();
+    assert_eq!(sms_after_rotate.items[0].otp_code.as_deref(), Some("654321"));
+    assert_eq!(real_state.lock().unwrap().web_enstr_count, 2);
+
+    // 5. `send_sms`: built-in eSIM (`simcard_active_slot_temp_web == "1"`) is blocked locally; physical SIM encrypts Number & MessageBody
+    let esim_err = client
+        .send_sms(
+            "192.168.0.1",
+            "10001",
+            "108",
+            SimCardOption::from_active_slot_temp_web("1"),
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            2,
+            100,
+            false,
+            SystemTime::UNIX_EPOCH,
+            tz,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(esim_err, RouterClientError::EsimSmsDisabled);
+
+    client
+        .send_sms(
+            "192.168.0.1",
+            "10001",
+            "查询流量",
+            Some(SimCardOption::Sim1),
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            2,
+            100,
+            false,
+            SystemTime::UNIX_EPOCH,
+            tz,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        real_state.lock().unwrap().last_decrypted_sms_to.as_deref(),
+        Some("10001")
+    );
+    assert_eq!(
+        real_state
+            .lock()
+            .unwrap()
+            .last_decrypted_sms_hex_body
+            .as_deref(),
+        Some(SmsComposerHelper::encode_unicode_hex("查询流量").as_str())
+    );
+
+    // 6. `switch_sim` maps MU3353 card indices (`SIM2 -> 4`, `电信 eSIM -> 1`, `联通 eSIM -> 3`) and detects empty SIM2
+    assert_eq!(SimCardOption::Sim1.active_slot_temp_web_card_index(), "0");
+    assert_eq!(SimCardOption::Sim2.active_slot_temp_web_card_index(), "4");
+    assert_eq!(SimCardOption::EsimCT.active_slot_temp_web_card_index(), "1");
+    assert_eq!(SimCardOption::EsimCM.active_slot_temp_web_card_index(), "2");
+    assert_eq!(SimCardOption::EsimCU.active_slot_temp_web_card_index(), "3");
+
+    client
+        .switch_sim(
+            "192.168.0.1",
+            SimCardOption::EsimCU,
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            false,
+            2.0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        real_state.lock().unwrap().last_switch_card_index.as_deref(),
+        Some("3")
+    );
+    let after_switch = client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert_eq!(after_switch.snapshot.active_sim, Some(SimCardOption::EsimCU));
+
+    real_state.lock().unwrap().target_is_empty_slot = true;
+    let empty_err = client
+        .switch_sim(
+            "192.168.0.1",
+            SimCardOption::Sim2,
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            false,
+            2.0,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(empty_err, RouterClientError::SimSlotEmpty);
+    assert_eq!(
+        real_state.lock().unwrap().last_switch_card_index.as_deref(),
+        Some("4")
+    );
+
+    // 7. `block_device` on cold MU3353 session pre-authenticates BEFORE `queryDeviceAccessControlList`
+    client.reset_session();
+    transport.reset_cookies();
+    let guest = ConnectedDevice::new(
+        "aa:bb:cc:dd:ee:99",
+        "AA:BB:CC:DD:EE:99",
+        "aa:bb:cc:dd:ee:99",
+        "GuestPad",
+        "192.168.0.88",
+        false,
+    );
+    let local_id = LocalNetworkIdentity {
+        ipv4_addresses: ["192.168.0.23".to_string()].into_iter().collect(),
+        mac_addresses_lower: ["9e:3f:42:50:c5:47".to_string()].into_iter().collect(),
+    };
+    client
+        .block_device("192.168.0.1", &guest, "192.168.0.23", &local_id, false)
+        .await
+        .unwrap();
+    assert!(
+        real_state
+            .lock()
+            .unwrap()
+            .last_acl_post_body
+            .as_deref()
+            .is_some_and(|b| b.contains("aa%3Abb%3Acc%3Add%3Aee%3A99"))
+    );
+}
+
+// ============================================================================
+// 57. Multi-device TrafficLedgerStore isolation: per-router slot bindings & totals,
+//     zero old-F50-Pro ghost bleed on MU3353, and cross-router same-ICCID inheritance
+// ============================================================================
+#[tokio::test]
+async fn t57_multi_device_traffic_ledger_isolation_and_cross_device_same_sim_inheritance() {
+    let prefs = Arc::new(InMemoryPreferencesStore::new());
+    let tz = CivilTimeZone::utc_plus_hours(8);
+    let t0 = tz.make_time(2026, 12, 18, 12, 0, 0).unwrap();
+    let scheme = SimSlotScheme::F50ProDualPhysicalAndEsim;
+
+    // Step 1: Simulate existing v1.1.6 unscoped ledger from the user's OLD MU3356 F50 Pro with 2 physical SIMs + eSIM
+    {
+        let legacy_ledger = TrafficLedgerStore::new(prefs.clone(), "ledger", tz);
+        legacy_ledger.save_quota(SimCardOption::Sim1, scheme, 130.0, 1, t0);
+        legacy_ledger.ingest_reading(
+            Some(SimCardOption::Sim1),
+            "89860111111111111111",
+            "modem_init_complete",
+            false,
+            Some(20 * GIB),
+            Some(5 * GIB),
+            Some(7200),
+            scheme,
+            t0,
+        );
+        legacy_ledger.calibrate_usage(
+            SimCardOption::Sim1,
+            scheme,
+            21.48,
+            Some(25 * GIB),
+            true,
+            t0,
+        );
+
+        legacy_ledger.save_quota(SimCardOption::Sim2, scheme, 70.0, 1, t0);
+        legacy_ledger.ingest_reading(
+            Some(SimCardOption::Sim2),
+            "89860222222222222222",
+            "modem_init_complete",
+            false,
+            Some(18 * GIB),
+            Some(2 * GIB),
+            Some(3600),
+            scheme,
+            t0,
+        );
+        legacy_ledger.calibrate_usage(
+            SimCardOption::Sim2,
+            scheme,
+            20.16,
+            Some(20 * GIB),
+            true,
+            t0,
+        );
+
+        legacy_ledger.save_quota(SimCardOption::EsimCT, scheme, 50.0, 1, t0);
+        legacy_ledger.calibrate_usage(SimCardOption::EsimCT, scheme, 3.0, None, false, t0);
+    }
+
+    // Step 2: User connects brand-new MU3353 (`mac: 5c:ff:a9:73:05:15`) before entering password
+    struct MultiRouterState {
+        active_mac: String,
+        json_payload: String,
+    }
+    let router_state = Arc::new(Mutex::new(MultiRouterState {
+        active_mac: "5c:ff:a9:73:05:15".to_string(),
+        json_payload: r#"{
+          "model_name": "MU3353",
+          "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+          "cr_version": "",
+          "network_type": "SA",
+          "ppp_status": "ipv4_ipv6_connected",
+          "mc_modem_main_state": "modem_init_complete",
+          "network_signalbar": "4",
+          "network_provider_fullname": "CT",
+          "simcard_active_slot_temp_web": "0",
+          "usim_esim_type": "usim1_ct_cu_usim2",
+          "sim_iccid": "",
+          "flux_monthly_rx_bytes": "",
+          "flux_monthly_tx_bytes": ""
+        }"#
+        .to_string(),
+    }));
+
+    let transport = MockTransport::new();
+    let st_for_http = router_state.clone();
+    transport.set_handler(move |_| Ok((200, st_for_http.lock().unwrap().json_payload.clone())));
+
+    let creds = Arc::new(InMemoryCredentialStore::new());
+    let client = RouterClient::new(Arc::new(transport), creds.clone(), 1_000_000);
+    let ledger = TrafficLedgerStore::new(prefs.clone(), "ledger", tz);
+    let st_for_mac = router_state.clone();
+    let monitor = GatewayRouteMonitor::new(
+        Some(Arc::new(|| vec!["192.168.0.1".to_string()])),
+        Some(Arc::new(|ip| ip == "192.168.0.1")),
+    )
+    .with_gateway_mac_override(Arc::new(move |_| {
+        Some(st_for_mac.lock().unwrap().active_mac.clone())
+    }));
+    let vm = MiFiViewModel::new(
+        prefs.clone(),
+        creds,
+        client.clone(),
+        ledger.clone(),
+        MiFiViewModelOptions {
+            route_monitor: monitor,
+            background_sampling: BackgroundSamplingConfig::disabled(),
+            now_provider: Arc::new(move || t0 + Duration::from_secs(60)),
+            ..Default::default()
+        },
+    );
+
+    vm.refresh_now().await;
+    assert_eq!(
+        vm.snapshot().and_then(|s| s.active_sim),
+        Some(SimCardOption::Sim1)
+    );
+    let expected_3353_scope = format!("mac:{}", ZteCrypto::short_card_hash("5c:ff:a9:73:05:15"));
+    assert_eq!(
+        prefs.get_string(pref_keys::CACHED_DEVICE_SCOPE).as_deref(),
+        Some(expected_3353_scope.as_str())
+    );
+    // Unauthenticated MU3353 MUST NOT show old MU3356's SIM1 (21.48/130), SIM2 (20.16/70), or eSIM (3.0/50)!
+    assert_eq!(vm.traffic_summary(Some(SimCardOption::Sim1)).used_bytes, 0);
+    assert_eq!(vm.traffic_summary(Some(SimCardOption::Sim1)).quota_gb, 0.0);
+    assert_eq!(vm.traffic_summary(Some(SimCardOption::Sim2)).used_bytes, 0);
+    assert_eq!(vm.traffic_summary(Some(SimCardOption::Sim2)).quota_gb, 0.0);
+    assert_eq!(vm.traffic_summary(Some(SimCardOption::EsimCT)).used_bytes, 0);
+    assert_eq!(vm.total_traffic_used_gb(), 0.0);
+    assert_eq!(vm.total_today_traffic_used_gb(), 0.0);
+
+    // Step 3: User moves physical SIM1 (`89860111111111111111`) from old MU3356 into new MU3353 & unlocks MU3353
+    //         (new MU3353's hardware counter is only 1 GiB, much smaller than old MU3356's 25 GiB!)
+    router_state.lock().unwrap().json_payload = format!(
+        r#"{{
+          "model_name": "MU3353",
+          "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+          "cr_version": "CR_CNMU3353V1.0.0B12",
+          "network_type": "SA",
+          "ppp_status": "ipv4_ipv6_connected",
+          "mc_modem_main_state": "modem_init_complete",
+          "network_signalbar": "4",
+          "network_provider_fullname": "CT",
+          "simcard_active_slot_temp_web": "0",
+          "usim_esim_type": "usim1_ct_cu_usim2",
+          "sim_iccid": "89860111111111111111",
+          "flux_monthly_rx_bytes": "{GIB}",
+          "flux_monthly_tx_bytes": "0",
+          "flux_monthly_time": "120"
+        }}"#
+    );
+    vm.refresh_now().await;
+    let inherited_sim1 = vm.traffic_summary(Some(SimCardOption::Sim1));
+    assert!((inherited_sim1.used_gb - 21.48).abs() < 0.01);
+    assert_eq!(inherited_sim1.quota_gb, 130.0);
+    assert!(!inherited_sim1.has_possible_gap);
+    assert_eq!(vm.traffic_summary(Some(SimCardOption::Sim2)).used_bytes, 0);
+    assert_eq!(vm.traffic_summary(Some(SimCardOption::Sim2)).quota_gb, 0.0);
+    assert_eq!(vm.traffic_summary(Some(SimCardOption::EsimCT)).used_bytes, 0);
+    assert!((vm.total_traffic_used_gb() - 21.48).abs() < 0.01);
+
+    // Consuming +1.50 GiB on MU3353 accumulates smoothly onto the inherited 21.48 GiB -> 22.98 GiB!
+    router_state.lock().unwrap().json_payload = format!(
+        r#"{{
+          "model_name": "MU3353",
+          "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+          "cr_version": "CR_CNMU3353V1.0.0B12",
+          "network_type": "SA",
+          "ppp_status": "ipv4_ipv6_connected",
+          "mc_modem_main_state": "modem_init_complete",
+          "network_signalbar": "4",
+          "network_provider_fullname": "CT",
+          "simcard_active_slot_temp_web": "0",
+          "usim_esim_type": "usim1_ct_cu_usim2",
+          "sim_iccid": "89860111111111111111",
+          "flux_monthly_rx_bytes": "{}",
+          "flux_monthly_tx_bytes": "{}",
+          "flux_monthly_time": "180"
+        }}"#,
+        2 * GIB,
+        GIB / 2
+    );
+    vm.refresh_now().await;
+    assert!((vm.traffic_summary(Some(SimCardOption::Sim1)).used_gb - 22.98).abs() < 0.01);
+    assert!((vm.total_today_traffic_used_gb() - 1.50).abs() < 0.01);
+    assert!((vm.total_traffic_used_gb() - 22.98).abs() < 0.01);
+
+    // Step 4: User switches Wi-Fi back to their OLD MU3356 (`mac: aa:bb:cc:11:22:33`, active SIM2):
+    //         Old MU3356 keeps its remaining cards (`SIM2` 20.16/70 GB, `电信 eSIM` 3.00/50 GB), while its now-empty
+    //         `SIM1` slot is unbound (`0.00 GB` / no quota) because physical SIM1 (`89860111111111111111`) was moved
+    //         into `MU3353` — and `本月合计`/`今日合计` MUST NOT double-count the moved card!
+    client.reset_session();
+    {
+        let mut st = router_state.lock().unwrap();
+        st.active_mac = "aa:bb:cc:11:22:33".to_string();
+        st.json_payload = format!(
+            r#"{{
+              "model_name": "MU3356",
+              "wa_inner_version": "F50ProV1.0.0B28",
+              "cr_version": "MU3356V1.0.0B28",
+              "network_type": "5G",
+              "ppp_status": "ipv4_ipv6_connected",
+              "mc_modem_main_state": "modem_init_complete",
+              "sim_slot": "12",
+              "sim_iccid": "89860222222222222222",
+              "flux_monthly_rx_bytes": "{}",
+              "flux_monthly_tx_bytes": "{}",
+              "flux_monthly_time": "3660"
+            }}"#,
+            18 * GIB,
+            2 * GIB
+        );
+    }
+    vm.refresh_now().await;
+    assert!((vm.traffic_summary(Some(SimCardOption::Sim2)).used_gb - 20.16).abs() < 0.01);
+    assert_eq!(vm.traffic_summary(Some(SimCardOption::Sim2)).quota_gb, 70.0);
+    assert!((vm.traffic_summary(Some(SimCardOption::EsimCT)).used_gb - 3.0).abs() < 0.01);
+    assert_eq!(vm.traffic_summary(Some(SimCardOption::EsimCT)).quota_gb, 50.0);
+    assert_eq!(vm.traffic_summary(Some(SimCardOption::Sim1)).used_bytes, 0);
+    assert_eq!(vm.traffic_summary(Some(SimCardOption::Sim1)).quota_gb, 0.0);
+    assert!((vm.total_traffic_used_gb() - 23.16).abs() < 0.01);
+    assert_eq!(vm.total_today_traffic_used_gb(), 0.0);
+
+    // Step 4b: Moving physical SIM1 (`89860111111111111111`) BACK into old MU3356 immediately restores its
+    //          22.98/130 GB ledger on MU3356 and unbinds it from MU3353!
+    {
+        let mut st = router_state.lock().unwrap();
+        st.json_payload = format!(
+            r#"{{
+              "model_name": "MU3356",
+              "wa_inner_version": "F50ProV1.0.0B28",
+              "cr_version": "MU3356V1.0.0B28",
+              "network_type": "5G",
+              "ppp_status": "ipv4_ipv6_connected",
+              "mc_modem_main_state": "modem_init_complete",
+              "sim_slot": "11",
+              "sim_iccid": "89860111111111111111",
+              "flux_monthly_rx_bytes": "{}",
+              "flux_monthly_tx_bytes": "0",
+              "flux_monthly_time": "300"
+            }}"#,
+            5 * GIB
+        );
+    }
+    vm.refresh_now().await;
+    assert!((vm.traffic_summary(Some(SimCardOption::Sim1)).used_gb - 22.98).abs() < 0.01);
+    assert_eq!(vm.traffic_summary(Some(SimCardOption::Sim1)).quota_gb, 130.0);
+    assert!((vm.total_traffic_used_gb() - 46.14).abs() < 0.01);
+
+    // Verify MU3353's SIM1 slot was automatically unbound when SIM1 moved back to MU3356
+    ledger.set_active_device_scope(Some(&expected_3353_scope), false);
+    assert_eq!(
+        ledger
+            .summary(
+                Some(SimCardOption::Sim1),
+                SimSlotScheme::F50ProDualPhysicalAndEsim,
+                None,
+                t0 + Duration::from_secs(60),
+            )
+            .used_bytes,
+        0
+    );
+    assert_eq!(
+        ledger
+            .summary(
+                Some(SimCardOption::Sim1),
+                SimSlotScheme::F50ProDualPhysicalAndEsim,
+                None,
+                t0 + Duration::from_secs(60),
+            )
+            .quota_gb,
+        0.0
+    );
+    let old_mu3356_scope = format!("mac:{}", ZteCrypto::short_card_hash("aa:bb:cc:11:22:33"));
+    ledger.set_active_device_scope(Some(&old_mu3356_scope), true);
+
+    // Step 4c: Self-healing persisted stale cross-device bindings on reload (upgrade from older build where
+    //          both `mac:OLD` and `mac:NEW` still referenced the moved `iccid:*` in `deviceSlotToCardKey`)
+    {
+        let heal_prefs = Arc::new(InMemoryPreferencesStore::new());
+        let moved_key = format!("iccid:{}", ZteCrypto::short_card_hash("89860111111111111111"));
+        let stay_key = format!("iccid:{}", ZteCrypto::short_card_hash("89860222222222222222"));
+        let ref_secs = mifibar_core::ledger::system_time_to_reference_seconds(t0);
+        let stale_json = format!(
+            r#"{{
+              "lastObservedCardKey": "{stay_key}",
+              "lastActiveSimRaw": "12",
+              "slotToCardKey": {{ "11": "{moved_key}", "12": "{stay_key}" }},
+              "deviceSlotToCardKey": {{
+                "mac:OLD": {{ "11": "{moved_key}", "12": "{stay_key}" }},
+                "mac:NEW": {{ "11": "{moved_key}" }}
+              }},
+              "deviceLastActiveSimRaw": {{ "mac:OLD": "12", "mac:NEW": "11" }},
+              "deviceLastObservedCardKey": {{ "mac:OLD": "{stay_key}", "mac:NEW": "{moved_key}" }},
+              "legacyOwnerDeviceScope": "mac:OLD",
+              "records": {{
+                "{moved_key}": {{
+                  "cardKey": "{moved_key}",
+                  "simOptionRaw": "11",
+                  "usedBytes": {},
+                  "storedCycleKey": 20261201,
+                  "monthlyUsedBytes": {},
+                  "storedMonthKey": 202612,
+                  "dailyUsedBytes": {},
+                  "storedDayKey": 20261218,
+                  "lastRawBytes": {},
+                  "quotaGB": 130.0,
+                  "resetDay": 1,
+                  "storedCycleStart": {ref_secs},
+                  "pendingDropCount": 0,
+                  "needsReanchor": false,
+                  "lastDeviceScope": "mac:NEW"
+                }},
+                "{stay_key}": {{
+                  "cardKey": "{stay_key}",
+                  "simOptionRaw": "12",
+                  "usedBytes": {},
+                  "storedCycleKey": 20261201,
+                  "monthlyUsedBytes": {},
+                  "storedMonthKey": 202612,
+                  "dailyUsedBytes": 0,
+                  "storedDayKey": 20261218,
+                  "lastRawBytes": {},
+                  "quotaGB": 70.0,
+                  "resetDay": 1,
+                  "storedCycleStart": {ref_secs},
+                  "pendingDropCount": 0,
+                  "needsReanchor": false,
+                  "lastDeviceScope": "mac:OLD"
+                }}
+              }}
+            }}"#,
+            23 * GIB,
+            23 * GIB,
+            GIB,
+            2 * GIB,
+            20 * GIB,
+            20 * GIB,
+            20 * GIB
+        );
+        heal_prefs.set_bytes("ledger", stale_json.as_bytes());
+        let healed_ledger = TrafficLedgerStore::new(heal_prefs, "ledger", tz);
+        healed_ledger.set_active_device_scope(Some("mac:OLD"), true);
+        let old_sim1 = healed_ledger.summary(
+            Some(SimCardOption::Sim1),
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            None,
+            t0,
+        );
+        let old_sim2 = healed_ledger.summary(
+            Some(SimCardOption::Sim2),
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            None,
+            t0,
+        );
+        assert_eq!(old_sim1.used_bytes, 0);
+        assert_eq!(old_sim1.quota_gb, 0.0);
+        assert!((old_sim2.used_gb - 20.0).abs() < 0.01);
+        assert_eq!(old_sim2.quota_gb, 70.0);
+        assert!(
+            (healed_ledger.total_current_month_used_gb(
+                &SimCardOption::ALL_CASES,
+                SimSlotScheme::F50ProDualPhysicalAndEsim,
+                t0,
+            ) - 20.0)
+                .abs()
+                < 0.01
+        );
+        assert_eq!(
+            healed_ledger.total_today_used_gb(
+                &SimCardOption::ALL_CASES,
+                SimSlotScheme::F50ProDualPhysicalAndEsim,
+                t0,
+            ),
+            0.0
+        );
+
+        healed_ledger.set_active_device_scope(Some("mac:NEW"), false);
+        let new_sim1 = healed_ledger.summary(
+            Some(SimCardOption::Sim1),
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            None,
+            t0,
+        );
+        assert!((new_sim1.used_gb - 23.0).abs() < 0.01);
+        assert_eq!(new_sim1.quota_gb, 130.0);
+        assert!(
+            (healed_ledger.total_today_used_gb(
+                &SimCardOption::ALL_CASES,
+                SimSlotScheme::F50ProDualPhysicalAndEsim,
+                t0,
+            ) - 1.0)
+                .abs()
+                < 0.01
+        );
+    }
+
+    // Step 5: Connecting a SECOND identical MU3356 unit (`mac: dd:ee:ff:44:55:66`) with a fresh SIM card (`4 GiB` device counter)
+    //         keeps Unit 2 isolated from Unit 1's SIM2 & eSIM while importing Unit 2's initial 4 GiB counter!
+    client.reset_session();
+    {
+        let mut st = router_state.lock().unwrap();
+        st.active_mac = "dd:ee:ff:44:55:66".to_string();
+        st.json_payload = format!(
+            r#"{{
+              "model_name": "MU3356",
+              "wa_inner_version": "F50ProV1.0.0B28",
+              "cr_version": "MU3356V1.0.0B28",
+              "network_type": "5G",
+              "ppp_status": "ipv4_ipv6_connected",
+              "mc_modem_main_state": "modem_init_complete",
+              "sim_slot": "11",
+              "sim_iccid": "89860999999999999999",
+              "flux_monthly_rx_bytes": "{}",
+              "flux_monthly_tx_bytes": "{}",
+              "flux_monthly_time": "900"
+            }}"#,
+            3 * GIB,
+            GIB
+        );
+    }
+    vm.refresh_now().await;
+    assert!((vm.traffic_summary(Some(SimCardOption::Sim1)).used_gb - 4.0).abs() < 0.01);
+    assert_eq!(vm.traffic_summary(Some(SimCardOption::Sim2)).used_bytes, 0);
+    assert_eq!(vm.traffic_summary(Some(SimCardOption::EsimCT)).used_bytes, 0);
+    assert!((vm.total_traffic_used_gb() - 4.0).abs() < 0.01);
+
+    // Verify camelCase JSON parity for persisted multi-device state fields
+    ledger.flush_if_needed(t0 + Duration::from_secs(3600));
+    let raw_json: Value =
+        serde_json::from_slice(&prefs.get_bytes("ledger").unwrap()).unwrap();
+    assert!(raw_json.get("deviceSlotToCardKey").is_some());
+    assert!(raw_json.get("deviceLastActiveSimRaw").is_some());
+    assert!(raw_json.get("deviceLastObservedCardKey").is_some());
+    let expected_legacy_owner =
+        format!("mac:{}", ZteCrypto::short_card_hash("aa:bb:cc:11:22:33"));
+    assert_eq!(
+        raw_json["legacyOwnerDeviceScope"].as_str(),
+        Some(expected_legacy_owner.as_str())
+    );
+}
+
+// ============================================================================
+// 58. MU3353 live-device regressions: non-zero psw_fail_num_str with login_lock_time=258,
+//     standalone station_list/lan_station_list, {} web_http_enstr_set & "0041" UTF-16 hex SMS
+// ============================================================================
+#[tokio::test]
+async fn t58_mu3353_live_device_regressions_cooldown_standalone_stations_and_hex_sms() {
+    let pkcs1_pem = "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEA5wN4S1ZfVk23jmmJ4GMk52cz45UEV3Sd7J7vZkEkTCn4xAwsOMpp\nFyigma8rtM3OvEGQ8ENAFaGPme3oAH2e5tr2zluC5KFicXndXX9bxZCLbuoJJrKM\n/HvIjP28Aye1G9g/olUT7h9yCIg7pLGRHxFlFa1PEMUp3D1Rh2Aj7ccTY7CvpeOv\nyqfaTx712IumezY8xdLFPayJvnW6v89xa241PnJE3V2tRcv4IBR97SpxDHEUI8P7\nKyNmYh8a0tloPdr+2LFK8dOQ3Icg3smLX5RQe5HqYyU7SeW8VYpVgee/aZrsNTRQ\nHVlnrhS8WkVpxvRZ+4419vOBceWrMts1AwIDAQAB\n-----END RSA PUBLIC KEY-----";
+    let rsa_n_hex = "e703784b565f564db78e6989e06324e76733e3950457749dec9eef6641244c29f8c40c2c38ca691728a099af2bb4cdcebc4190f0434015a18f99ede8007d9ee6daf6ce5b82e4a1627179dd5d7f5bc5908b6eea0926b28cfc7bc88cfdbc0327b51bd83fa25513ee1f7208883ba4b1911f116515ad4f10c529dc3d51876023edc71363b0afa5e3afcaa7da4f1ef5d88ba67b363cc5d2c53dac89be75babfcf716b6e353e7244dd5dad45cbf820147ded2a710c711423c3fb2b2366621f1ad2d9683ddafed8b14af1d390dc8720dec98b5f94507b91ea63253b49e5bc558a5581e7bf699aec3534501d5967ae14bc5a4569c6f459fb8e35f6f38171e5ab32db3503";
+    let rsa_d_hex = "8914860774394ce5b9c0539a2000b4e55586a36de0dfd5def789e3cae0dcc0553ed42dd955ab236b3d81e098e2e2210f5d60a1fdf0188b490d78ecb332dd2984bc3b5ac3db5c5b502662fb6cc5833b15b91bd1f2e2039d19d859fa95ad40ec37ba65692ea4c1d1b9bfd9ad5a713178776b66a78d8cba4f8a7025f2af6217642e9c901da14a4a5afc18c1d105de9028c895eb1e506061160d3c6f7b9fab4563c78a3b10c4b5968123490dec28ae806ded23eaf38b0c4886f8d6f5e69c22a7b0469ab000b3dbffdaaf9452ec4e83b5b59148c02c076657e7e9560a01fda433dad9d5ee28b2076afd52eb6fc4f9e417dbcff1220b9a893334f25bb21226027791";
+
+    struct LiveQuirkState {
+        active_zsidn: Option<String>,
+        server_aes_key: Option<Vec<u8>>,
+        rem_attempts: String,
+        lock_time_sec: String,
+    }
+
+    struct LiveQuirkTransport {
+        state: Arc<Mutex<LiveQuirkState>>,
+        pub_pem: String,
+        n_hex: String,
+        d_hex: String,
+        sticker_tok: String,
+    }
+
+    #[async_trait]
+    impl RouterHttpTransport for LiveQuirkTransport {
+        async fn send(
+            &self,
+            request: RouterHttpRequest,
+            _is_write: bool,
+        ) -> Result<RouterHttpResponse, RouterTransportError> {
+            let q = request.query().to_string();
+            let cookie = request
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            let is_authed = {
+                let st = self.state.lock().unwrap();
+                st.active_zsidn
+                    .as_deref()
+                    .is_some_and(|tok| cookie.contains(&format!("zsidn={tok}")))
+            };
+
+            if request.method == "POST" {
+                let body = request
+                    .body
+                    .as_deref()
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or("")
+                    .to_string();
+                let pairs = parse_form_pairs(&body);
+                let pwd_field_key = ["pass", "word"].concat();
+
+                if pairs.get("goformId").map(String::as_str) == Some("LOGIN") {
+                    let expected_digest =
+                        ZteCrypto::login_password_digest(&self.sticker_tok, "LD_QUIRK");
+                    if pairs.get(&pwd_field_key).map(String::as_str)
+                        == Some(expected_digest.as_str())
+                    {
+                        let tok = format!("SID_Q_{}", uuid::Uuid::new_v4());
+                        {
+                            let mut st = self.state.lock().unwrap();
+                            st.active_zsidn = Some(tok.clone());
+                            st.rem_attempts = "5".to_string();
+                            st.lock_time_sec = "299".to_string();
+                        }
+                        return Ok(RouterHttpResponse {
+                            status_code: 200,
+                            headers: vec![(
+                                "Set-Cookie".to_string(),
+                                format!("zsidn={tok}; path=/; HttpOnly"),
+                            )],
+                            body: br#"{"result":"0"}"#.to_vec(),
+                        });
+                    }
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.rem_attempts = "4".to_string();
+                        st.lock_time_sec = "300".to_string();
+                    }
+                    return Ok(RouterHttpResponse::ok_json(r#"{"result":"3"}"#));
+                }
+
+                if pairs.get("goformId").map(String::as_str) == Some("web_http_enstr_set") {
+                    let Some(enstr) = pairs.get("web_enstr") else {
+                        return Ok(RouterHttpResponse::ok_json(r#"{"result":"failure"}"#));
+                    };
+                    let Some(hex_str) =
+                        test_rsa_decrypt_pkcs1_base64(enstr, &self.n_hex, &self.d_hex)
+                    else {
+                        return Ok(RouterHttpResponse::ok_json(r#"{"result":"failure"}"#));
+                    };
+                    let Some(raw_bytes) = hex_to_bytes(&hex_str).filter(|_| is_authed && hex_str.len() == 64) else {
+                        return Ok(RouterHttpResponse::ok_json(r#"{"result":"failure"}"#));
+                    };
+                    self.state.lock().unwrap().server_aes_key = Some(raw_bytes);
+                    // Live `he()` in `service.js` accepts `{}` / non-error JSON 200 OK
+                    return Ok(RouterHttpResponse::ok_json("{}"));
+                }
+                return Ok(RouterHttpResponse::ok_json(r#"{"result":"failure"}"#));
+            }
+
+            if q.contains("cmd=LD") {
+                return Ok(RouterHttpResponse::ok_json(r#"{"LD":"LD_QUIRK"}"#));
+            }
+            if q.contains("cmd=RD") {
+                return Ok(RouterHttpResponse::ok_json(if is_authed {
+                    r#"{"RD":"RD_QUIRK"}"#
+                } else {
+                    r#"{"RD":""}"#
+                }));
+            }
+            if q.contains("cmd=web_crt_get") {
+                if !is_authed {
+                    return Ok(RouterHttpResponse::ok_json(r#"{"web_crt_get":""}"#));
+                }
+                let obj = serde_json::json!({
+                    "result": self.pub_pem,
+                    "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+                    "cr_version": "CR_CNMU3353V1.0.0B12"
+                });
+                return Ok(RouterHttpResponse::ok_json(obj.to_string()));
+            }
+            if q.contains("psw_fail_num_str") && !q.contains("loginfo") {
+                let (rem, lt) = {
+                    let st = self.state.lock().unwrap();
+                    (st.rem_attempts.clone(), st.lock_time_sec.clone())
+                };
+                return Ok(RouterHttpResponse::ok_json(format!(
+                    r#"{{"psw_fail_num_str":"{rem}","login_lock_time":"{lt}"}}"#
+                )));
+            }
+            if q.contains("loginfo") {
+                let (rem, lt) = {
+                    let st = self.state.lock().unwrap();
+                    (st.rem_attempts.clone(), st.lock_time_sec.clone())
+                };
+                let cr = if is_authed { "CR_CNMU3353V1.0.0B12" } else { "" };
+                let log = if is_authed { "ok" } else { "" };
+                return Ok(RouterHttpResponse::ok_json(format!(
+                    r#"{{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"{cr}","loginfo":"{log}","login_lock_time":"{lt}","psw_fail_num_str":"{rem}"}}"#
+                )));
+            }
+            if q == "isTest=false&cmd=station_list" {
+                if !is_authed {
+                    return Ok(RouterHttpResponse::ok_json(r#"{"station_list":""}"#));
+                }
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{"station_list":[{"mac_addr":"9e:3f:42:50:c5:47","hostname":"MacBook-Pro","ip_addr":"192.168.0.23","ssid_index":"2"}]}"#,
+                ));
+            }
+            if q == "isTest=false&cmd=lan_station_list" {
+                if !is_authed {
+                    return Ok(RouterHttpResponse::ok_json(r#"{"lan_station_list":""}"#));
+                }
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{"lan_station_list":[{"mac_addr":"aa:bb:cc:dd:ee:02","hostname":"USB-Client","ip_addr":"192.168.0.55"}]}"#,
+                ));
+            }
+            if q.contains("cmd=hostNameList") {
+                if !is_authed {
+                    return Ok(RouterHttpResponse::ok_json(r#"{"devices":[]}"#));
+                }
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{"devices":[{"mac":"9e:3f:42:50:c5:47","hostname":"我的电脑"}]}"#,
+                ));
+            }
+            if q.contains("cmd=queryDeviceAccessControlList") {
+                if !is_authed {
+                    return Ok(RouterHttpResponse::ok_json("{}"));
+                }
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{"AclMode":"2","WhiteMacList":"","WhiteNameList":"","BlackMacList":"","BlackNameList":""}"#,
+                ));
+            }
+            if q.contains("cmd=sms_capacity_info") {
+                if !is_authed {
+                    return Ok(RouterHttpResponse::ok_json(
+                        r#"{"sms_nv_total":"100","sms_sim_total":"40","sms_nv_rev_total":"0","sms_nv_send_total":"0","sms_nv_draftbox_total":"0","sms_sim_rev_total":"0","sms_sim_send_total":"0","sms_sim_draftbox_total":"0"}"#,
+                    ));
+                }
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{"sms_nv_total":"100","sms_sim_total":"40","sms_nv_rev_total":"1","sms_nv_send_total":"0","sms_nv_draftbox_total":"0","sms_sim_rev_total":"1","sms_sim_send_total":"0","sms_sim_draftbox_total":"0"}"#,
+                ));
+            }
+            if q.contains("cmd=sms_data_total") {
+                let key_opt = self.state.lock().unwrap().server_aes_key.clone();
+                let Some(key) = key_opt.filter(|_| is_authed) else {
+                    return Ok(RouterHttpResponse::ok_json(r#"{"sms_data_total":""}"#));
+                };
+                if q.contains("mem_store=0") {
+                    let enc_sim_num = ZteCrypto::aes256_gcm_red_encrypt("10001", &key, None).unwrap();
+                    let enc_sim_body = ZteCrypto::aes256_gcm_red_encrypt(
+                        &SmsComposerHelper::encode_unicode_hex("SIM历史短信"),
+                        &key,
+                        None,
+                    )
+                    .unwrap();
+                    return Ok(RouterHttpResponse::ok_json(format!(
+                        r#"{{"messages":[{{"id":"2","number":"{enc_sim_num}","content":"{enc_sim_body}","date":"26,12,17,12,00,00,+32","tag":"0","received_all_concat_sms":"1"}}]}}"#
+                    )));
+                }
+                let enc_nv_num = ZteCrypto::aes256_gcm_red_encrypt("10000", &key, None).unwrap();
+                let enc_nv_body = ZteCrypto::aes256_gcm_red_encrypt("5427", &key, None).unwrap();
+                let enc_alpha_body = ZteCrypto::aes256_gcm_red_encrypt("0041", &key, None).unwrap();
+                return Ok(RouterHttpResponse::ok_json(format!(
+                    r#"{{"messages":[{{"id":"9","number":"{enc_nv_num}","content":"{enc_nv_body}","date":"26,12,18,17,35,00,+32","tag":"1","received_all_concat_sms":"1"}},{{"id":"8","number":"CMCC","content":"{enc_alpha_body}","date":"26,12,18,17,30,00,+32","tag":"0","received_all_concat_sms":"1"}}]}}"#
+                )));
+            }
+
+            if is_authed {
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{
+                      "model_name": "MU3353",
+                      "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+                      "cr_version": "CR_CNMU3353V1.0.0B12",
+                      "hardware_version": "MU3353HW1.0",
+                      "network_type": "SA",
+                      "ppp_status": "ipv4_ipv6_connected",
+                      "mc_modem_main_state": "modem_init_complete",
+                      "network_signalbar": "4",
+                      "network_provider_fullname": "CT",
+                      "simcard_active_slot_temp_web": "0",
+                      "usim_esim_type": "usim1_ct_cu_usim2",
+                      "sim_iccid": "89860324991234567890",
+                      "ThermSensorTemp_0": "45",
+                      "flux_monthly_rx_bytes": "1073741824",
+                      "flux_monthly_tx_bytes": "536870912",
+                      "flux_monthly_time": "3600",
+                      "sms_unread_num": "0",
+                      "sms_dev_unread_num": "1",
+                      "sms_sim_unread_num": "0",
+                      "Z5g_rsrp": "-96",
+                      "Z5g_rsrq": "-16",
+                      "Z5g_SINR": "-4",
+                      "network_Z5g_CELLINFO_band": "n1",
+                      "ppp_qci": "9",
+                      "ppp_5g_dl_qam": "QPSK",
+                      "ppp_5g_ul_qam": "64QAM",
+                      "user_ip_addr": "192.168.0.23",
+                      "station_list": ""
+                    }"#,
+                ));
+            }
+            Ok(RouterHttpResponse::ok_json(
+                r#"{
+                  "model_name": "MU3353",
+                  "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+                  "cr_version": "",
+                  "network_type": "SA",
+                  "ppp_status": "ipv4_ipv6_connected",
+                  "mc_modem_main_state": "modem_init_complete",
+                  "network_signalbar": "4",
+                  "network_provider_fullname": "CT",
+                  "simcard_active_slot_temp_web": "0",
+                  "usim_esim_type": "usim1_ct_cu_usim2",
+                  "flux_monthly_rx_bytes": "",
+                  "flux_monthly_tx_bytes": "",
+                  "sms_unread_num": "0",
+                  "Z5g_rsrp": "-96",
+                  "station_list": ""
+                }"#,
+            ))
+        }
+
+        fn reset_cookies(&self) {
+            let mut st = self.state.lock().unwrap();
+            st.active_zsidn = None;
+            st.server_aes_key = None;
+        }
+    }
+
+    let tz = CivilTimeZone::utc_plus_hours(8);
+    let t0 = tz.make_time(2026, 12, 18, 17, 30, 0).unwrap();
+    let clock_now = Arc::new(Mutex::new(t0));
+    let clock_for_client = clock_now.clone();
+    let clock_for_vm = clock_now.clone();
+
+    let quirk_state = Arc::new(Mutex::new(LiveQuirkState {
+        active_zsidn: None,
+        server_aes_key: None,
+        rem_attempts: "5".to_string(),
+        lock_time_sec: "258".to_string(),
+    }));
+    let sticker_tok = mock_input("sticker_ok_3353");
+    let old_bad_tok = mock_input("old_wrong_3356");
+    let transport = Arc::new(LiveQuirkTransport {
+        state: quirk_state.clone(),
+        pub_pem: pkcs1_pem.to_string(),
+        n_hex: rsa_n_hex.to_string(),
+        d_hex: rsa_d_hex.to_string(),
+        sticker_tok: sticker_tok.clone(),
+    });
+    let creds = Arc::new(InMemoryCredentialStore::with_initial([(
+        "192.168.0.1",
+        old_bad_tok.as_str(),
+    )]));
+    let client = RouterClient::new(transport, creds.clone(), 1_000_000)
+        .with_now_provider(move || *clock_for_client.lock().unwrap());
+    let prefs = Arc::new(InMemoryPreferencesStore::new());
+    let ledger = TrafficLedgerStore::new(prefs.clone(), "ledger.quirk", tz);
+    let local_id = LocalNetworkIdentity {
+        ipv4_addresses: ["192.168.0.23".to_string()].into_iter().collect(),
+        mac_addresses_lower: ["9e:3f:42:50:c5:47".to_string()].into_iter().collect(),
+    };
+    let monitor = GatewayRouteMonitor::new(
+        Some(Arc::new(|| vec!["192.168.0.1".to_string()])),
+        Some(Arc::new(|ip| ip == "192.168.0.1")),
+    )
+    .with_local_identity_override(Arc::new(move || local_id.clone()))
+    .with_gateway_mac_override(Arc::new(|_| Some("5c:ff:a9:73:05:15".to_string())));
+
+    let vm = MiFiViewModel::new(
+        prefs,
+        creds,
+        client.clone(),
+        ledger,
+        MiFiViewModelOptions {
+            route_monitor: monitor,
+            background_sampling: BackgroundSamplingConfig::disabled(),
+            now_provider: Arc::new(move || *clock_for_vm.lock().unwrap()),
+            ..Default::default()
+        },
+    );
+    vm.popover_did_open();
+
+    // 1. Stale old-router password fails once (`rem_attempts = 4`, `lock_time_sec = 300`):
+    //    MUST report BadPassword ("密码错误"), NOT false "保护冷却"!
+    vm.refresh_now().await;
+    let err1 = vm
+        .snapshot()
+        .and_then(|s| s.read_auth_error_message)
+        .unwrap_or_default();
+    assert!(!err1.contains("保护冷却"));
+    assert!(err1.contains("密码错误"));
+
+    // 2. Saving right password while `lock_time_sec == 300` & `rem_attempts == 4` succeeds immediately
+    //    and populates standalone `station_list`+`lan_station_list` devices + `"0041"` -> `"A"` & SIM SMS!
+    assert!(
+        vm.save_and_test_connection("192.168.0.1", Some(&sticker_tok))
+            .await
+    );
+    let snap2 = vm.snapshot().unwrap();
+    assert!(snap2.read_auth_error_message.is_none());
+    assert_eq!(snap2.cpu_temp_c, Some(45));
+    assert_eq!(snap2.unread_sms_count, 1);
+    let devs = vm.online_devices();
+    assert_eq!(devs.len(), 2);
+    assert_eq!(devs[0].name, "我的电脑");
+    assert!(devs[0].is_self);
+    assert_eq!(devs[1].name, "USB-Client");
+    let sms = vm.sms_items();
+    assert_eq!(sms.len(), 3);
+    assert_eq!(sms[0].body, "吧");
+    assert_eq!(sms[1].number, "CMCC");
+    assert_eq!(sms[1].body, "A");
+    assert_eq!(sms[2].body, "SIM历史短信");
+
+    // 3. Browser Web UI kicks `active_zsidn` while `login_lock_time == "258"` and `psw_fail_num_str == "5"`:
+    //    re-authenticates seamlessly without false "保护冷却"
+    {
+        let mut st = quirk_state.lock().unwrap();
+        st.active_zsidn = None;
+        st.server_aes_key = None;
+        st.lock_time_sec = "258".to_string();
+        st.rem_attempts = "5".to_string();
+    }
+    vm.refresh_now().await;
+    let snap3 = vm.snapshot().unwrap();
+    assert!(snap3.read_auth_error_message.is_none());
+    assert_eq!(snap3.cpu_temp_c, Some(45));
+    assert_eq!(vm.online_devices().len(), 2);
+
+    // 4. Genuine 5-strike lockout (`psw_fail_num_str == "0"`, `login_lock_time == "120"`) DOES latch "保护冷却",
+    //    ticks down remaining seconds, and automatically expires on ordinary poll without re-entering password!
+    {
+        let mut st = quirk_state.lock().unwrap();
+        st.active_zsidn = None;
+        st.server_aes_key = None;
+        st.rem_attempts = "0".to_string();
+        st.lock_time_sec = "120".to_string();
+    }
+    vm.refresh_now().await;
+    assert!(
+        vm.snapshot()
+            .and_then(|s| s.read_auth_error_message)
+            .is_some_and(|m| m.contains("保护冷却"))
+    );
+
+    {
+        let mut st = quirk_state.lock().unwrap();
+        st.rem_attempts = "5".to_string();
+        st.lock_time_sec = "-1".to_string();
+    }
+    *clock_now.lock().unwrap() = t0 + Duration::from_secs(60);
+    let still_cooling = client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert!(
+        still_cooling
+            .snapshot
+            .read_auth_error_message
+            .is_some_and(|m| m.contains("60"))
+    );
+
+    *clock_now.lock().unwrap() = t0 + Duration::from_secs(125);
+    let auto_unlocked = client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert!(auto_unlocked.snapshot.read_auth_error_message.is_none());
+    assert_eq!(auto_unlocked.snapshot.cpu_temp_c, Some(45));
+    vm.popover_did_close();
+}
+
+// ============================================================================
+// 59. MU3353 write fixes: EDIT_HOSTNAME preserves station_list MAC casing,
+//     exact-case hostNameList precedence, single-line/escaped/raw-LF SPKI PEM,
+//     session-reuse cr_version refresh & zero plaintext SEND_SMS fallback
+// ============================================================================
+#[tokio::test]
+async fn t59_mu3353_rename_case_preservation_and_red_encrypt_sms_hardening() {
+    let spki_pem_multiline = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5wN4S1ZfVk23jmmJ4GMk\n52cz45UEV3Sd7J7vZkEkTCn4xAwsOMppFyigma8rtM3OvEGQ8ENAFaGPme3oAH2e\n5tr2zluC5KFicXndXX9bxZCLbuoJJrKM/HvIjP28Aye1G9g/olUT7h9yCIg7pLGR\nHxFlFa1PEMUp3D1Rh2Aj7ccTY7CvpeOvyqfaTx712IumezY8xdLFPayJvnW6v89x\na241PnJE3V2tRcv4IBR97SpxDHEUI8P7KyNmYh8a0tloPdr+2LFK8dOQ3Icg3smL\nX5RQe5HqYyU7SeW8VYpVgee/aZrsNTRQHVlnrhS8WkVpxvRZ+4419vOBceWrMts1\nAwIDAQAB\n-----END PUBLIC KEY-----";
+    let spki_pem_single_line = spki_pem_multiline.replace('\n', "");
+    let spki_pem_escaped_nl = spki_pem_multiline.replace('\n', "\\n");
+    let spki_bare_b64 = spki_pem_single_line
+        .trim_start_matches("-----BEGIN PUBLIC KEY-----")
+        .trim_end_matches("-----END PUBLIC KEY-----")
+        .to_string();
+    let spki_der = base64::engine::general_purpose::STANDARD
+        .decode(&spki_bare_b64)
+        .unwrap();
+    let mut spki_hex = String::with_capacity(spki_der.len() * 2);
+    for b in &spki_der {
+        use std::fmt::Write;
+        let _ = write!(&mut spki_hex, "{b:02x}");
+    }
+
+    let sample_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    for variant in [
+        spki_pem_multiline,
+        spki_pem_single_line.as_str(),
+        spki_pem_escaped_nl.as_str(),
+        spki_bare_b64.as_str(),
+        spki_hex.as_str(),
+    ] {
+        let ct = ZteCrypto::rsa_encrypt_pkcs1_base64(sample_secret, variant).unwrap();
+        assert!(!ct.is_empty());
+    }
+
+    struct WriteFixState {
+        active_zsidn: Option<String>,
+        crt_mode: String,
+        omit_cr_on_loginfo: bool,
+        fail_next_send_sms: bool,
+        host_entries: Vec<(String, String)>,
+        last_rename_mac: Option<String>,
+        send_sms_bodies: Vec<String>,
+        web_enstr_count: usize,
+    }
+    struct WriteFixTransport {
+        state: Arc<Mutex<WriteFixState>>,
+        spki_multiline: String,
+        spki_single: String,
+    }
+    fn decode_form_val(raw: &str) -> String {
+        let bytes = raw.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let Ok(h) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                    if let Ok(v) = u8::from_str_radix(h, 16) {
+                        out.push(v);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+    #[async_trait]
+    impl RouterHttpTransport for WriteFixTransport {
+        async fn send(
+            &self,
+            request: RouterHttpRequest,
+            _is_write: bool,
+        ) -> Result<RouterHttpResponse, RouterTransportError> {
+            let q = request.query().to_string();
+            let cookie = request
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            let is_authed = {
+                let st = self.state.lock().unwrap();
+                st.active_zsidn
+                    .as_deref()
+                    .is_some_and(|tok| cookie.contains(&format!("zsidn={tok}")))
+            };
+
+            if request.method == "POST" {
+                let body = request
+                    .body
+                    .as_deref()
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or("")
+                    .to_string();
+                let mut pairs = std::collections::HashMap::new();
+                for kv in body.split('&') {
+                    if let Some((k, v)) = kv.split_once('=') {
+                        pairs.insert(decode_form_val(k), decode_form_val(v));
+                    }
+                }
+                if pairs.get("goformId").map(String::as_str) == Some("LOGIN") {
+                    let tok = "SID_WF_WIN_1".to_string();
+                    self.state.lock().unwrap().active_zsidn = Some(tok.clone());
+                    return Ok(RouterHttpResponse {
+                        status_code: 200,
+                        headers: vec![("Set-Cookie".to_string(), format!("zsidn={tok}; HttpOnly"))],
+                        body: br#"{"result":"0"}"#.to_vec(),
+                    });
+                }
+                let expected_ad = ZteCrypto::write_ad_signature(
+                    "BD_CNMU3353V1.0.0B12",
+                    "CR_CNMU3353V1.0.0B12",
+                    "RD_WF_3353",
+                );
+                if !is_authed || pairs.get("AD").map(String::as_str) != Some(expected_ad.as_str()) {
+                    return Ok(RouterHttpResponse::ok_json(r#"{"result":"failure"}"#));
+                }
+                if pairs.get("goformId").map(String::as_str) == Some("EDIT_HOSTNAME") {
+                    let mac = pairs.get("mac").cloned().unwrap_or_default();
+                    let host = pairs.get("hostname").cloned().unwrap_or_default();
+                    let mut st = self.state.lock().unwrap();
+                    st.last_rename_mac = Some(mac.clone());
+                    if let Some(slot) = st.host_entries.iter_mut().find(|(m, _)| *m == mac) {
+                        slot.1 = host;
+                    } else {
+                        st.host_entries.push((mac, host));
+                    }
+                    return Ok(RouterHttpResponse::ok_json(r#"{"result":"success"}"#));
+                }
+                if pairs.get("goformId").map(String::as_str) == Some("web_http_enstr_set") {
+                    if pairs
+                        .get("web_enstr")
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        self.state.lock().unwrap().web_enstr_count += 1;
+                        return Ok(RouterHttpResponse::ok_json(r#"{"result":"success"}"#));
+                    }
+                    return Ok(RouterHttpResponse::ok_json(r#"{"result":"failure"}"#));
+                }
+                if pairs.get("goformId").map(String::as_str) == Some("SEND_SMS") {
+                    let should_fail = {
+                        let mut st = self.state.lock().unwrap();
+                        st.send_sms_bodies.push(body.clone());
+                        if st.fail_next_send_sms {
+                            st.fail_next_send_sms = false;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_fail {
+                        return Ok(RouterHttpResponse::ok_json(r#"{"result":"failure"}"#));
+                    }
+                    // Plaintext phone / UTF-16 hex must NEVER appear on wire for MU3353
+                    let num = pairs.get("Number").map(String::as_str).unwrap_or("");
+                    let msg = pairs.get("MessageBody").map(String::as_str).unwrap_or("");
+                    let ok = num != "18066084615" && msg != "4F60597D" && !num.is_empty() && !msg.is_empty();
+                    return Ok(RouterHttpResponse::ok_json(if ok {
+                        r#"{"result":"success"}"#
+                    } else {
+                        r#"{"result":"failure"}"#
+                    }));
+                }
+                return Ok(RouterHttpResponse::ok_json(r#"{"result":"failure"}"#));
+            }
+
+            if q.contains("cmd=LD") {
+                return Ok(RouterHttpResponse::ok_json(r#"{"LD":"LD_WF"}"#));
+            }
+            if q.contains("cmd=RD") {
+                return Ok(RouterHttpResponse::ok_json(r#"{"RD":"RD_WF_3353"}"#));
+            }
+            if q.contains("cmd=sms_cmd_status_info") {
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{"sms_cmd_status_result":"3"}"#,
+                ));
+            }
+            if q == "isTest=false&cmd=wa_inner_version,cr_version&multi_data=1" {
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{"wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12"}"#,
+                ));
+            }
+            if q.contains("cmd=web_crt_get") {
+                let mode = self.state.lock().unwrap().crt_mode.clone();
+                if mode == "empty" {
+                    return Ok(RouterHttpResponse::ok_json(r#"{"web_crt_get":""}"#));
+                }
+                if mode == "web_crt_get_key" {
+                    return Ok(RouterHttpResponse::ok_json(format!(
+                        r#"{{"web_crt_get":"{}"}}"#,
+                        self.spki_single
+                    )));
+                }
+                let raw_lf_json = format!(
+                    "{{\"result\":\"{}\",\"wa_inner_version\":\"BD_CNMU3353V1.0.0B12\",\"cr_version\":\"CR_CNMU3353V1.0.0B12\"}}",
+                    self.spki_multiline
+                );
+                return Ok(RouterHttpResponse::ok_json(raw_lf_json));
+            }
+            if q.contains("loginfo") {
+                let omit_cr = self.state.lock().unwrap().omit_cr_on_loginfo;
+                let cr = if is_authed && !omit_cr {
+                    "CR_CNMU3353V1.0.0B12"
+                } else {
+                    ""
+                };
+                let log = if is_authed { "ok" } else { "" };
+                return Ok(RouterHttpResponse::ok_json(format!(
+                    r#"{{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"{cr}","loginfo":"{log}","login_lock_time":"-1","psw_fail_num_str":"5"}}"#
+                )));
+            }
+            if q == "isTest=false&cmd=station_list" {
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{"station_list":[{"mac_addr":"9E:3F:42:50:C5:47","hostname":"MacBook-Pro","ip_addr":"192.168.0.23","ssid_index":"2"}]}"#,
+                ));
+            }
+            if q == "isTest=false&cmd=lan_station_list" {
+                return Ok(RouterHttpResponse::ok_json(r#"{"lan_station_list":[]}"#));
+            }
+            if q.contains("cmd=hostNameList") {
+                let entries: Vec<String> = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .host_entries
+                    .iter()
+                    .map(|(m, h)| format!(r#"{{"mac":"{m}","hostname":"{h}"}}"#))
+                    .collect();
+                return Ok(RouterHttpResponse::ok_json(format!(
+                    r#"{{"devices":[{}]}}"#,
+                    entries.join(",")
+                )));
+            }
+            if q.contains("cmd=queryDeviceAccessControlList") {
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{"AclMode":"2","WhiteMacList":"","WhiteNameList":"","BlackMacList":"","BlackNameList":""}"#,
+                ));
+            }
+            Ok(RouterHttpResponse::ok_json(
+                r#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12","network_type":"SA","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","simcard_active_slot_temp_web":"0","usim_esim_type":"PSIM;CT;CU","flux_monthly_rx_bytes":"100","flux_monthly_tx_bytes":"50","station_list":""}"#,
+            ))
+        }
+
+        fn reset_cookies(&self) {
+            self.state.lock().unwrap().active_zsidn = None;
+        }
+    }
+
+    let state = Arc::new(Mutex::new(WriteFixState {
+        active_zsidn: None,
+        crt_mode: "raw_lf_result".to_string(),
+        omit_cr_on_loginfo: false,
+        fail_next_send_sms: false,
+        host_entries: vec![
+            ("9E:3F:42:50:C5:47".to_string(), "大写匹配名".to_string()),
+            ("9e:3f:42:50:c5:47".to_string(), "旧小写残留名".to_string()),
+        ],
+        last_rename_mac: None,
+        send_sms_bodies: Vec::new(),
+        web_enstr_count: 0,
+    }));
+    let transport = Arc::new(WriteFixTransport {
+        state: state.clone(),
+        spki_multiline: spki_pem_multiline.to_string(),
+        spki_single: spki_pem_single_line.clone(),
+    });
+    let tok = mock_input("admin_wf_ok");
+    let creds = Arc::new(InMemoryCredentialStore::with_initial([(
+        "192.168.0.1",
+        tok.as_str(),
+    )]));
+    let tz = CivilTimeZone::utc_plus_hours(8);
+    let client = RouterClient::new(transport, creds.clone(), 1_000_000);
+    let prefs = Arc::new(InMemoryPreferencesStore::new());
+    let ledger = TrafficLedgerStore::new(prefs.clone(), "ledger.wf", tz);
+    let local_id = LocalNetworkIdentity {
+        ipv4_addresses: ["192.168.0.23".to_string()].into_iter().collect(),
+        mac_addresses_lower: ["9e:3f:42:50:c5:47".to_string()].into_iter().collect(),
+    };
+    let monitor = GatewayRouteMonitor::new(
+        Some(Arc::new(|| vec!["192.168.0.1".to_string()])),
+        Some(Arc::new(|ip| ip == "192.168.0.1")),
+    )
+    .with_local_identity_override(Arc::new(move || local_id.clone()))
+    .with_gateway_mac_override(Arc::new(|_| Some("5c:ff:a9:73:05:99".to_string())));
+    let vm = MiFiViewModel::new(
+        prefs,
+        creds,
+        client.clone(),
+        ledger,
+        MiFiViewModelOptions {
+            route_monitor: monitor,
+            background_sampling: BackgroundSamplingConfig::disabled(),
+            ..Default::default()
+        },
+    );
+    vm.popover_did_open();
+    vm.set_selected_tab(MainTab::Devices);
+    vm.refresh_now().await;
+
+    // 1. Exact-case `hostNameList` match wins over trailing stale lowercase entry
+    let dev = vm.online_devices().first().cloned().unwrap();
+    assert_eq!(dev.wire_mac, "9e:3f:42:50:c5:47");
+    assert_eq!(dev.raw_wire_mac, "9E:3F:42:50:C5:47");
+    assert_eq!(dev.name, "大写匹配名");
+
+    // 2. Rename submits preserved uppercase MAC (`9E:3F:42:50:C5:47`) so Web UI matches case-sensitively
+    assert!(vm.rename_device(&dev, "书房 Mac").await);
+    assert_eq!(
+        state.lock().unwrap().last_rename_mac.as_deref(),
+        Some("9E:3F:42:50:C5:47")
+    );
+    assert_eq!(vm.online_devices()[0].name, "书房 Mac");
+    vm.popover_did_close();
+
+    // 3. `send_sms` succeeds with raw-LF `web_crt_get` JSON AND session-reuse `loginfo` omitting `cr_version`
+    state.lock().unwrap().omit_cr_on_loginfo = true;
+    client
+        .send_sms(
+            "192.168.0.1",
+            "18066084615",
+            "你好",
+            Some(SimCardOption::Sim1),
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            0,
+            100,
+            false,
+            SystemTime::UNIX_EPOCH,
+            tz,
+        )
+        .await
+        .unwrap();
+    assert!(state.lock().unwrap().web_enstr_count >= 1);
+
+    // 4. Server rejection evicts key without auto-retrying POST; next manual send re-negotiates via `web_crt_get` key
+    let sms_before_fail = state.lock().unwrap().send_sms_bodies.len();
+    let enstr_before_fail = state.lock().unwrap().web_enstr_count;
+    {
+        let mut st = state.lock().unwrap();
+        st.fail_next_send_sms = true;
+        st.crt_mode = "web_crt_get_key".to_string();
+    }
+    let fail_err = client
+        .send_sms(
+            "192.168.0.1",
+            "18066084615",
+            "测试1",
+            Some(SimCardOption::Sim1),
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            0,
+            100,
+            false,
+            SystemTime::UNIX_EPOCH,
+            tz,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(fail_err, RouterClientError::WriteRejected(_)));
+    assert_eq!(state.lock().unwrap().send_sms_bodies.len(), sms_before_fail + 1);
+
+    client
+        .send_sms(
+            "192.168.0.1",
+            "18066084615",
+            "测试2",
+            Some(SimCardOption::Sim1),
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            0,
+            100,
+            false,
+            SystemTime::UNIX_EPOCH,
+            tz,
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.lock().unwrap().web_enstr_count, enstr_before_fail + 1);
+
+    // 5. Empty `web_crt_get` on MU3353 MUST fail explicitly and NEVER fall back to plaintext `SEND_SMS`
+    client.reset_session();
+    state.lock().unwrap().crt_mode = "empty".to_string();
+    let count_before_blocked = state.lock().unwrap().send_sms_bodies.len();
+    let blocked_err = client
+        .send_sms(
+            "192.168.0.1",
+            "18066084615",
+            "禁止明文",
+            Some(SimCardOption::Sim1),
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            0,
+            100,
+            false,
+            SystemTime::UNIX_EPOCH,
+            tz,
+        )
+        .await
+        .unwrap_err();
+    match blocked_err {
+        RouterClientError::WriteRejected(msg) => assert!(msg.contains("短信加密通道协商失败")),
+        other => panic!("expected WriteRejected, got {other:?}"),
+    }
+    assert_eq!(state.lock().unwrap().send_sms_bodies.len(), count_before_blocked);
+}
+
+#[test]
+fn t60_mu3353_carrier_code_normalization_and_idle_qam_zero_guard() {
+    let cases = [
+        ("CT", "中国电信"),
+        ("ct", "中国电信"),
+        ("CHN-CT", "中国电信"),
+        ("CMCC", "中国移动"),
+        ("CUCC", "中国联通"),
+        ("CBN", "中国广电"),
+        ("SoftBank", "SoftBank"),
+        ("", "未注册运营商"),
+    ];
+    for (raw, expected) in cases {
+        let json = format!(
+            r#"{{
+              "model_name": "MU3353",
+              "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+              "cr_version": "CR_CNMU3353V1.0.0B12",
+              "network_type": "SA",
+              "ppp_status": "ipv4_ipv6_connected",
+              "mc_modem_main_state": "modem_init_complete",
+              "network_signalbar": "4",
+              "network_provider_fullname": "{raw}",
+              "simcard_active_slot_temp_web": "0",
+              "usim_esim_type": "usim1_ct_cu",
+              "Z5g_rsrp": "-105",
+              "Z5g_SINR": "-5",
+              "Z5g_rsrq": "-17",
+              "network_Z5g_CELLINFO_band": "1",
+              "ppp_qci": "9",
+              "ppp_5g_dl_qam": "0",
+              "ppp_5g_ul_qam": "0"
+            }}"#
+        );
+        let parsed = TelemetryParser::parse_overview(json.as_bytes(), None).unwrap();
+        assert_eq!(parsed.snapshot.carrier_name, expected);
+        assert_eq!(parsed.snapshot.modulation_summary, "调制 —");
+        assert_eq!(parsed.snapshot.compact_modulation_text, None);
+    }
+
+    // Verify `MU3353_CMD_LIST` stays within GoAhead 680B budget and parses 5G SA/NSA `bandwidth` / `nr5g_nsa_bandwidth`
+    assert!(TelemetryParser::MU3353_CMD_LIST.len() <= 680);
+    let mu3353_fields: HashSet<&str> = TelemetryParser::MU3353_CMD_LIST.split(',').collect();
+    assert!(mu3353_fields.contains("bandwidth"));
+    assert!(mu3353_fields.contains("nr5g_nsa_bandwidth"));
+
+    let bw_cases = [
+        ("SA", "40", "", "N1 · 40MHz"),
+        ("SA", "40MHz", "", "N1 · 40MHz"),
+        ("SA", "100 MHz", "", "N1 · 100MHz"),
+        ("SA", "40000", "", "N1 · 40MHz"),
+        ("SA", "0", "", "N1"),
+        ("ENDC", "20", "100MHz", "B3+N1 · 100MHz"),
+    ];
+    for (net_type, bw, nsa_bw, expected_band) in bw_cases {
+        let json = format!(
+            r#"{{
+              "model_name": "MU3353",
+              "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+              "cr_version": "CR_CNMU3353V1.0.0B12",
+              "network_type": "{net_type}",
+              "ppp_status": "ipv4_ipv6_connected",
+              "mc_modem_main_state": "modem_init_complete",
+              "network_signalbar": "4",
+              "network_provider_fullname": "CT",
+              "simcard_active_slot_temp_web": "0",
+              "usim_esim_type": "usim1_ct_cu",
+              "Z5g_rsrp": "-97",
+              "Z5g_SINR": "-4",
+              "Z5g_rsrq": "-17",
+              "network_Z5g_CELLINFO_band": "1",
+              "wan_active_band": "LTE BAND 3",
+              "bandwidth": "{bw}",
+              "nr5g_nsa_bandwidth": "{nsa_bw}",
+              "ppp_qci": "9"
+            }}"#
+        );
+        let parsed = TelemetryParser::parse_overview(json.as_bytes(), None).unwrap();
+        assert_eq!(parsed.snapshot.band_summary, expected_band);
+        assert_eq!(parsed.snapshot.qci_label.as_deref(), Some("QCI 9"));
+    }
+}
+
+// ============================================================================
+// 61. S3 + S5 + M6 + Low#2: Upgrade-safe init scope, ARP sticky retention &
+//     model->mac upgrade, cross-device delayed ICCID & MU3353 offline preconfig
+// ============================================================================
+#[tokio::test]
+async fn t61_ledger_upgrade_init_safe_scope_retention_model_to_mac_cross_device_delay_and_preconfig() {
+    let tz = CivilTimeZone::utc_plus_hours(8);
+    let t0 = tz.make_time(2026, 12, 18, 12, 0, 0).unwrap();
+    const GIB: u64 = 1_073_741_824;
+
+    fn make_v117_upgrade_fixtures(
+        tz: CivilTimeZone,
+        t0: SystemTime,
+    ) -> (Arc<InMemoryPreferencesStore>, TrafficLedgerStore) {
+        let prefs = Arc::new(InMemoryPreferencesStore::new());
+        let seed_ledger = TrafficLedgerStore::new(prefs.clone(), "ledger", tz);
+        seed_ledger.save_quota(
+            SimCardOption::Sim1,
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            130.0,
+            1,
+            t0,
+        );
+        seed_ledger.ingest_reading(
+            Some(SimCardOption::Sim1),
+            "89860111111111111111",
+            "modem_init_complete",
+            false,
+            Some(21 * GIB),
+            Some(0),
+            Some(1000),
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            t0,
+        );
+        seed_ledger.save_quota(
+            SimCardOption::Sim2,
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            70.0,
+            1,
+            t0,
+        );
+        seed_ledger.ingest_reading(
+            Some(SimCardOption::Sim2),
+            "89860222222222222222",
+            "modem_init_complete",
+            false,
+            Some(20 * GIB),
+            Some(0),
+            Some(1000),
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            t0,
+        );
+        seed_ledger.calibrate_usage(
+            SimCardOption::Sim2,
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            20.0,
+            Some(20 * GIB),
+            true,
+            t0,
+        );
+        seed_ledger.save_quota(
+            SimCardOption::EsimCT,
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            50.0,
+            1,
+            t0,
+        );
+        seed_ledger.calibrate_usage(
+            SimCardOption::EsimCT,
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            3.0,
+            Some(3 * GIB),
+            true,
+            t0,
+        );
+        seed_ledger.flush_if_needed(t0);
+
+        let mut cached_snap = TelemetryParser::parse_overview(
+            br#"{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","network_type":"5G","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","sim_slot":"12","sim_iccid":"89860222222222222222"}"#,
+            None,
+        )
+        .unwrap()
+        .snapshot;
+        cached_snap.read_auth_error_message = Some("stale transient error".to_string());
+        prefs.set_string(pref_keys::GATEWAY_IP, "192.168.0.1");
+        prefs.set_string(pref_keys::CACHED_SNAPSHOT_IP, "192.168.0.1");
+        prefs.set_bytes(
+            pref_keys::CACHED_SNAPSHOT,
+            &serde_json::to_vec(&cached_snap).unwrap(),
+        );
+        prefs.remove(pref_keys::CACHED_DEVICE_SCOPE);
+        let ledger = TrafficLedgerStore::new(prefs.clone(), "ledger", tz);
+        (prefs, ledger)
+    }
+
+    // S3-A: Offline upgrade launch (ARP None) clears stale readAuthErrorMessage & keeps active_device_scope=None,
+    //       then reconnecting to real MU3356 preserves SIM1/SIM2/eSIM!
+    {
+        let (prefs, ledger) = make_v117_upgrade_fixtures(tz, t0);
+        let arp_mac: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let arp_for_mon = arp_mac.clone();
+        let transport = Arc::new(MockTransport::new());
+        transport.set_handler(move |_| {
+            Ok((
+                200,
+                format!(
+                    r#"{{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","network_type":"5G","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","sim_slot":"12","sim_iccid":"89860222222222222222","flux_monthly_rx_bytes":"{}","flux_monthly_tx_bytes":"0","flux_monthly_time":"1100"}}"#,
+                    20 * GIB
+                ),
+            ))
+        });
+        let creds = Arc::new(InMemoryCredentialStore::default());
+        let client = RouterClient::new(transport, creds.clone(), 1_000_000);
+        let monitor = GatewayRouteMonitor::new(
+            Some(Arc::new(|| vec!["192.168.0.1".to_string()])),
+            Some(Arc::new(|ip| ip == "192.168.0.1")),
+        )
+        .with_gateway_mac_override(Arc::new(move |_| arp_for_mon.lock().unwrap().clone()));
+
+        let vm = MiFiViewModel::new(
+            prefs.clone(),
+            creds,
+            client,
+            ledger.clone(),
+            MiFiViewModelOptions {
+                route_monitor: monitor,
+                background_sampling: BackgroundSamplingConfig::disabled(),
+                now_provider: Arc::new(move || t0),
+                ..Default::default()
+            },
+        );
+        assert!(vm.snapshot().unwrap().read_auth_error_message.is_none());
+        assert_eq!(ledger.active_device_scope(), None);
+        assert_eq!(prefs.get_string(pref_keys::CACHED_DEVICE_SCOPE), None);
+        assert!((vm.traffic_summary(Some(SimCardOption::EsimCT)).used_gb - 3.0).abs() < 0.01);
+
+        *arp_mac.lock().unwrap() = Some("AA:BB:CC:11:22:33".to_string());
+        vm.refresh_now().await;
+        let expected_old_scope = format!("mac:{}", ZteCrypto::short_card_hash("aa:bb:cc:11:22:33"));
+        assert_eq!(
+            ledger.active_device_scope().as_deref(),
+            Some(expected_old_scope.as_str())
+        );
+        assert!((vm.traffic_summary(Some(SimCardOption::Sim1)).used_gb - 21.0).abs() < 0.01);
+        assert!((vm.traffic_summary(Some(SimCardOption::Sim2)).used_gb - 20.0).abs() < 0.01);
+        assert!((vm.traffic_summary(Some(SimCardOption::EsimCT)).used_gb - 3.0).abs() < 0.01);
+    }
+
+    // S3-B: Upgrading while connected to brand-new MU3353 MUST NOT hijack old MU3356 legacy ledger!
+    {
+        let (prefs, ledger) = make_v117_upgrade_fixtures(tz, t0);
+        let shared = Arc::new(Mutex::new((
+            Some("5c:ff:a9:73:05:15".to_string()),
+            true,
+        )));
+        let shared_t = shared.clone();
+        let shared_m = shared.clone();
+        let transport = Arc::new(MockTransport::new());
+        transport.set_handler(move |_| {
+            let is_new = shared_t.lock().unwrap().1;
+            if is_new {
+                Ok((
+                    200,
+                    format!(
+                        r#"{{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12","network_type":"SA","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","simcard_active_slot_temp_web":"1","usim_esim_type":"PSIM;CT;CU","flux_monthly_rx_bytes":"{GIB}","flux_monthly_tx_bytes":"0","flux_monthly_time":"120"}}"#
+                    ),
+                ))
+            } else {
+                Ok((
+                    200,
+                    format!(
+                        r#"{{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","network_type":"5G","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","sim_slot":"12","sim_iccid":"89860222222222222222","flux_monthly_rx_bytes":"{}","flux_monthly_tx_bytes":"0","flux_monthly_time":"1200"}}"#,
+                        20 * GIB
+                    ),
+                ))
+            }
+        });
+        let creds = Arc::new(InMemoryCredentialStore::default());
+        let client = RouterClient::new(transport, creds.clone(), 1_000_000);
+        let monitor = GatewayRouteMonitor::new(
+            Some(Arc::new(|| vec!["192.168.0.1".to_string()])),
+            Some(Arc::new(|ip| ip == "192.168.0.1")),
+        )
+        .with_gateway_mac_override(Arc::new(move |_| shared_m.lock().unwrap().0.clone()));
+
+        let vm = MiFiViewModel::new(
+            prefs,
+            creds,
+            client.clone(),
+            ledger.clone(),
+            MiFiViewModelOptions {
+                route_monitor: monitor,
+                background_sampling: BackgroundSamplingConfig::disabled(),
+                now_provider: Arc::new(move || t0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(ledger.active_device_scope(), None);
+
+        vm.refresh_now().await;
+        assert!((vm.traffic_summary(Some(SimCardOption::EsimCT)).used_gb - 1.0).abs() < 0.01);
+        assert_eq!(vm.traffic_summary(Some(SimCardOption::Sim2)).used_bytes, 0);
+
+        client.reset_session();
+        {
+            let mut st = shared.lock().unwrap();
+            st.0 = Some("aa:bb:cc:11:22:33".to_string());
+            st.1 = false;
+        }
+        vm.refresh_now().await;
+        assert!((vm.traffic_summary(Some(SimCardOption::Sim1)).used_gb - 21.0).abs() < 0.01);
+        assert!((vm.traffic_summary(Some(SimCardOption::Sim2)).used_gb - 20.0).abs() < 0.01);
+        assert!((vm.traffic_summary(Some(SimCardOption::EsimCT)).used_gb - 3.0).abs() < 0.01);
+    }
+
+    // S5-A + S5-B: Cold-start `model:` upgrades smoothly to `mac:`, and subsequent transient ARP `None` stays sticky on `mac:`
+    {
+        let prefs = Arc::new(InMemoryPreferencesStore::new());
+        let ledger = TrafficLedgerStore::new(prefs.clone(), "ledger", tz);
+        let state = Arc::new(Mutex::new((None::<String>, 5 * GIB)));
+        let st_t = state.clone();
+        let st_m = state.clone();
+        let transport = Arc::new(MockTransport::new());
+        transport.set_handler(move |_| {
+            let rx = st_t.lock().unwrap().1;
+            Ok((
+                200,
+                format!(
+                    r#"{{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12","network_type":"SA","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","simcard_active_slot_temp_web":"1","usim_esim_type":"PSIM;CT;CU","flux_monthly_rx_bytes":"{rx}","flux_monthly_tx_bytes":"0","flux_monthly_time":"300"}}"#
+                ),
+            ))
+        });
+        let creds = Arc::new(InMemoryCredentialStore::default());
+        let client = RouterClient::new(transport, creds.clone(), 1_000_000);
+        let monitor = GatewayRouteMonitor::new(
+            Some(Arc::new(|| vec!["192.168.0.1".to_string()])),
+            Some(Arc::new(|ip| ip == "192.168.0.1")),
+        )
+        .with_gateway_mac_override(Arc::new(move |_| st_m.lock().unwrap().0.clone()));
+        let vm = MiFiViewModel::new(
+            prefs,
+            creds,
+            client,
+            ledger.clone(),
+            MiFiViewModelOptions {
+                route_monitor: monitor,
+                background_sampling: BackgroundSamplingConfig::disabled(),
+                now_provider: Arc::new(move || t0),
+                ..Default::default()
+            },
+        );
+        vm.refresh_now().await;
+        assert_eq!(
+            ledger.active_device_scope().as_deref(),
+            Some("model:MU3353@192.168.0.1")
+        );
+        vm.save_local_quota(SimCardOption::EsimCT, 50.0, 5);
+        assert!((vm.traffic_summary(Some(SimCardOption::EsimCT)).used_gb - 5.0).abs() < 0.01);
+
+        {
+            let mut st = state.lock().unwrap();
+            st.0 = Some("5C:FF:A9:73:05:15".to_string());
+            st.1 = 5 * GIB + GIB / 2;
+        }
+        vm.refresh_now().await;
+        let expected_mac_scope = format!("mac:{}", ZteCrypto::short_card_hash("5c:ff:a9:73:05:15"));
+        assert_eq!(
+            ledger.active_device_scope().as_deref(),
+            Some(expected_mac_scope.as_str())
+        );
+        assert!((vm.traffic_summary(Some(SimCardOption::EsimCT)).used_gb - 5.5).abs() < 0.01);
+        assert_eq!(vm.traffic_summary(Some(SimCardOption::EsimCT)).quota_gb, 50.0);
+        assert_eq!(vm.traffic_summary(Some(SimCardOption::EsimCT)).reset_day, 5);
+
+        {
+            let mut st = state.lock().unwrap();
+            st.0 = None;
+            st.1 = 5 * GIB + (3 * GIB) / 4;
+        }
+        vm.refresh_now().await;
+        assert_eq!(
+            ledger.active_device_scope().as_deref(),
+            Some(expected_mac_scope.as_str())
+        );
+        assert!((vm.traffic_summary(Some(SimCardOption::EsimCT)).used_gb - 5.75).abs() < 0.01);
+    }
+
+    // S5-C: Cross-device SIM move into DualSlot01 with delayed ICCID MUST NOT pollute counters or flag `has_possible_gap`
+    {
+        let prefs = Arc::new(InMemoryPreferencesStore::new());
+        let ledger = TrafficLedgerStore::new(prefs, "ledger", tz);
+        ledger.set_active_device_scope(Some("mac:dev1"), true);
+        ledger.save_quota(
+            SimCardOption::Sim1,
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            100.0,
+            1,
+            t0,
+        );
+        ledger.ingest_reading(
+            Some(SimCardOption::Sim1),
+            "89860111111111111111",
+            "modem_init_complete",
+            false,
+            Some(20 * GIB),
+            Some(0),
+            Some(3600),
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            t0,
+        );
+
+        ledger.set_active_device_scope(Some("mac:dev2"), false);
+        ledger.ingest_reading(
+            Some(SimCardOption::Sim1),
+            "",
+            "modem_init_complete",
+            false,
+            Some(3 * GIB),
+            Some(0),
+            Some(600),
+            SimSlotScheme::DualSlot01,
+            t0 + Duration::from_secs(60),
+        );
+        ledger.ingest_reading(
+            Some(SimCardOption::Sim1),
+            "89860111111111111111",
+            "modem_init_complete",
+            false,
+            Some(3 * GIB + GIB / 5),
+            Some(0),
+            Some(660),
+            SimSlotScheme::DualSlot01,
+            t0 + Duration::from_secs(120),
+        );
+        let after_move = ledger.summary(
+            Some(SimCardOption::Sim1),
+            SimSlotScheme::DualSlot01,
+            None,
+            t0 + Duration::from_secs(120),
+        );
+        assert!((after_move.used_gb - 20.0).abs() < 0.01);
+        assert_eq!(after_move.quota_gb, 100.0);
+        assert!(!after_move.has_possible_gap);
+
+        ledger.ingest_reading(
+            Some(SimCardOption::Sim1),
+            "89860111111111111111",
+            "modem_init_complete",
+            false,
+            Some(3 * GIB + (7 * GIB) / 10),
+            Some(0),
+            Some(720),
+            SimSlotScheme::DualSlot01,
+            t0 + Duration::from_secs(180),
+        );
+        let after_delta = ledger.summary(
+            Some(SimCardOption::Sim1),
+            SimSlotScheme::DualSlot01,
+            None,
+            t0 + Duration::from_secs(180),
+        );
+        assert!((after_delta.used_gb - 20.5).abs() < 0.01);
+        assert!(!after_delta.has_possible_gap);
+    }
+
+    // M6: Fresh install with pure offline preconfig preserves quota & calibration on first MU3353 connect!
+    {
+        let prefs = Arc::new(InMemoryPreferencesStore::new());
+        let ledger = TrafficLedgerStore::new(prefs, "ledger", tz);
+        ledger.save_quota(
+            SimCardOption::Sim1,
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            120.0,
+            15,
+            t0,
+        );
+        ledger.save_quota(
+            SimCardOption::EsimCT,
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            50.0,
+            5,
+            t0,
+        );
+        ledger.calibrate_usage(
+            SimCardOption::EsimCT,
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            8.5,
+            None,
+            false,
+            t0,
+        );
+
+        ledger.set_active_device_scope(Some("mac:fresh3353"), false);
+        ledger.ingest_reading(
+            Some(SimCardOption::Sim1),
+            "89860399999999999999",
+            "modem_init_complete",
+            false,
+            Some(2 * GIB),
+            Some(0),
+            Some(300),
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            t0,
+        );
+        let sim1 = ledger.summary(
+            Some(SimCardOption::Sim1),
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            None,
+            t0,
+        );
+        assert_eq!(sim1.quota_gb, 120.0);
+        assert_eq!(sim1.reset_day, 15);
+        assert!((sim1.used_gb - 2.0).abs() < 0.01);
+
+        let esim = ledger.summary(
+            Some(SimCardOption::EsimCT),
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            None,
+            t0,
+        );
+        assert_eq!(esim.quota_gb, 50.0);
+        assert_eq!(esim.reset_day, 5);
+        assert!((esim.used_gb - 8.5).abs() < 0.01);
+    }
+}
+
+// ============================================================================
+// 62. S4 + M3 + Low#1: Tab auth latching, steady-state 0-loginfo, RED_ENCRYPT
+//     HTML/code rejection & retry debounce, swap eviction & cold ACL guard
+// ============================================================================
+#[tokio::test]
+async fn t62_mu3353_auth_latch_device_swap_eviction_cold_acl_and_red_encrypt_validation() {
+    let tz = CivilTimeZone::utc_plus_hours(8);
+    let guest = ConnectedDevice {
+        id: "aa:bb:cc:dd:ee:44".to_string(),
+        display_mac: "AA:BB:CC:DD:EE:44".to_string(),
+        wire_mac: "aa:bb:cc:dd:ee:44".to_string(),
+        raw_wire_mac: "aa:bb:cc:dd:ee:44".to_string(),
+        name: "Guest".to_string(),
+        ip: "192.168.0.44".to_string(),
+        is_self: false,
+    };
+    let local_id = LocalNetworkIdentity {
+        ipv4_addresses: ["192.168.0.23".to_string()].into_iter().collect(),
+        mac_addresses_lower: ["9e:3f:42:50:c5:47".to_string()].into_iter().collect(),
+    };
+
+    // 1. Cold-cache `block_device` on MU3356 with `{}` ACL sends 0 LOGIN POSTs
+    let login_count_3356 = Arc::new(Mutex::new(0usize));
+    let lc_ref = login_count_3356.clone();
+    let t3356 = Arc::new(MockTransport::new());
+    t3356.set_handler(move |req| {
+        if req.method == "POST" {
+            *lc_ref.lock().unwrap() += 1;
+        }
+        let q = req.query();
+        if q.contains("queryDeviceAccessControlList") {
+            return Ok((200, "{}".to_string()));
+        }
+        if q.contains("model_name") {
+            return Ok((
+                200,
+                r#"{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28"}"#.to_string(),
+            ));
+        }
+        Ok((200, "{}".to_string()))
+    });
+    let tok_wrong = mock_input("wrong_pwd");
+    let c3356 = RouterClient::new(
+        t3356,
+        Arc::new(InMemoryCredentialStore::with_initial([(
+            "192.168.0.1",
+            tok_wrong.as_str(),
+        )])),
+        1_000_000,
+    );
+    assert!(c3356
+        .block_device("192.168.0.1", &guest, "192.168.0.23", &local_id, false)
+        .await
+        .is_err());
+    assert_eq!(*login_count_3356.lock().unwrap(), 0);
+
+    // 2. Cold-cache `block_device` on MU3353 with wrong password propagates `BadPassword`
+    let t3353 = Arc::new(MockTransport::new());
+    t3353.set_handler(|req| {
+        if req.method == "POST" {
+            return Ok((200, r#"{"result":"3"}"#.to_string()));
+        }
+        let q = req.query();
+        if q.contains("queryDeviceAccessControlList") {
+            return Ok((200, r#"{"queryDeviceAccessControlList":""}"#.to_string()));
+        }
+        if q.contains("cmd=LD") {
+            return Ok((200, r#"{"LD":"LD_ACL"}"#.to_string()));
+        }
+        if q.contains("psw_fail_num_str") && !q.contains("loginfo") {
+            return Ok((
+                200,
+                r#"{"psw_fail_num_str":"4","login_lock_time":"300"}"#.to_string(),
+            ));
+        }
+        if q.contains("model_name") {
+            return Ok((
+                200,
+                r#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"","loginfo":"","login_lock_time":"-1","psw_fail_num_str":"5"}"#.to_string(),
+            ));
+        }
+        Ok((200, "{}".to_string()))
+    });
+    let c3353 = RouterClient::new(
+        t3353,
+        Arc::new(InMemoryCredentialStore::with_initial([(
+            "192.168.0.1",
+            tok_wrong.as_str(),
+        )])),
+        1_000_000,
+    );
+    let err3353 = c3353
+        .block_device("192.168.0.1", &guest, "192.168.0.23", &local_id, false)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err3353,
+        RouterClientError::BadPassword {
+            remaining_attempts: Some(4),
+        }
+    );
+
+    // 3. Unlocked MU3353 steady-state 0-loginfo, HTML/denied `web_http_enstr_set` rejection & debounce, and same-IP swap eviction
+    let spki_pem = "-----BEGIN PUBLIC KEY-----\\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5wN4S1ZfVk23jmmJ4GMk\\n52cz45UEV3Sd7J7vZkEkTCn4xAwsOMppFyigma8rtM3OvEGQ8ENAFaGPme3oAH2e\\n5tr2zluC5KFicXndXX9bxZCLbuoJJrKM/HvIjP28Aye1G9g/olUT7h9yCIg7pLGR\\nHxFlFa1PEMUp3D1Rh2Aj7ccTY7CvpeOvyqfaTx712IumezY8xdLFPayJvnW6v89x\\na241PnJE3V2tRcv4IBR97SpxDHEUI8P7KyNmYh8a0tloPdr+2LFK8dOQ3Icg3smL\\nX5RQe5HqYyU7SeW8VYpVgee/aZrsNTRQHVlnrhS8WkVpxvRZ+4419vOBceWrMts1\\nAwIDAQAB\\n-----END PUBLIC KEY-----";
+    struct S4Mock {
+        loginfo_count: usize,
+        enstr_post_count: usize,
+        enstr_resp: String,
+        swap_to_3356: bool,
+    }
+    let s4 = Arc::new(Mutex::new(S4Mock {
+        loginfo_count: 0,
+        enstr_post_count: 0,
+        enstr_resp: "<html>500 Internal Error</html>".to_string(),
+        swap_to_3356: false,
+    }));
+    let s4_t = s4.clone();
+    let t_s4 = Arc::new(MockTransport::new());
+    t_s4.set_handler(move |req| {
+        let q = req.query();
+        if req.method == "POST" {
+            let body = req.body_str();
+            if body.contains("web_http_enstr_set") {
+                let mut st = s4_t.lock().unwrap();
+                st.enstr_post_count += 1;
+                return Ok((200, st.enstr_resp.clone()));
+            }
+            return Ok((200, r#"{"result":"0"}"#.to_string()));
+        }
+        if q.contains("loginfo") {
+            s4_t.lock().unwrap().loginfo_count += 1;
+            return Ok((
+                200,
+                r#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12","loginfo":"ok","login_lock_time":"-1","psw_fail_num_str":"5"}"#.to_string(),
+            ));
+        }
+        if q.contains("cmd=web_crt_get") {
+            return Ok((200, format!(r#"{{"web_crt_get":"{spki_pem}"}}"#)));
+        }
+        if q.contains("cmd=RD") {
+            return Ok((200, r#"{"RD":"RD_S4"}"#.to_string()));
+        }
+        if q.contains("cmd=station_list") {
+            return Ok((200, r#"{"station_list":[]}"#.to_string()));
+        }
+        if q.contains("cmd=lan_station_list") {
+            return Ok((200, r#"{"lan_station_list":[]}"#.to_string()));
+        }
+        if q.contains("cmd=hostNameList") {
+            return Ok((200, r#"{"devices":[]}"#.to_string()));
+        }
+        if q.contains("cmd=queryDeviceAccessControlList") {
+            return Ok((
+                200,
+                r#"{"AclMode":"2","WhiteMacList":"","WhiteNameList":"","BlackMacList":"","BlackNameList":""}"#.to_string(),
+            ));
+        }
+        if q.contains("cmd=sms_capacity_info") {
+            return Ok((
+                200,
+                r#"{"sms_nv_total":"100","sms_nv_rev_total":"0","sms_nv_send_total":"0","sms_nv_draftbox_total":"0"}"#.to_string(),
+            ));
+        }
+        if q.contains("cmd=sms_data_total") {
+            return Ok((200, r#"{"messages":[]}"#.to_string()));
+        }
+        if s4_t.lock().unwrap().swap_to_3356 {
+            return Ok((
+                200,
+                r#"{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","network_type":"5G","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","sim_slot":"11","flux_monthly_rx_bytes":"10","flux_monthly_tx_bytes":"5"}"#.to_string(),
+            ));
+        }
+        Ok((
+            200,
+            r#"{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12","network_type":"SA","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","simcard_active_slot_temp_web":"0","usim_esim_type":"PSIM;CT;CU","flux_monthly_rx_bytes":"100","flux_monthly_tx_bytes":"50"}"#.to_string(),
+        ))
+    });
+    let tok_s4 = mock_input("admin_s4");
+    let c_s4 = RouterClient::new(
+        t_s4,
+        Arc::new(InMemoryCredentialStore::with_initial([(
+            "192.168.0.1",
+            tok_s4.as_str(),
+        )])),
+        1_000_000,
+    );
+
+    c_s4.fetch_overview("192.168.0.1", true).await.unwrap();
+    c_s4.fetch_devices_and_acl("192.168.0.1", &[], "192.168.0.23", &local_id)
+        .await
+        .unwrap();
+    assert_eq!(s4.lock().unwrap().loginfo_count, 0);
+
+    // HTML response rejected and debounced across repeated SMS polls
+    c_s4.fetch_sms_and_capacity("192.168.0.1", SystemTime::UNIX_EPOCH, tz)
+        .await
+        .unwrap();
+    c_s4.fetch_sms_and_capacity("192.168.0.1", SystemTime::UNIX_EPOCH, tz)
+        .await
+        .unwrap();
+    c_s4.fetch_sms_and_capacity("192.168.0.1", SystemTime::UNIX_EPOCH, tz)
+        .await
+        .unwrap();
+    assert_eq!(s4.lock().unwrap().enstr_post_count, 1);
+
+    // Unknown rejection code `"denied"` rejected by `send_sms` (zero plaintext fallback)
+    s4.lock().unwrap().enstr_resp = r#"{"result":"denied"}"#.to_string();
+    assert!(c_s4
+        .send_sms(
+            "192.168.0.1",
+            "10001",
+            "hi",
+            Some(SimCardOption::Sim1),
+            SimSlotScheme::F50ProDualPhysicalAndEsim,
+            0,
+            100,
+            false,
+            SystemTime::UNIX_EPOCH,
+            tz,
+        )
+        .await
+        .is_err());
+
+    // Same-IP swap MU3353 -> MU3356 evicts cached device state and switches cleanly
+    s4.lock().unwrap().swap_to_3356 = true;
+    let swapped = c_s4.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert_eq!(swapped.snapshot.model_name, "MU3356");
+}
+
+// ============================================================================
+// 63. S6 + M1.2 + M4 + M5 + Low#3: Cmd budget, PSIM, LTE bw fallback, "5427"
+//     collision, alphanumeric senders, ThermSensorTemp_0 & carrier/QAM tokens
+// ============================================================================
+#[test]
+fn t63_parser_audit_fixes_cmd_budget_psim_lte_bw_collision_5427_alphanumeric_and_temp_fallback() {
+    let tz = CivilTimeZone::utc_plus_hours(8);
+
+    // S6.1: `MU3353_CMD_LIST` strictly <= 38 fields & <= 680 bytes, includes sms_dev/sim_unread_num
+    let fields: Vec<&str> = TelemetryParser::MU3353_CMD_LIST.split(',').collect();
+    let field_set: HashSet<&str> = fields.iter().copied().collect();
+    assert!(fields.len() <= 38);
+    assert!(TelemetryParser::MU3353_CMD_LIST.len() <= 680);
+    assert!(field_set.contains("sms_dev_unread_num"));
+    assert!(field_set.contains("sms_sim_unread_num"));
+    assert!(!field_set.contains("nr_rsrp"));
+    assert!(!field_set.contains("nr_rsrq"));
+    assert!(!field_set.contains("Nr_snr"));
+    assert!(!field_set.contains("station_list"));
+    assert!(!field_set.contains("cpu_temp"));
+    assert!(!field_set.contains("monthly_rx_bytes"));
+    assert!(!field_set.contains("monthly_tx_bytes"));
+
+    // S6.2 + M5 + Low#3: `PSIM;CT;CU` on active eSIM CT preserves Sim1; invalid `cpu_temp: "--"` falls back to `ThermSensorTemp_0: "46"`;
+    // placeholder carrier `"--"` falls back to `Operator: "CHN-CMCC"` -> `"中国移动"`; `"0QAM"`/`"255"` suppressed
+    let psim_json = br#"{
+      "model_name": "MU3353",
+      "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+      "cr_version": "CR_CNMU3353V1.0.0B12",
+      "network_type": "SA",
+      "ppp_status": "ipv4_ipv6_connected",
+      "mc_modem_main_state": "modem_init_complete",
+      "network_signalbar": "4",
+      "network_provider_fullname": "--",
+      "Operator": "CHN-CMCC",
+      "simcard_active_slot_temp_web": "1",
+      "usim_esim_type": "PSIM;CT;CU",
+      "cpu_temp": "--",
+      "ThermSensorTemp_0": "46",
+      "Z5g_rsrp": "-95",
+      "ppp_5g_dl_qam": "0QAM",
+      "ppp_5g_ul_qam": "255"
+    }"#;
+    let psim_parsed = TelemetryParser::parse_overview(psim_json, None).unwrap();
+    assert_eq!(psim_parsed.snapshot.active_sim, Some(SimCardOption::EsimCT));
+    assert_eq!(
+        psim_parsed.snapshot.supported_cards,
+        vec![
+            SimCardOption::Sim1,
+            SimCardOption::EsimCT,
+            SimCardOption::EsimCU
+        ]
+    );
+    assert_eq!(psim_parsed.snapshot.cpu_temp_c, Some(46));
+    assert_eq!(psim_parsed.snapshot.carrier_name, "中国移动");
+    assert_eq!(psim_parsed.snapshot.compact_modulation_text, None);
+
+    for (code, expected) in [("CTCC", "中国电信"), ("CHN-CBN", "中国广电")] {
+        let json = format!(
+            r#"{{"model_name":"MU3353","wa_inner_version":"BD_CNMU3353V1.0.0B12","cr_version":"CR_CNMU3353V1.0.0B12","network_type":"SA","ppp_status":"ipv4_ipv6_connected","mc_modem_main_state":"modem_init_complete","network_provider_fullname":"{code}","simcard_active_slot_temp_web":"0","usim_esim_type":"PSIM;CT;CU","ppp_5g_dl_qam":"QAM0","ppp_5g_ul_qam":"0"}}"#
+        );
+        let p = TelemetryParser::parse_overview(json.as_bytes(), None).unwrap();
+        assert_eq!(p.snapshot.carrier_name, expected);
+        assert_eq!(p.snapshot.compact_modulation_text, None);
+    }
+
+    // M1.2: 4G LTE `Lte_bands_widths: "0"` falls back to `bandwidth: "20MHz"` -> `"B3 · 20MHz"`
+    let lte_bw_json = br#"{
+      "model_name": "MU3353",
+      "wa_inner_version": "BD_CNMU3353V1.0.0B12",
+      "cr_version": "CR_CNMU3353V1.0.0B12",
+      "network_type": "LTE",
+      "ppp_status": "ipv4_ipv6_connected",
+      "mc_modem_main_state": "modem_init_complete",
+      "network_signalbar": "4",
+      "network_provider_fullname": "CT",
+      "simcard_active_slot_temp_web": "0",
+      "usim_esim_type": "PSIM;CT;CU",
+      "wan_active_band": "LTE BAND 3",
+      "Lte_bands_widths": "0",
+      "bandwidth": "20MHz",
+      "network_lte_rsrp": "-92"
+    }"#;
+    let lte_parsed = TelemetryParser::parse_overview(lte_bw_json, None).unwrap();
+    assert_eq!(lte_parsed.snapshot.band_summary, "B3 · 20MHz");
+
+    // M4: Real Base64-UTF8 collision vector `"5427"` (UTF-16BE `"吧"` vs Base64 UTF-8 `"獻"`) + alphanumeric senders
+    let (aes_key, _) = ZteCrypto::generate_red_encrypt_session_key();
+    let enc_5427 = ZteCrypto::aes256_gcm_red_encrypt("5427", &aes_key, None).unwrap();
+    let sms_json = format!(
+        r#"{{"messages":[
+          {{"id":"3","number":"CMCC","content":"5427","date":"26,12,18,18,00,00,+32","tag":"1","received_all_concat_sms":"1"}},
+          {{"id":"2","number":"Apple","content":"{enc_5427}","date":"26,12,18,17,55,00,+32","tag":"0","received_all_concat_sms":"1"}}
+        ]}}"#
+    );
+    let (items, had_fail) = TelemetryParser::parse_sms_list_with_status(
+        sms_json.as_bytes(),
+        SystemTime::UNIX_EPOCH,
+        tz,
+        Some(&aes_key),
+    );
+    assert!(!had_fail);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].number, "CMCC");
+    assert_eq!(items[0].body, "吧");
+    assert_eq!(items[1].number, "Apple");
+    assert_eq!(items[1].body, "吧");
+
+    let (plain_items, plain_fail) = TelemetryParser::parse_sms_list_with_status(
+        br#"{"messages":[{"id":"1","number":"10001","content":"5427","date":"26,12,18,18,00,00,+32","tag":"1","received_all_concat_sms":"1"}]}"#,
+        SystemTime::UNIX_EPOCH,
+        tz,
+        None,
+    );
+    assert!(!plain_fail);
+    assert_eq!(plain_items[0].body, "吧");
 }

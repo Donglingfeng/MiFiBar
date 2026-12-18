@@ -102,6 +102,7 @@ export interface ConnectedDevice {
   id: string;
   displayMac: string;
   wireMac: string;
+  rawWireMac?: string;
   name: string;
   ip: string;
   isSelf: boolean;
