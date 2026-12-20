@@ -15,9 +15,9 @@ use super::webview_tune::{
     sync_webview_background_color,
 };
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 pub const FLYOUT_LOGICAL_WIDTH: f64 = 380.0;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 pub const FLYOUT_LOGICAL_HEIGHT: f64 = 512.0;
 const BLUR_CLOSE_DEBOUNCE: Duration = Duration::from_millis(250);
 const SINGLE_INSTANCE_FOCUS_IMMUNITY: Duration = Duration::from_millis(500);
@@ -395,16 +395,29 @@ fn query_system_taskbar_light_live() -> bool {
 
 #[cfg(target_os = "windows")]
 fn read_personalize_dword(value_name: &str) -> Option<u32> {
+    read_hkcu_dword(
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        value_name,
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn query_system_text_scale_factor() -> f64 {
+    normalize_windows_text_scale_percent(read_hkcu_dword(
+        r"Software\Microsoft\Accessibility",
+        "TextScaleFactor",
+    ))
+}
+
+#[cfg(target_os = "windows")]
+fn read_hkcu_dword(subkey_path: &str, value_name: &str) -> Option<u32> {
     use std::ptr;
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
         RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
     };
 
-    let subkey: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
+    let subkey: Vec<u16> = subkey_path.encode_utf16().chain(Some(0)).collect();
     let name_wide: Vec<u16> = value_name.encode_utf16().chain(Some(0)).collect();
     let mut val: u32 = 0;
     let mut size = std::mem::size_of::<u32>() as u32;
@@ -612,8 +625,9 @@ pub fn apply_dwm_flyout_style(window: &WebviewWindow, is_dark: bool) {
 }
 
 /// Positions the `380 × 512` (DIP) flyout adjacent to the Windows taskbar tray icon,
-/// clamping strictly inside the target monitor's `rcWork` and locking physical position & size
-/// across mixed-DPI monitors (`WM_DPICHANGED`-safe).
+/// scaling by both monitor DPI and Windows Accessibility `TextScaleFactor` (matching
+/// Chromium/WebView2's combined scale factor), clamping strictly inside the target monitor's
+/// `rcWork`, and locking physical position & size across mixed-DPI monitors (`WM_DPICHANGED`-safe).
 pub fn position_flyout_near_tray(
     window: &WebviewWindow,
     anchor_rect: Option<Rect>,
@@ -730,8 +744,6 @@ fn win32_position_flyout(
         let _ = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
     }
     let scale = (dpi_x.max(96) as f64) / 96.0;
-    let flyout_w = (FLYOUT_LOGICAL_WIDTH * scale).round() as i32;
-    let flyout_h = (FLYOUT_LOGICAL_HEIGHT * scale).round() as i32;
     let gap = (8.0 * scale).round() as i32;
     let margin = (8.0 * scale).round() as i32;
 
@@ -757,6 +769,15 @@ fn win32_position_flyout(
             _ => work.bottom -= reserve,
         }
     }
+
+    let text_scale = query_system_text_scale_factor();
+    let (flyout_w, flyout_h) = compute_flyout_physical_size(
+        scale,
+        text_scale,
+        work.right.saturating_sub(work.left),
+        work.bottom.saturating_sub(work.top),
+        margin,
+    );
 
     let (raw_x, raw_y) = if has_tb && abd.uEdge == ABE_TOP {
         let top_edge = if prefer_cursor_anchor {
@@ -832,4 +853,88 @@ fn rect_to_physical_bounds(rect: Rect, win_scale: f64) -> (i32, i32, i32, i32) {
         ),
     };
     (px, py, px + pw.max(1), py + ph.max(1))
+}
+
+/// Normalizes Windows `HKCU\Software\Microsoft\Accessibility\TextScaleFactor`
+/// (`100..=225` percent; missing or `< 100` defaults to `1.0`, `> 225` caps at `2.25`).
+#[cfg(any(target_os = "windows", test))]
+fn normalize_windows_text_scale_percent(raw_percent: Option<u32>) -> f64 {
+    match raw_percent {
+        Some(pct) if pct >= 100 => f64::from(pct.min(225)) / 100.0,
+        _ => 1.0,
+    }
+}
+
+/// Computes the physical flyout client size matching Chromium/WebView2's combined
+/// `dpi_scale * text_scale` (`ui/display/win/screen_win.cc`), clamped strictly inside
+/// the target monitor's usable work area (`work_width - 2*margin`, `work_height - 2*margin`).
+#[cfg(any(target_os = "windows", test))]
+fn compute_flyout_physical_size(
+    dpi_scale: f64,
+    text_scale: f64,
+    work_width: i32,
+    work_height: i32,
+    margin: i32,
+) -> (i32, i32) {
+    let effective_dpi = if dpi_scale.is_finite() {
+        dpi_scale.max(1.0)
+    } else {
+        1.0
+    };
+    let effective_text = if text_scale.is_finite() {
+        text_scale.clamp(1.0, 2.25)
+    } else {
+        1.0
+    };
+    let effective_scale = effective_dpi * effective_text;
+    let desired_w = (FLYOUT_LOGICAL_WIDTH * effective_scale).round() as i32;
+    let desired_h = (FLYOUT_LOGICAL_HEIGHT * effective_scale).round() as i32;
+    let max_w = work_width.saturating_sub(margin.saturating_mul(2)).max(1);
+    let max_h = work_height.saturating_sub(margin.saturating_mul(2)).max(1);
+    (desired_w.min(max_w), desired_h.min(max_h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_text_scale_percent_normalizes_and_clamps() {
+        assert!((normalize_windows_text_scale_percent(None) - 1.0).abs() < 1e-9);
+        assert!((normalize_windows_text_scale_percent(Some(0)) - 1.0).abs() < 1e-9);
+        assert!((normalize_windows_text_scale_percent(Some(90)) - 1.0).abs() < 1e-9);
+        assert!((normalize_windows_text_scale_percent(Some(100)) - 1.0).abs() < 1e-9);
+        assert!((normalize_windows_text_scale_percent(Some(125)) - 1.25).abs() < 1e-9);
+        assert!((normalize_windows_text_scale_percent(Some(150)) - 1.5).abs() < 1e-9);
+        assert!((normalize_windows_text_scale_percent(Some(225)) - 2.25).abs() < 1e-9);
+        assert!((normalize_windows_text_scale_percent(Some(300)) - 2.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn flyout_physical_size_accounts_for_text_scale_and_clamps_to_work_area() {
+        assert_eq!(
+            compute_flyout_physical_size(1.0, 1.0, 1920, 1040, 8),
+            (380, 512)
+        );
+        assert_eq!(
+            compute_flyout_physical_size(1.25, 1.0, 1920, 1020, 10),
+            (475, 640)
+        );
+        assert_eq!(
+            compute_flyout_physical_size(1.0, 1.25, 1920, 1040, 8),
+            (475, 640)
+        );
+        assert_eq!(
+            compute_flyout_physical_size(1.25, 1.25, 1920, 1020, 10),
+            (594, 800)
+        );
+        assert_eq!(
+            compute_flyout_physical_size(1.5, 2.0, 1920, 1008, 12),
+            (1140, 984)
+        );
+        assert_eq!(
+            compute_flyout_physical_size(f64::NAN, f64::INFINITY, 1920, 1040, 8),
+            (380, 512)
+        );
+    }
 }

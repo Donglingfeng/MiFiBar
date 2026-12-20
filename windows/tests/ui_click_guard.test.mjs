@@ -786,3 +786,51 @@ test("IPC ordering, DTO-dedup local renderApp(), and window.blur composing clean
   assert.doesNotMatch(bannerHtml, /<script>/);
   assert.match(bannerHtml, /data-action="open-settings"[\s\S]*?>去设置 ›<\/button>/);
 });
+
+test("Windows Accessibility TextScaleFactor flyout sizing and fluid viewport root guards", () => {
+  const themeCss = fs.readFileSync(
+    path.join(rootDir, "src/styles/theme.css"),
+    "utf8",
+  );
+  const trayFlyoutRs = fs.readFileSync(
+    path.join(rootDir, "src-tauri/src/win_platform/tray_flyout.rs"),
+    "utf8",
+  );
+
+  // 1. Root containers (`html, body`, `#app`, `.shell-root`) must fill `100%` of the WebView2
+  //    viewport instead of hardcoding `380px × 512px`, preventing right/bottom clipping if
+  //    Windows TextScaleFactor or monitor work-area clamping shrinks the CSS viewport.
+  const hardcodedRootBox =
+    /(?:html,\s*body|#app|\.shell-root)\s*\{[^}]*?(?:width:\s*380px|height:\s*512px)/;
+  // Paired positive check proving the regex catches the exact unfixed CSS pattern:
+  assert.match("html,\nbody {\n  width: 380px;\n  height: 512px;\n}", hardcodedRootBox);
+  assert.doesNotMatch(themeCss, hardcodedRootBox);
+
+  assert.match(
+    themeCss,
+    /html,\s*body\s*\{[^}]*width:\s*100%;[^}]*height:\s*100%;/,
+  );
+  assert.match(
+    themeCss,
+    /#app\s*\{[^}]*width:\s*100%;[^}]*height:\s*100%;/,
+  );
+  assert.match(
+    themeCss,
+    /\.shell-root\s*\{[^}]*width:\s*100%;[^}]*height:\s*100%;/,
+  );
+
+  // 2. `tray_flyout.rs` must read `HKCU\Software\Microsoft\Accessibility\TextScaleFactor`
+  //    and size the flyout with `compute_flyout_physical_size` (multiplying `dpi_scale * text_scale`
+  //    and clamping strictly inside `work` bounds), rather than ignoring TextScaleFactor.
+  const dpiOnlyFlyoutSize =
+    /let flyout_w = \(FLYOUT_LOGICAL_WIDTH \* scale\)\.round\(\) as i32;/;
+  assert.match(
+    "let flyout_w = (FLYOUT_LOGICAL_WIDTH * scale).round() as i32;",
+    dpiOnlyFlyoutSize,
+  );
+  assert.doesNotMatch(trayFlyoutRs, dpiOnlyFlyoutSize);
+  assert.match(trayFlyoutRs, /Software\\Microsoft\\Accessibility/);
+  assert.match(trayFlyoutRs, /"TextScaleFactor"/);
+  assert.match(trayFlyoutRs, /normalize_windows_text_scale_percent\(/);
+  assert.match(trayFlyoutRs, /compute_flyout_physical_size\(/);
+});

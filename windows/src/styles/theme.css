@@ -75,8 +75,8 @@
 
 html,
 body {
-  width: 380px;
-  height: 512px;
+  width: 100%;
+  height: 100%;
   overflow: hidden;
   background-color: var(--canvas);
   color: var(--text);
@@ -90,8 +90,8 @@ body {
 
 #app {
   position: relative;
-  width: 380px;
-  height: 512px;
+  width: 100%;
+  height: 100%;
   display: flex;
   flex-direction: column;
   background-color: var(--canvas);
@@ -121,8 +121,8 @@ input::-ms-clear {
 /* Shell Layout */
 .shell-root {
   position: relative;
-  width: 380px;
-  height: 512px;
+  width: 100%;
+  height: 100%;
   display: flex;
   flex-direction: column;
   background: var(--canvas);
