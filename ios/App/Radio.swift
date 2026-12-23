@@ -163,8 +163,10 @@ struct Radio: View {
                 signal("信号质量 · RSRQ", s.rsrq, "dB", s.rsrqGrade)
                 DisclosureGroup("更多参数") {
                     LabeledContent("频段", value: s.bandSummary)
-                    LabeledContent("PCI", value: s.pciText)
-                    LabeledContent("调制方式", value: s.modulationSummary)
+                    LabeledContent("PCI", value: s.pciText.replacingOccurrences(of: "PCI ", with: ""))
+                        .monospacedDigit()
+                    LabeledContent("调制方式", value: s.modulationSummary.replacingOccurrences(of: "调制 ", with: ""))
+                        .monospacedDigit()
                 }
             }
 

@@ -205,7 +205,7 @@ final class Dashboard: ObservableObject {
         busy = true
         defer { if token == generation { busy = false } }
         do {
-            let result: ParsedOverviewResult
+            var result: ParsedOverviewResult
             if !unlocked,
                autoLoginEnabled,
                autoLoginTriedGeneration != token,
@@ -229,6 +229,20 @@ final class Dashboard: ObservableObject {
                 }
             } else {
                 result = try await router.fetchOverview(ip: ip, allowSessionAuth: unlocked)
+            }
+            guard token == generation, !Task.isCancelled else { return }
+            if selected == .radio,
+               result.snapshot.modelName.uppercased() == "MU3353" || result.snapshot.firmwareVersion.uppercased().contains("MU3353"),
+               result.snapshot.pciText == "PCI —" || result.snapshot.modulationSummary == "调制 —" {
+                if let extra = await router.fetchMU3353RadioSupplement(ip: ip, networkBadge: result.snapshot.networkBadge) {
+                    if result.snapshot.pciText == "PCI —", extra.pciText != "PCI —" {
+                        result.snapshot.pciText = extra.pciText
+                    }
+                    if result.snapshot.modulationSummary == "调制 —", extra.modulationSummary != "调制 —" {
+                        result.snapshot.modulationSummary = extra.modulationSummary
+                        result.snapshot.compactModulationText = extra.compactModulationText
+                    }
+                }
             }
             guard token == generation, !Task.isCancelled else { return }
             accept(result)

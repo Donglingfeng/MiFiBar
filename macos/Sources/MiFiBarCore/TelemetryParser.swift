@@ -2027,6 +2027,14 @@ public enum TelemetryParser {
         return "\(band) · \(mhzStr)"
     }
 
+    public static func formatModulationSummary(dl: String, ul: String) -> String {
+        formatModulation(dl: dl, ul: ul)
+    }
+
+    public static func formatCompactModulationSummary(dl: String, ul: String) -> String? {
+        formatCompactModulation(dl: dl, ul: ul)
+    }
+
     private static func formatModulation(dl: String, ul: String) -> String {
         let dlClean = cleanQamToken(dl)
         let ulClean = cleanQamToken(ul)

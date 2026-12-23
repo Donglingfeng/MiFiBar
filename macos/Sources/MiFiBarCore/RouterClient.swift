@@ -4174,35 +4174,48 @@ public actor RouterClient {
             return lower.isEmpty || lower == "-" || lower == "--" || lower == "n/a" || lower == "null" || lower == "none"
         }
 
-        func firstValid(_ keys: [String], decrypt: Bool = false) -> String {
+        func firstValidPair(_ keys: [String], decrypt: Bool = false) -> (key: String, value: String)? {
             for k in keys {
                 let raw = rawStr(k)
                 guard !isPlaceholder(raw) else { continue }
                 let val = decrypt ? decryptRedSecretIfNeeded(raw, ip: ip) : raw
-                if !isPlaceholder(val) { return val }
+                if !isPlaceholder(val) { return (k, val) }
             }
-            return ""
+            return nil
         }
+
+        func firstValid(_ keys: [String], decrypt: Bool = false) -> String {
+            firstValidPair(keys, decrypt: decrypt)?.value ?? ""
+        }
+
+        let netTypeRaw = firstValid(["network_type"])
+        let netTypeUpper = netTypeRaw.uppercased()
+        let is5GSA = ["SA", "NR", "NR5G", "5G", "5G_SA", "5G SA", "NR5G_SA"].contains(netTypeUpper)
+        let is5G = is5GSA || ["ENDC", "NSA", "5G_NSA", "5G NSA", "NR5G_NSA"].contains(netTypeUpper)
 
         let dns1 = firstValid(["prefer_dns_auto", "prefer_dns_manual"])
         let dns2 = firstValid(["standby_dns_auto", "standby_dns_manual"])
-        let cellId = firstValid(["network_Z5g_CELL_ID", "network_cell_id", "Z5g_CELL_ID", "nr5g_cell_id", "cell_id"])
-        let lac = firstValid(["lac_code", "Z5g_tac", "lte_tac", "tac"])
-        let rawPci = firstValid(["network_Z5g_PCI", "network_Z_PCI", "Z5g_pci", "nr5g_pci", "Lte_pci", "lte_pci", "pci"])
-        let pci: String = {
-            let trimmed = rawPci.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return "" }
-            let lower = trimmed.lowercased()
-            if lower.hasPrefix("0x"), let dec = Int(lower.dropFirst(2), radix: 16) {
-                return "\(dec) (\(lower))"
-            }
-            if trimmed.range(of: "^[0-9a-fA-F]+$", options: .regularExpression) != nil,
-               trimmed.range(of: "[a-fA-F]", options: .regularExpression) != nil,
-               let dec = Int(trimmed, radix: 16) {
-                return "\(dec) (0x\(lower))"
-            }
-            return trimmed
-        }()
+
+        let cellKeys = is5GSA
+            ? ["network_Z5g_CELL_ID", "Z5g_CELL_ID", "nr5g_cell_id", "network_cell_id", "cell_id"]
+            : ["network_cell_id", "cell_id", "network_Z5g_CELL_ID", "Z5g_CELL_ID", "nr5g_cell_id"]
+        let cellPair = firstValidPair(cellKeys)
+        let cellAlwaysHex = authed.isMU3353 || cellPair?.key == "network_Z5g_CELL_ID" || cellPair?.key == "network_cell_id"
+        let cellId = Self.formatHexDecimalToken(cellPair?.value ?? "", alwaysHex: cellAlwaysHex)
+
+        let lacPair = firstValidPair(["lac_code", "Z5g_tac", "lte_tac", "tac"])
+        let lacAlwaysHex = authed.isMU3353 || lacPair?.key == "lac_code"
+        let lac = Self.formatHexDecimalToken(lacPair?.value ?? "", alwaysHex: lacAlwaysHex)
+
+        let pciKeys = is5G
+            ? ["network_Z5g_PCI", "Z5g_pci", "nr5g_pci", "network_Z_PCI", "lte_pci", "Lte_pci", "pci"]
+            : ["network_Z_PCI", "lte_pci", "Lte_pci", "pci", "network_Z5g_PCI", "Z5g_pci", "nr5g_pci"]
+        let pciPair = firstValidPair(pciKeys)
+        let pciAlwaysHex = pciPair?.key == "network_Z5g_PCI"
+            || pciPair?.key == "network_Z_PCI"
+            || (authed.isMU3353 && pciPair?.key == "lte_pci")
+        let pciMax: UInt64 = (pciPair?.key == "network_Z5g_PCI" || pciPair?.key == "Z5g_pci" || pciPair?.key == "nr5g_pci" || is5G) ? 1007 : 503
+        let pci = Self.formatHexDecimalToken(pciPair?.value ?? "", alwaysHex: pciAlwaysHex, maxDecimalValue: pciMax)
         let lanIp = firstValid(["lan_ipaddr"])
 
         return DeviceDetailInfo(
@@ -4223,8 +4236,145 @@ public actor RouterClient {
             cellId: cellId,
             lac: lac,
             pci: pci,
-            networkType: firstValid(["network_type"])
+            networkType: netTypeRaw
         )
+    }
+
+    public struct MU3353RadioSupplement: Equatable, Sendable {
+        public var pciText: String
+        public var modulationSummary: String
+        public var compactModulationText: String?
+
+        public init(pciText: String, modulationSummary: String, compactModulationText: String?) {
+            self.pciText = pciText
+            self.modulationSummary = modulationSummary
+            self.compactModulationText = compactModulationText
+        }
+    }
+
+    /// Lightweight MU3353 supplementary GET for fields omitted from the 38-field `mu3353CmdList` budget
+    /// (`network_Z5g_PCI`, `network_Z_PCI`, `lte_pci`, and 4G/5G QAM tokens per B09 `network_info.js`).
+    public func fetchMU3353RadioSupplement(ip: String, networkBadge: String) async -> MU3353RadioSupplement? {
+        let cmd = "network_type,network_Z5g_PCI,network_Z_PCI,lte_pci,ppp_5g_dl_qam,ppp_5g_ul_qam,ppp_4g_dl_qam,ppp_4g_ul_qam"
+        guard let data = try? await optionalGetPropagatingCancel(
+            ip: ip,
+            query: "isTest=false&cmd=\(cmd)&multi_data=1"
+        ),
+        let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return nil
+        }
+
+        func scalar(_ k: String) -> String {
+            if let s = dict[k] as? String { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if let n = dict[k] as? NSNumber { return n.stringValue }
+            return ""
+        }
+        func valid(_ k: String) -> String {
+            let s = scalar(k)
+            let l = s.lowercased()
+            return (l.isEmpty || l == "-" || l == "--" || l == "n/a" || l == "null" || l == "none") ? "" : s
+        }
+
+        let netType = valid("network_type").uppercased()
+        let is5GSA = ["SA", "NR", "NR5G", "5G", "5G_SA", "5G SA", "NR5G_SA"].contains(netType)
+            || (netType.isEmpty && networkBadge.uppercased().contains("5G SA"))
+        let is5GNSA = ["ENDC", "NSA", "5G_NSA", "5G NSA", "NR5G_NSA"].contains(netType)
+            || (netType.isEmpty && networkBadge.uppercased().contains("5G NSA"))
+        let is5G = is5GSA || is5GNSA
+
+        let pciDecimal: String = {
+            let candidates: [(key: String, maxVal: UInt64)] = is5G
+                ? [("network_Z5g_PCI", 1007), ("network_Z_PCI", 503), ("lte_pci", 503)]
+                : [("network_Z_PCI", 503), ("lte_pci", 503), ("network_Z5g_PCI", 1007)]
+            for (k, maxVal) in candidates {
+                let raw = valid(k)
+                guard !raw.isEmpty else { continue }
+                if let dec = Self.parseHexDecimalNumber(raw, alwaysHex: true, maxDecimalValue: maxVal), dec > 0 || raw == "0" {
+                    return String(dec)
+                }
+            }
+            return ""
+        }()
+
+        let dlQam: String
+        let ulQam: String
+        if is5GSA {
+            dlQam = valid("ppp_5g_dl_qam")
+            ulQam = valid("ppp_5g_ul_qam")
+        } else if is5GNSA {
+            let d5 = valid("ppp_5g_dl_qam")
+            let u5 = valid("ppp_5g_ul_qam")
+            dlQam = (!d5.isEmpty && d5 != "0") ? d5 : valid("ppp_4g_dl_qam")
+            ulQam = (!u5.isEmpty && u5 != "0") ? u5 : valid("ppp_4g_ul_qam")
+        } else {
+            dlQam = valid("ppp_4g_dl_qam")
+            ulQam = valid("ppp_4g_ul_qam")
+        }
+
+        let pciText = pciDecimal.isEmpty ? "PCI —" : "PCI \(pciDecimal)"
+        let modSummary = TelemetryParser.formatModulationSummary(dl: dlQam, ul: ulQam)
+        let compactMod = TelemetryParser.formatCompactModulationSummary(dl: dlQam, ul: ulQam)
+        return MU3353RadioSupplement(
+            pciText: pciText,
+            modulationSummary: modSummary,
+            compactModulationText: compactMod
+        )
+    }
+
+    private static func parseHexDecimalNumber(
+        _ raw: String,
+        alwaysHex: Bool,
+        maxDecimalValue: UInt64? = nil
+    ) -> UInt64? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("0x") {
+            return UInt64(lower.dropFirst(2), radix: 16)
+        }
+        guard trimmed.range(of: "^[0-9a-fA-F]+$", options: .regularExpression) != nil else {
+            return nil
+        }
+        let hasHexLetters = trimmed.range(of: "[a-fA-F]", options: .regularExpression) != nil
+        if alwaysHex || hasHexLetters {
+            if let hexVal = UInt64(trimmed, radix: 16) {
+                if let maxVal = maxDecimalValue, hexVal > maxVal,
+                   !hasHexLetters, let decVal = UInt64(trimmed, radix: 10), decVal <= maxVal {
+                    return decVal
+                }
+                return hexVal
+            }
+        }
+        return UInt64(trimmed, radix: 10)
+    }
+
+    private static func formatHexDecimalToken(
+        _ raw: String,
+        alwaysHex: Bool,
+        maxDecimalValue: UInt64? = nil
+    ) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("0x") {
+            let hexPart = String(trimmed.dropFirst(2))
+            if let dec = UInt64(hexPart, radix: 16) {
+                return "\(dec) (0x\(hexPart.uppercased()))"
+            }
+            return trimmed
+        }
+        guard trimmed.range(of: "^[0-9a-fA-F]+$", options: .regularExpression) != nil else {
+            return trimmed
+        }
+        let hasHexLetters = trimmed.range(of: "[a-fA-F]", options: .regularExpression) != nil
+        if alwaysHex || hasHexLetters, let hexVal = UInt64(trimmed, radix: 16) {
+            if let maxVal = maxDecimalValue, hexVal > maxVal,
+               !hasHexLetters, let decVal = UInt64(trimmed, radix: 10), decVal <= maxVal {
+                return String(decVal)
+            }
+            return "\(hexVal) (0x\(trimmed.uppercased()))"
+        }
+        return trimmed
     }
 
     private struct OfflineStationWire: Decodable {

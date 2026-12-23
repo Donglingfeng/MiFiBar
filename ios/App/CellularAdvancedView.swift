@@ -482,7 +482,7 @@ struct CellLockView: View {
                 if let info = m.info {
                     Section("当前小区参考") {
                         LabeledContent("频段", value: info.bandSummary)
-                        LabeledContent("当前 PCI", value: info.pciText).monospacedDigit()
+                        LabeledContent("当前 PCI", value: info.pciText.replacingOccurrences(of: "PCI ", with: "")).monospacedDigit()
                     }
                 }
 
