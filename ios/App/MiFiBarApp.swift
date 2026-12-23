@@ -4,6 +4,7 @@ import UIKit
 
 @main
 struct MiFiBarApp: App {
+    @StateObject private var live = LiveMonitor()
     @StateObject private var model = Dashboard()
     @Environment(\.scenePhase) private var phase
 
@@ -11,6 +12,20 @@ struct MiFiBarApp: App {
         WindowGroup {
             RootView()
                 .environmentObject(model)
+                .environmentObject(live)
+                .onOpenURL { url in
+                    if url.scheme == "mifibar", url.host == "home" {
+                        model.page = .home
+                        Task { await model.refresh() }
+                    }
+                }
+                .onChange(of: model.updated) { _, time in
+                    if time != nil && phase == .active { live.publish(model) }
+                }
+                .onChange(of: model.failure) { _, error in
+                    if error != nil { live.pause() }
+                }
+                .onChange(of: model.ip) { _, _ in live.stop() }
                 .overlay {
                     if phase != .active {
                         Color(uiColor: .systemBackground).ignoresSafeArea()
@@ -18,7 +33,8 @@ struct MiFiBarApp: App {
                     }
                 }
                 .onChange(of: phase) { _, next in
-                    if next == .background { model.disconnect() }
+                    if next == .background { live.pause(); model.disconnect() }
+                    if next == .active { live.restore() }
                 }
         }
     }
@@ -77,7 +93,7 @@ private struct RootView: View {
                         Text(failure).font(.subheadline)
                         Text("请连接随身 Wi-Fi，允许本地网络访问，并核对网关地址 \(m.ip)。").foregroundStyle(.secondary)
                         Button("检查设置") { m.page = .settings }
-                    }
+                    }.glassRows()
                 } else if m.info != nil {
                     content()
                     if let time = m.updated {
@@ -85,9 +101,10 @@ private struct RootView: View {
                             .font(.caption).foregroundStyle(.secondary).listRowBackground(Color.clear)
                     }
                 } else {
-                    ProgressView("正在连接 \(m.ip)").frame(maxWidth: .infinity).padding()
+                    ProgressView("正在连接 \(m.ip)").frame(maxWidth: .infinity).padding().glassRows()
                 }
             }
+            .glassPage()
             .navigationTitle(title)
             .refreshable { await manualRefresh() }
             .toolbar {
@@ -124,9 +141,16 @@ private struct Overview: View {
                         speed("上传", "arrow.up", s.uploadMbps)
                     }
                 }
-                .foregroundStyle(.white).padding(.vertical, 10)
-            }.listRowBackground(LinearGradient(colors: [Color(red: 0.04, green: 0.15, blue: 0.28),
-                Color(red: 0, green: 0.42, blue: 0.45)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                .padding(18).crystal(26, tinted: true)
+                .listRowInsets(EdgeInsets())
+            }.listRowBackground(Color.clear)
+            Section {
+                HStack {
+                    LiveSwitch()
+                    Spacer()
+                    Text("锁屏 · 灵动岛").font(.caption).foregroundStyle(.secondary)
+                }
+            }.listRowBackground(Color.clear)
 
             Section("实时速率 · Mbps") {
                 Chart(m.samples) { point in
@@ -138,7 +162,7 @@ private struct Overview: View {
                 .chartForegroundStyleScale(["下载": Color.teal, "上传": Color.orange])
                 .chartXAxis(.hidden).frame(height: 144).padding(.vertical, 8)
                 .overlay { if m.samples.count < 2 { Text("等待速率采样").foregroundStyle(.secondary) } }
-            }
+            }.glassRows()
             if let t = m.traffic {
                 Section("本卡流量 · \(t.cardLabel)") {
                     LabeledContent("今日", value: metric(t.dailyUsedGB, "GB"))
@@ -149,7 +173,7 @@ private struct Overview: View {
                         LabeledContent("套餐", value: metric(t.quotaGB, "GB"))
                     }
                     if t.hasPossibleGap { Text("离线时可能漏记流量，请以运营商账单为准。").foregroundStyle(.orange) }
-                }
+                }.glassRows()
             }
             Section("设备状态") {
                 LabeledContent("CPU 温度", value: s.cpuTempC.map { "\($0) °C" } ?? "—")
@@ -157,7 +181,7 @@ private struct Overview: View {
                     LabeledContent("电池", value: "\(battery)%" + (s.isBatteryCharging ? " · 充电中" : ""))
                 }
                 LabeledContent("固件", value: s.firmwareVersion)
-            }
+            }.glassRows()
         }
     }
 
@@ -183,7 +207,7 @@ private struct Radio: View {
                 LabeledContent("频段", value: s.bandSummary)
                 LabeledContent("PCI", value: s.pciText)
                 LabeledContent("调制方式", value: s.modulationSummary)
-            }
+            }.glassRows()
             Section("SIM 卡") {
                 ForEach(s.supportedCards) { sim in
                     Button {
@@ -198,7 +222,7 @@ private struct Radio: View {
                 }
                 if s.isDualSimSmartSwitchOn { Text("智能切卡已开启，请先在设备后台关闭。") }
                 else if !m.writable && s.supportedCards.count > 1 { AccessHint() }
-            }
+            }.glassRows()
             .alert("切换 SIM 卡？", isPresented: Binding(get: { target != nil }, set: { if !$0 { target = nil } }), presenting: target) { sim in
                 Button("切换") {
                     Task {
@@ -240,7 +264,7 @@ private struct Inbox: View {
             if m.capacity.total > 0 {
                 LabeledContent("已用容量", value: "\(m.capacity.used) / \(m.capacity.total)")
             }
-        }
+        }.glassRows()
         .sheet(isPresented: $composing) { Composer() }
         Section {
             if m.messages.isEmpty { Text(m.busy ? "读取中…" : "暂未读到短信").foregroundStyle(.secondary) }
@@ -273,7 +297,7 @@ private struct Inbox: View {
                     }
                 }
             }
-        }
+        }.glassRows()
         .alert("从设备删除短信？", isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }), presenting: deletion) { item in
             Button("删除", role: .destructive) {
                 Task { await m.write { router, ip, _ in try await router.deleteSms(ip: ip, id: item.id) } }
@@ -293,11 +317,12 @@ private struct Composer: View {
     var body: some View {
         NavigationStack {
             Form {
-                TextField("收件人", text: $number).keyboardType(.phonePad)
-                TextField("短信内容", text: $message, axis: .vertical).lineLimit(4...10)
+                TextField("收件人", text: $number).keyboardType(.phonePad).glassRows()
+                TextField("短信内容", text: $message, axis: .vertical).lineLimit(4...10).glassRows()
                 Button("发送") { confirm = true }
-                    .disabled(number.isEmpty || message.isEmpty || m.busy || !m.writable)
+                    .actionGlass().disabled(number.isEmpty || message.isEmpty || m.busy || !m.writable).glassRows()
             }
+            .glassPage()
             .navigationTitle("写短信")
             .toolbar { Button("取消") { dismiss() } }
             .alert("发送给 \(number)？", isPresented: $confirm) {
@@ -337,7 +362,7 @@ private struct Clients: View {
                     }
                 }
             }
-        }
+        }.glassRows()
         .alert("修改设备备注", isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } }), presenting: selected) { device in
             TextField("名称", text: $name)
             Button("保存") {
@@ -385,8 +410,13 @@ private struct SettingsPane: View {
                 }
                 if m.busy { ProgressView() }
                 if let error = m.failure { Text(error).foregroundStyle(.orange) }
-            } header: { Text(m.unlocked ? "已登录 · \(m.ip)" : "设备连接") } footer: { Text("仅在可信 Wi-Fi 下登录。设备使用局域网 HTTP，登录可能使原厂网页退出。进入后台会断开登录。") }
+            } header: { Text(m.unlocked ? "已登录 · \(m.ip)" : "设备连接") } footer: { Text("仅在可信 Wi-Fi 下登录。设备使用局域网 HTTP，登录可能使原厂网页退出。进入后台会断开登录。") }.glassRows()
 
+            Section("锁屏和灵动岛") {
+                LiveSwitch()
+                Text("仅前台更新，离开后显示暂停。桌面小组件的网关请长按组件单独设置。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }.glassRows()
             if let t = m.traffic, m.info?.activeSim != nil, host == m.ip, m.failure == nil, !m.busy {
                 Section("流量套餐 · \(t.cardLabel)") {
                     TextField("套餐额度（GB）", text: $quota).keyboardType(.decimalPad)
@@ -399,7 +429,7 @@ private struct SettingsPane: View {
                         m.saveQuota(value, day: day)
                         m.notice = "套餐已保存"
                     }
-                }
+                }.glassRows()
                 Section("校准本账期用量") {
                     LabeledContent("当前用量", value: metric(t.usedGB, "GB"))
                     TextField("运营商显示的已用流量（GB）", text: $usage).keyboardType(.decimalPad)
@@ -417,9 +447,10 @@ private struct SettingsPane: View {
                         }
                         Button("取消", role: .cancel) {}
                     } message: { Text("仅修改本机流量账本，不更改设备配置。") }
-                }
+                }.glassRows()
             }
         }
+        .glassPage()
         .navigationTitle("设置")
         .onAppear {
             usage = ""

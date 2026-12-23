@@ -8,5 +8,6 @@ trap 'rm -rf "$work"' EXIT
 mkdir "$work/Payload"
 ditto build/Release-iphoneos/MiFiBar.app "$work/Payload/MiFiBar.app"
 test -x "$work/Payload/MiFiBar.app/MiFiBar"
+test -x "$work/Payload/MiFiBar.app/PlugIns/MiFiWidgets.appex/MiFiWidgets"
 ditto -c -k --keepParent "$work/Payload" build/MiFiBar-unsigned.ipa
 unzip -tq build/MiFiBar-unsigned.ipa
