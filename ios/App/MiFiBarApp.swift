@@ -374,8 +374,7 @@ private struct SettingsPane: View {
                 }
                 if m.busy { ProgressView() }
                 if let error = m.failure { Text(error).foregroundStyle(.orange) }
-            } header: { Text(m.unlocked ? "已登录 · \(m.ip)" : "设备连接") }
-            footer: { Text("仅在可信 Wi-Fi 下登录。设备使用局域网 HTTP，登录可能使原厂网页退出。进入后台会断开登录。") }
+            } header: { Text(m.unlocked ? "已登录 · \(m.ip)" : "设备连接") } footer: { Text("仅在可信 Wi-Fi 下登录。设备使用局域网 HTTP，登录可能使原厂网页退出。进入后台会断开登录。") }
 
             if let t = m.traffic, m.info?.activeSim != nil {
                 Section("流量套餐 · \(t.cardLabel)") {
