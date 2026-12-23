@@ -25,6 +25,7 @@ struct MiFiBarApp: App {
 }
 
 private struct RootView: View {
+    @State private var retry = 0
     @EnvironmentObject private var m: Dashboard
     @Environment(\.scenePhase) private var phase
 
@@ -42,7 +43,7 @@ private struct RootView: View {
                 .tabItem { Label("设置", systemImage: "gearshape") }.tag(Page.settings)
         }
         .tint(.teal)
-        .task(id: "\(phase == .active)-\(m.page)") {
+        .task(id: "\(phase == .active)-\(m.page)-\(retry)") {
             guard phase == .active, m.page != .settings else { return }
             while !Task.isCancelled {
                 if m.busy {
@@ -57,6 +58,14 @@ private struct RootView: View {
         .alert("MiFiBar", isPresented: Binding(get: { m.notice != nil }, set: { if !$0 { m.notice = nil } })) {
             Button("好") { m.notice = nil }
         } message: { Text(m.notice ?? "") }
+    }
+
+    private func manualRefresh() async {
+        let failed = m.failure != nil
+        await m.refresh()
+        if failed && m.failure == nil && (m.page == .home || m.page == .radio) {
+            retry += 1
+        }
     }
 
     private func panel<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -80,10 +89,10 @@ private struct RootView: View {
                 }
             }
             .navigationTitle(title)
-            .refreshable { await m.refresh() }
+            .refreshable { await manualRefresh() }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("刷新", systemImage: "arrow.clockwise") { Task { await m.refresh() } }
+                    Button("刷新", systemImage: "arrow.clockwise") { Task { await manualRefresh() } }
                         .disabled(m.busy)
                 }
             }
@@ -353,6 +362,8 @@ private struct SettingsPane: View {
     @State private var remember = false
     @State private var quota = ""
     @State private var day = 1
+    @State private var usage = ""
+    @State private var confirmingUsage = false
 
     var body: some View {
         Form {
@@ -376,7 +387,7 @@ private struct SettingsPane: View {
                 if let error = m.failure { Text(error).foregroundStyle(.orange) }
             } header: { Text(m.unlocked ? "已登录 · \(m.ip)" : "设备连接") } footer: { Text("仅在可信 Wi-Fi 下登录。设备使用局域网 HTTP，登录可能使原厂网页退出。进入后台会断开登录。") }
 
-            if let t = m.traffic, m.info?.activeSim != nil {
+            if let t = m.traffic, m.info?.activeSim != nil, host == m.ip, m.failure == nil, !m.busy {
                 Section("流量套餐 · \(t.cardLabel)") {
                     TextField("套餐额度（GB）", text: $quota).keyboardType(.decimalPad)
                     Stepper("每月 \(day) 日重置", value: $day, in: 1...28)
@@ -389,10 +400,29 @@ private struct SettingsPane: View {
                         m.notice = "套餐已保存"
                     }
                 }
+                Section("校准本账期用量") {
+                    LabeledContent("当前用量", value: metric(t.usedGB, "GB"))
+                    TextField("运营商显示的已用流量（GB）", text: $usage).keyboardType(.decimalPad)
+                    Button("校准用量") {
+                        guard let gb = Double(usage), gb.isFinite, gb >= 0 else {
+                            m.notice = "请填写有效的已用流量"
+                            return
+                        }
+                        confirmingUsage = true
+                    }
+                    .alert("将本卡用量调整为 \(usage) GB？", isPresented: $confirmingUsage) {
+                        Button("确认校准") {
+                            if let gb = Double(usage) { m.calibrate(gb) }
+                            usage = ""
+                        }
+                        Button("取消", role: .cancel) {}
+                    } message: { Text("仅修改本机流量账本，不更改设备配置。") }
+                }
             }
         }
         .navigationTitle("设置")
         .onAppear {
+            usage = ""
             host = m.ip
             remember = Vault.read(m.ip) != nil
             quota = String(m.traffic?.quotaGB ?? 0)

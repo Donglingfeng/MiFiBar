@@ -25,11 +25,15 @@ final class Dashboard: ObservableObject {
     @Published var failure: String?
     @Published var notice: String?
     private let ledger = TrafficLedgerStore()
-    private var credentials = InMemoryCredentialStore()
+    private var credentials: InMemoryCredentialStore
     private var router: RouterClient
     private var generation = 0
 
-    init() { router = RouterClient(credentials: credentials) }
+    init() {
+        let store = InMemoryCredentialStore()
+        credentials = store
+        router = RouterClient(credentials: store)
+    }
 
     var writable: Bool { unlocked && info?.writeSupportTier == .verified && failure == nil }
 
@@ -85,6 +89,12 @@ final class Dashboard: ObservableObject {
 
     private func accept(_ result: ParsedOverviewResult) {
         let s = result.snapshot
+        if let previous = info, previous.activeSim != s.activeSim || previous.modelName != s.modelName {
+            messages = []
+            capacity = (0, 0)
+            clients = []
+            samples = []
+        }
         info = s
         if s.isLockedAwaitingReadPassword {
             failure = s.readAuthErrorMessage ?? "此设备需要在设置中登录。"
@@ -152,6 +162,16 @@ final class Dashboard: ObservableObject {
         }
         busy = false
         await refresh()
+    }
+
+    func calibrate(_ gb: Double) {
+        guard let s = info, let sim = s.activeSim, failure == nil, !busy,
+              gb.isFinite, gb >= 0 else { return }
+        ledger.calibrateUsage(for: sim, scheme: s.simSlotScheme, usedGB: gb,
+            currentOnlineRawBytes: s.hasValidDeviceRawBytes == true ? s.deviceRawUsedBytes : nil,
+            isCurrentlyActiveCard: true)
+        traffic = ledger.summary(for: sim, scheme: s.simSlotScheme)
+        notice = "已更新本机账本"
     }
 
     func saveQuota(_ gb: Double, day: Int) {
