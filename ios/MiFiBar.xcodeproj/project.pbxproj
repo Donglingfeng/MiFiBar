@@ -1,0 +1,34 @@
+// !$*UTF8*$!
+{ archiveVersion = 1; classes = {}; objectVersion = 56; objects = {
+000000000000000000000001 = { isa = PBXProject; buildConfigurationList = 000000000000000000000002; compatibilityVersion = "Xcode 14.0"; developmentRegion = "zh-Hans"; knownRegions = ("zh-Hans", en, Base); mainGroup = 000000000000000000000003; productRefGroup = 000000000000000000000004; projectDirPath = ""; projectRoot = ""; targets = (000000000000000000000005); };
+000000000000000000000003 = { isa = PBXGroup; children = (000000000000000000000014,000000000000000000000015,000000000000000000000016,000000000000000000000017,000000000000000000000018,000000000000000000000019,00000000000000000000001A,00000000000000000000001B,000000000000000000000009,000000000000000000000004); sourceTree = "<group>"; };
+000000000000000000000004 = { isa = PBXGroup; children = (000000000000000000000006); name = Products; sourceTree = "<group>"; };
+000000000000000000000005 = { isa = PBXNativeTarget; buildConfigurationList = 000000000000000000000007; buildPhases = (000000000000000000000008,00000000000000000000000E,00000000000000000000000F); buildRules = (); dependencies = (); name = MiFiBar; productName = MiFiBar; productReference = 000000000000000000000006; productType = "com.apple.product-type.application"; };
+000000000000000000000006 = { isa = PBXFileReference; explicitFileType = wrapper.application; path = MiFiBar.app; sourceTree = BUILT_PRODUCTS_DIR; };
+000000000000000000000009 = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+000000000000000000000014 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../macos/Sources/MiFiBarCore/Models.swift"; sourceTree = "<group>"; };
+000000000000000000000028 = { isa = PBXBuildFile; fileRef = 000000000000000000000014; };
+000000000000000000000015 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../macos/Sources/MiFiBarCore/RouterClient.swift"; sourceTree = "<group>"; };
+000000000000000000000029 = { isa = PBXBuildFile; fileRef = 000000000000000000000015; };
+000000000000000000000016 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../macos/Sources/MiFiBarCore/TelemetryParser.swift"; sourceTree = "<group>"; };
+00000000000000000000002A = { isa = PBXBuildFile; fileRef = 000000000000000000000016; };
+000000000000000000000017 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../macos/Sources/MiFiBarCore/TrafficLedgerStore.swift"; sourceTree = "<group>"; };
+00000000000000000000002B = { isa = PBXBuildFile; fileRef = 000000000000000000000017; };
+000000000000000000000018 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../macos/Sources/MiFiBarCore/ValidatorsAndCrypto.swift"; sourceTree = "<group>"; };
+00000000000000000000002C = { isa = PBXBuildFile; fileRef = 000000000000000000000018; };
+000000000000000000000019 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/GatewayStore.swift"; sourceTree = "<group>"; };
+00000000000000000000002D = { isa = PBXBuildFile; fileRef = 000000000000000000000019; };
+00000000000000000000001A = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/Dashboard.swift"; sourceTree = "<group>"; };
+00000000000000000000002E = { isa = PBXBuildFile; fileRef = 00000000000000000000001A; };
+00000000000000000000001B = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/MiFiBarApp.swift"; sourceTree = "<group>"; };
+00000000000000000000002F = { isa = PBXBuildFile; fileRef = 00000000000000000000001B; };
+000000000000000000000008 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (000000000000000000000028,000000000000000000000029,00000000000000000000002A,00000000000000000000002B,00000000000000000000002C,00000000000000000000002D,00000000000000000000002E,00000000000000000000002F); runOnlyForDeploymentPostprocessing = 0; };
+00000000000000000000000E = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+00000000000000000000000F = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+000000000000000000000002 = { isa = XCConfigurationList; buildConfigurations = (00000000000000000000000A,00000000000000000000000B); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+00000000000000000000000A = { isa = XCBuildConfiguration; buildSettings = { SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; CLANG_ENABLE_MODULES = YES; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG; }; name = Debug; };
+00000000000000000000000B = { isa = XCBuildConfiguration; buildSettings = { SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; CLANG_ENABLE_MODULES = YES; SWIFT_COMPILATION_MODE = wholemodule; }; name = Release; };
+000000000000000000000007 = { isa = XCConfigurationList; buildConfigurations = (00000000000000000000000C,00000000000000000000000D); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+00000000000000000000000C = { isa = XCBuildConfiguration; buildSettings = { CODE_SIGN_STYLE = Automatic; PRODUCT_NAME = MiFiBar; PRODUCT_BUNDLE_IDENTIFIER = xyz.rbxt.MiFiBar; TARGETED_DEVICE_FAMILY = 1; SUPPORTS_MACCATALYST = NO; INFOPLIST_FILE = Info.plist; MARKETING_VERSION = 0.1.0; CURRENT_PROJECT_VERSION = 1; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG; }; name = Debug; };
+00000000000000000000000D = { isa = XCBuildConfiguration; buildSettings = { CODE_SIGN_STYLE = Automatic; PRODUCT_NAME = MiFiBar; PRODUCT_BUNDLE_IDENTIFIER = xyz.rbxt.MiFiBar; TARGETED_DEVICE_FAMILY = 1; SUPPORTS_MACCATALYST = NO; INFOPLIST_FILE = Info.plist; MARKETING_VERSION = 0.1.0; CURRENT_PROJECT_VERSION = 1; SWIFT_COMPILATION_MODE = wholemodule; }; name = Release; };
+}; rootObject = 000000000000000000000001; }

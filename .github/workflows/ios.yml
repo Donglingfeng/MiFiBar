@@ -1,0 +1,26 @@
+name: iPhone build
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios.yml'
+      - 'macos/Sources/MiFiBarCore/**'
+permissions:
+  contents: read
+jobs:
+  iphone:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build unsigned iPhone app
+        working-directory: ios
+        run: bash build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MiFiBar-iPhone-unsigned
+          path: ios/build/MiFiBar-unsigned.ipa
+          if-no-files-found: error
