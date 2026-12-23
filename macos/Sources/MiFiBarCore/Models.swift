@@ -855,8 +855,17 @@ public enum WifiSecurityMode: String, CaseIterable, Identifiable, Codable, Equat
     case wpaWpa2Psk = "WPAPSKWPA2PSK"
     case wpa3Sae = "WPA3PSK"
     case wpa2Wpa3 = "WPA2PSKWPA3PSK"
+    case unknown = "UNKNOWN"
+
+    public static var selectableCases: [WifiSecurityMode] {
+        [.open, .wpa2Psk, .wpaWpa2Psk, .wpa3Sae, .wpa2Wpa3]
+    }
 
     public var id: String { rawValue }
+
+    public var isSupportedForWrite: Bool {
+        self != .unknown
+    }
 
     public var title: String {
         switch self {
@@ -865,18 +874,19 @@ public enum WifiSecurityMode: String, CaseIterable, Identifiable, Codable, Equat
         case .wpaWpa2Psk: return "WPA/WPA2-PSK"
         case .wpa3Sae: return "WPA3-SAE"
         case .wpa2Wpa3: return "WPA2/WPA3-SAE"
+        case .unknown: return "未知加密模式"
         }
     }
 
     public var requiresPassword: Bool {
-        self != .open
+        self != .open && self != .unknown
     }
 
     public var cipherWireValue: String {
         switch self {
         case .open: return "NONE"
         case .wpaWpa2Psk: return "TKIPCCMP"
-        case .wpa2Psk, .wpa3Sae, .wpa2Wpa3: return "CCMP"
+        case .wpa2Psk, .wpa3Sae, .wpa2Wpa3, .unknown: return "CCMP"
         }
     }
 
@@ -890,14 +900,16 @@ public enum WifiSecurityMode: String, CaseIterable, Identifiable, Codable, Equat
 
     public static func fromWire(_ raw: String) -> WifiSecurityMode {
         let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        if let exact = WifiSecurityMode(rawValue: normalized) {
+        if normalized.isEmpty { return .unknown }
+        if let exact = WifiSecurityMode(rawValue: normalized), exact != .unknown {
             return exact
         }
+        if normalized == "NONE" { return .open }
         if normalized.contains("WPA3") && normalized.contains("WPA2") { return .wpa2Wpa3 }
         if normalized.contains("WPA3") || normalized.contains("SAE") { return .wpa3Sae }
         if normalized.contains("WPAPSK") && normalized.contains("WPA2") { return .wpaWpa2Psk }
         if normalized.contains("WPA2") || normalized.contains("PSK") { return .wpa2Psk }
-        return .open
+        return .unknown
     }
 }
 
@@ -1195,26 +1207,32 @@ public struct WifiChipAdvancedConfig: Codable, Equatable, Sendable, Identifiable
 }
 
 public enum WifiSleepDuration: String, CaseIterable, Identifiable, Codable, Equatable, Sendable {
-    case never = "0"
+    case never = "-1"
+    case min5 = "5"
     case min10 = "10"
     case min20 = "20"
     case min30 = "30"
     case min60 = "60"
+    case min120 = "120"
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
         case .never: return "永不休眠"
+        case .min5: return "5 分钟"
         case .min10: return "10 分钟"
         case .min20: return "20 分钟"
         case .min30: return "30 分钟"
         case .min60: return "60 分钟"
+        case .min120: return "120 分钟"
         }
     }
 
     public static func fromWire(_ raw: String) -> WifiSleepDuration {
-        WifiSleepDuration(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines)) ?? .never
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "0" || trimmed == "-1" || trimmed.isEmpty { return .never }
+        return WifiSleepDuration(rawValue: trimmed) ?? .never
     }
 }
 
@@ -1547,6 +1565,10 @@ public struct RouterTrafficAlertSettings: Codable, Equatable, Sendable {
     public var autoClearEnabled: Bool
     public var clearDay: Int
     public var disconnectWhenOverLimit: Bool
+    /// `"data"` or `"time"` (preserved from router)
+    public var limitUnit: String
+    /// Original raw size token multiplier (`1` = MB, `1024` = GB, `1048576` = TB)
+    public var sizeUnitMultiplier: Int
 
     public init(
         enabled: Bool = false,
@@ -1554,7 +1576,9 @@ public struct RouterTrafficAlertSettings: Codable, Equatable, Sendable {
         alertPercent: Int = 80,
         autoClearEnabled: Bool = true,
         clearDay: Int = 1,
-        disconnectWhenOverLimit: Bool = false
+        disconnectWhenOverLimit: Bool = false,
+        limitUnit: String = "data",
+        sizeUnitMultiplier: Int = 1024
     ) {
         self.enabled = enabled
         self.limitGB = max(0, limitGB)
@@ -1562,6 +1586,8 @@ public struct RouterTrafficAlertSettings: Codable, Equatable, Sendable {
         self.autoClearEnabled = autoClearEnabled
         self.clearDay = min(28, max(1, clearDay))
         self.disconnectWhenOverLimit = disconnectWhenOverLimit
+        self.limitUnit = limitUnit.isEmpty ? "data" : limitUnit
+        self.sizeUnitMultiplier = sizeUnitMultiplier
     }
 }
 
@@ -1601,9 +1627,19 @@ public struct ApnProfile: Codable, Equatable, Sendable, Identifiable {
     public var profileName: String
     public var apn: String
     public var pdpType: String // "IP", "IPv6", "IPv4v6"
-    public var authMode: String // "NONE", "PAP", "CHAP"
+    public var authMode: String // "none", "pap", "chap"
     public var username: String
     public var password: String
+    public var dnsMode: String
+    public var preferDnsManual: String
+    public var standbyDnsManual: String
+    public var ipv6Apn: String
+    public var ipv6AuthMode: String
+    public var ipv6Username: String
+    public var ipv6Password: String
+    public var ipv6DnsMode: String
+    public var ipv6PreferDnsManual: String
+    public var ipv6StandbyDnsManual: String
     public var isDefault: Bool
     public var isPreset: Bool
 
@@ -1617,6 +1653,16 @@ public struct ApnProfile: Codable, Equatable, Sendable, Identifiable {
         authMode: String = "none",
         username: String = "",
         password: String = "",
+        dnsMode: String = "auto",
+        preferDnsManual: String = "",
+        standbyDnsManual: String = "",
+        ipv6Apn: String = "",
+        ipv6AuthMode: String = "none",
+        ipv6Username: String = "",
+        ipv6Password: String = "",
+        ipv6DnsMode: String = "auto",
+        ipv6PreferDnsManual: String = "",
+        ipv6StandbyDnsManual: String = "",
         isDefault: Bool = false,
         isPreset: Bool = false
     ) {
@@ -1627,6 +1673,16 @@ public struct ApnProfile: Codable, Equatable, Sendable, Identifiable {
         self.authMode = authMode
         self.username = username
         self.password = password
+        self.dnsMode = dnsMode.isEmpty ? "auto" : dnsMode
+        self.preferDnsManual = preferDnsManual
+        self.standbyDnsManual = standbyDnsManual
+        self.ipv6Apn = ipv6Apn
+        self.ipv6AuthMode = ipv6AuthMode.isEmpty ? "none" : ipv6AuthMode
+        self.ipv6Username = ipv6Username
+        self.ipv6Password = ipv6Password
+        self.ipv6DnsMode = ipv6DnsMode.isEmpty ? "auto" : ipv6DnsMode
+        self.ipv6PreferDnsManual = ipv6PreferDnsManual
+        self.ipv6StandbyDnsManual = ipv6StandbyDnsManual
         self.isDefault = isDefault
         self.isPreset = isPreset
     }
@@ -1785,13 +1841,15 @@ public struct FirewallSecuritySettings: Codable, Equatable, Sendable {
 
 public struct PortFilterRule: Codable, Equatable, Sendable, Identifiable {
     public var index: Int
+    public var isIpv6: Bool
     public var raw: String
     public var summary: String
 
-    public var id: Int { index }
+    public var id: String { "\(isIpv6 ? "v6" : "v4")-\(index)" }
 
-    public init(index: Int, raw: String, summary: String) {
+    public init(index: Int, isIpv6: Bool = false, raw: String, summary: String) {
         self.index = index
+        self.isIpv6 = isIpv6
         self.raw = raw
         self.summary = summary
     }
@@ -1901,7 +1959,12 @@ public struct VpnClientSettings: Codable, Equatable, Sendable {
     public var l2tpSecret: String
     public var ipsecEnabled: Bool
     public var ipsecPassword: String
+    public var vpnIpsecPassword: String
     public var connectionStatus: String
+
+    public var isSupportedForSave: Bool {
+        vpnType == .pptp || vpnType == .l2tp
+    }
 
     public init(
         vpnType: VpnProtocolType = .l2tp,
@@ -1912,6 +1975,7 @@ public struct VpnClientSettings: Codable, Equatable, Sendable {
         l2tpSecret: String = "",
         ipsecEnabled: Bool = false,
         ipsecPassword: String = "",
+        vpnIpsecPassword: String = "",
         connectionStatus: String = ""
     ) {
         self.vpnType = vpnType
@@ -1922,6 +1986,7 @@ public struct VpnClientSettings: Codable, Equatable, Sendable {
         self.l2tpSecret = l2tpSecret
         self.ipsecEnabled = ipsecEnabled
         self.ipsecPassword = ipsecPassword
+        self.vpnIpsecPassword = vpnIpsecPassword
         self.connectionStatus = connectionStatus
     }
 }

@@ -273,6 +273,9 @@ private struct SettingsPane: View {
                     }
                 if remember || Vault.read(host) != nil {
                     Toggle("打开 App 自动登录", isOn: $autoLoginSavedPassword)
+                        .onChange(of: autoLoginSavedPassword) { _, next in
+                            SharedAppGroup.autoLoginEnabled = next
+                        }
                 }
 
                 if showingConnectionEditor {
@@ -458,6 +461,7 @@ private struct SettingsPane: View {
             usage = ""
             host = m.ip
             remember = Vault.read(m.ip) != nil || !m.unlocked
+            SharedAppGroup.autoLoginEnabled = autoLoginSavedPassword
             editingConnection = false
             quota = String(m.traffic?.quotaGB ?? 0)
             day = m.traffic?.resetDay ?? 1

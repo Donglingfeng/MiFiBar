@@ -9,7 +9,7 @@ struct RefreshLiveActivityIntent: LiveActivityIntent {
 
     func perform() async throws -> some IntentResult {
         _ = await SharedTelemetryRefresher.refresh(
-            allowSavedAuth: true,
+            allowSavedAuth: SharedAppGroup.autoLoginEnabled,
             updateLiveActivities: true,
             reloadWidgets: true
         )

@@ -426,7 +426,10 @@ struct GuestWifiSettingsView: View {
             }
 
             Picker("安全模式", selection: $draftSecurity) {
-                ForEach(WifiSecurityMode.allCases) { mode in
+                if !draftSecurity.isSupportedForWrite {
+                    Text(draftSecurity.title).tag(draftSecurity)
+                }
+                ForEach(WifiSecurityMode.selectableCases) { mode in
                     Text(mode.title).tag(mode)
                 }
             }
@@ -537,7 +540,6 @@ struct GuestWifiSettingsView: View {
 
     private func makeUpdatedBand(from band: WifiBandConfig) -> WifiBandConfig {
         var copy = band
-        copy.enabled = true
         copy.ssid = draftSsid.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.securityMode = draftSecurity
         copy.password = draftSecurity.requiresPassword ? draftPassword : ""
@@ -756,7 +758,10 @@ struct MainWifiSettingsView: View {
                     }
 
                     Picker("安全模式", selection: $draftSecurity) {
-                        ForEach(WifiSecurityMode.allCases) { mode in
+                        if !draftSecurity.isSupportedForWrite {
+                            Text(draftSecurity.title).tag(draftSecurity)
+                        }
+                        ForEach(WifiSecurityMode.selectableCases) { mode in
                             Text(mode.title).tag(mode)
                         }
                     }
@@ -899,13 +904,13 @@ struct MainWifiSettingsView: View {
         .alert("切换主 Wi-Fi 工作频段？", isPresented: $confirmingChipSwitch) {
             Button("确认切换") {
                 let next = targetChipMode
-                let guestOn = m.wifi?.guestEnabled ?? false
+                let guestOn = m.wifi?.guestEnabled
                 Task {
                     let ok = await m.runRouterWrite(
                         successNotice: next == "chip2" ? "已切换至 5 GHz 频段" : "已切换至 2.4 GHz 频段",
                         refreshOverview: false
                     ) { router, ip in
-                        try await router.setWifiChipMode(ip: ip, chipEnum: next, guestEnabled: guestOn, apMultiIsolation: false)
+                        try await router.setWifiChipMode(ip: ip, chipEnum: next, guestEnabled: guestOn, apMultiIsolation: nil)
                     }
                     if ok { await m.loadWifiSettings() }
                 }

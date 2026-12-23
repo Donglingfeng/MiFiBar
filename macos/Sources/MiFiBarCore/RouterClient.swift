@@ -1359,8 +1359,8 @@ public actor RouterClient {
             }
         }
         let totalCap = capDetails?.nvTotal ?? 150
-        let reportedUsed = capDetails.map { $0.nvUsed + (isMU3353 ? $0.simUsed : 0) } ?? items.count
-        let result = (items: items, used: max(reportedUsed, items.count), total: totalCap)
+        let reportedUsed = capDetails?.nvUsed ?? items.count
+        let result = (items: items, used: max(reportedUsed, 0), total: totalCap)
         cachedSmsResult = CachedSmsResult(
             ip: ip,
             listData: lData,
@@ -2391,7 +2391,7 @@ public actor RouterClient {
                     continue
                 }
                 let switching = wire.is_sim_switching?.trimmed ?? ""
-                if switching.isEmpty || switching == "0" {
+                if switching == "0" {
                     muxSucceeded = true
                     break
                 }
@@ -2416,7 +2416,8 @@ public actor RouterClient {
                     consecutiveEmptyHits = 0
                     continue
                 }
-                if let slot = wire.simcard_active_slot_temp_web?.trimmed, !slot.isEmpty, slot != expectedCardIndex {
+                let slot = wire.simcard_active_slot_temp_web?.trimmed ?? ""
+                guard !slot.isEmpty, slot == expectedCardIndex else {
                     consecutiveEmptyHits = 0
                     continue
                 }
@@ -2679,7 +2680,7 @@ public actor RouterClient {
                 for item in items {
                     let chip = item.ChipIndex?.intValue ?? 0
                     let apIdx = item.AccessPointIndex?.intValue ?? 0
-                    let secMode = WifiSecurityMode.fromWire(item.AuthMode?.trimmed ?? "OPEN")
+                    let secMode = WifiSecurityMode.fromWire(item.AuthMode?.trimmed ?? "")
                     let rawPwd = item.Password?.trimmed ?? ""
                     let decoded = Self.decodeWifiPassword(rawPwd, redEncryptKey: key, base64Encoded: true)
                     if secMode.requiresPassword && !rawPwd.isEmpty && decoded.failed {
@@ -2692,7 +2693,7 @@ public actor RouterClient {
                         enabled: item.AccessPointSwitchStatus?.trimmed == "1",
                         ssid: item.SSID?.trimmed ?? "",
                         securityMode: secMode,
-                        password: secMode.requiresPassword ? decoded.value : "",
+                        password: (secMode.requiresPassword && !decoded.failed) ? decoded.value : "",
                         broadcastEnabled: item.ApBroadcastDisabled?.trimmed != "1",
                         apIsolate: item.ApIsolate?.trimmed == "1",
                         pmfEnabled: item.Pmf_switch?.trimmed == "1",
@@ -2770,6 +2771,10 @@ public actor RouterClient {
                 guest5g: guest5,
                 usesLegacyApi: false
             )
+        }
+
+        if authed.isMU3353 {
+            throw RouterClientError.writeRejected("未能从 MU3353 读取 Wi-Fi 配置（queryAccessPointInfo 返回为空），请刷新后重试")
         }
 
         // Legacy ZTE Web UI fallback (`m_ssid_enable` / `SSID1` / `m_SSID`)
@@ -2932,12 +2937,18 @@ public actor RouterClient {
         var wa = authed.waVersion
         var cr = authed.crVersion
 
+        guard updated.securityMode.isSupportedForWrite else {
+            throw RouterClientError.writeRejected("当前 Wi-Fi 加密模式未知，请先选择明确的加密方式后再保存")
+        }
         let broadcastDisabled = updated.broadcastEnabled ? "0" : "1"
         let apIsolate = updated.apIsolate ? "1" : "0"
         let cipher = updated.securityMode.cipherWireValue
         let pmfFlag = (updated.securityMode.forcesPmfOn || updated.pmfEnabled) ? "1" : "0"
 
         if current.usesLegacyApi {
+            guard !authed.isMU3353 else {
+                throw RouterClientError.writeRejected("MU3353 机型禁止使用旧版 Wi-Fi 写入接口，请刷新 Wi-Fi 配置后重试")
+            }
             var pairs: [(String, String)] = [
                 ("isTest", "false"),
                 ("goformId", updated.isGuest ? "SET_WIFI_SSID2_SETTINGS" : "SET_WIFI_INFO")
@@ -2997,10 +3008,15 @@ public actor RouterClient {
             }
 
             let wirePassword: String?
+            let wirePassword5G: String?
             if updated.securityMode.requiresPassword {
                 wirePassword = try Self.encodeWifiPassword(cleanPwd, redEncryptKey: activeRedKey, base64Encode: true)
+                wirePassword5G = current.bandSteeringEnabled
+                    ? try Self.encodeWifiPassword(cleanPwd, redEncryptKey: activeRedKey, base64Encode: true)
+                    : nil
             } else {
                 wirePassword = nil
+                wirePassword5G = nil
             }
 
             var pairs: [(String, String)] = [("isTest", "false")]
@@ -3027,7 +3043,7 @@ public actor RouterClient {
                 ])
                 if let wirePassword {
                     pairs.append(("Password", wirePassword))
-                    pairs.append(("Password_5G", wirePassword))
+                    pairs.append(("Password_5G", wirePassword5G ?? wirePassword))
                 }
                 if updated.securityMode.requiresPassword {
                     pairs.append(("Pmf_switch", pmfFlag))
@@ -3156,7 +3172,19 @@ public actor RouterClient {
             allowUnverifiedWrites: allowUnverifiedWrites,
             preAuth: (authed.waVersion, authed.crVersion)
         )
-        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        let deadline = Date().addingTimeInterval(12)
+        while Date() < deadline {
+            try await Task.sleep(nanoseconds: 800_000_000)
+            if let data = try await optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=ppp_status&multi_data=1"),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let raw = (json["ppp_status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !raw.isEmpty {
+                let isDisconnected = raw == "ppp_disconnected" || raw == "ipv4_disconnected" || raw == "ipv6_disconnected" || raw == "ipv4_ipv6_disconnected"
+                let isConnected = raw == "ppp_connected" || raw == "ipv6_connected" || raw == "ipv4_ipv6_connected"
+                if connected && isConnected { return }
+                if !connected && isDisconnected { return }
+            }
+        }
     }
 
     public func updateConnectionMode(
@@ -3580,6 +3608,8 @@ public actor RouterClient {
         var sysIdleTimeToSleep: FlexibleScalar?
         var web_wifi_nfc_switch: FlexibleScalar?
         var web_wifi_nfc_flag: FlexibleScalar?
+        var web_chip1_wifi5_compatible_switch: FlexibleScalar?
+        var web_chip2_wifi5_compatible_switch: FlexibleScalar?
     }
 
     public func fetchWifiAdvanced(
@@ -3594,7 +3624,7 @@ public actor RouterClient {
         async let wpsTask = optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=queryWpsStatus")
         async let extraTask = optionalGetPropagatingCancel(
             ip: ip,
-            query: "isTest=false&cmd=wifi_lbd_enable,wifi_mbss_isolate,sysIdleTimeToSleep,web_wifi_nfc_switch,web_wifi_nfc_flag&multi_data=1"
+            query: "isTest=false&cmd=wifi_lbd_enable,wifi_mbss_isolate,sysIdleTimeToSleep,web_wifi_nfc_switch,web_wifi_nfc_flag,web_chip1_wifi5_compatible_switch,web_chip2_wifi5_compatible_switch&multi_data=1"
         )
 
         let swData = try await swTask
@@ -3604,6 +3634,7 @@ public actor RouterClient {
         let wpsData = try await wpsTask
         let extraData = try await extraTask
 
+        let extra = extraData.flatMap { try? jsonDecoder.decode(WifiAdvancedExtraWire.self, from: $0) }
         let swWire = swData.flatMap { try? jsonDecoder.decode(WifiModuleSwitchWire.self, from: $0) }
         let wifiSwitch = swWire?.WiFiModuleSwitch?.trimmed ?? "1"
         let apList = apData.flatMap { try? jsonDecoder.decode(WifiAccessPointListWire.self, from: $0).ResponseList } ?? []
@@ -3620,15 +3651,16 @@ public actor RouterClient {
         var chip5: WifiChipAdvancedConfig?
         for item in advList {
             let idx = item.ChipIndex?.intValue ?? 0
+            let compatRaw = idx == 1
+                ? (item.web_chip2_wifi5_compatible_switch?.trimmed.isEmpty == false ? item.web_chip2_wifi5_compatible_switch?.trimmed : extra?.web_chip2_wifi5_compatible_switch?.trimmed)
+                : (item.web_chip1_wifi5_compatible_switch?.trimmed.isEmpty == false ? item.web_chip1_wifi5_compatible_switch?.trimmed : extra?.web_chip1_wifi5_compatible_switch?.trimmed)
             let cfg = WifiChipAdvancedConfig(
                 chipIndex: idx,
                 wirelessMode: item.WirelessMode?.trimmed ?? "0",
                 countryCode: item.CountryCode?.trimmed ?? "CN",
                 channel: item.Channel?.trimmed ?? "0",
                 bandWidth: item.BandWidth?.trimmed ?? "0",
-                wifi5Compatible: idx == 1
-                    ? (item.web_chip2_wifi5_compatible_switch?.trimmed == "1")
-                    : (item.web_chip1_wifi5_compatible_switch?.trimmed == "1")
+                wifi5Compatible: compatRaw == "1"
             )
             if idx == 1 { chip5 = cfg } else { chip24 = cfg }
         }
@@ -3639,7 +3671,6 @@ public actor RouterClient {
         let wps24 = wpsList.first { ($0.ChipIndex?.intValue ?? 0) == 0 }?.WpsStatus?.trimmed == "1"
         let wps5 = wpsList.first { ($0.ChipIndex?.intValue ?? 0) == 1 }?.WpsStatus?.trimmed == "1"
 
-        let extra = extraData.flatMap { try? jsonDecoder.decode(WifiAdvancedExtraWire.self, from: $0) }
         let rawLbd = extra?.wifi_lbd_enable?.trimmed == "1"
         return WifiAdvancedSnapshot(
             wifiModuleEnabled: wifiSwitch != "0",
@@ -3648,7 +3679,7 @@ public actor RouterClient {
             apMultiIsolation: extra?.wifi_mbss_isolate?.trimmed == "1",
             chip24g: chip24,
             chip5g: chip5,
-            sleepDuration: WifiSleepDuration.fromWire(extra?.sysIdleTimeToSleep?.trimmed ?? "0"),
+            sleepDuration: WifiSleepDuration.fromWire(extra?.sysIdleTimeToSleep?.trimmed ?? "-1"),
             coverageRaw: covRaw,
             coverage: WifiCoverageLevel.fromWire(covRaw),
             wpsActive24g: wps24,
@@ -3687,19 +3718,33 @@ public actor RouterClient {
     public func setWifiChipMode(
         ip: String,
         chipEnum: String,
-        guestEnabled: Bool,
-        apMultiIsolation: Bool,
+        guestEnabled: Bool? = nil,
+        apMultiIsolation: Bool? = nil,
         allowUnverifiedWrites: Bool = false
     ) async throws {
         let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var effectiveGuest = guestEnabled
+        var effectiveIsolate = apMultiIsolation
+        if effectiveGuest == nil || effectiveIsolate == nil {
+            if effectiveGuest == nil,
+               let apData = try await optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=queryAccessPointInfo"),
+               let list = try? jsonDecoder.decode(WifiAccessPointListWire.self, from: apData).ResponseList {
+                effectiveGuest = list.contains { ($0.AccessPointIndex?.intValue ?? 0) == 1 && $0.AccessPointSwitchStatus?.trimmed == "1" }
+            }
+            if effectiveIsolate == nil,
+               let extraData = try await optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=wifi_mbss_isolate&multi_data=1"),
+               let extra = try? jsonDecoder.decode(WifiAdvancedExtraWire.self, from: extraData) {
+                effectiveIsolate = extra.wifi_mbss_isolate?.trimmed == "1"
+            }
+        }
         try await executeSignedWrite(
             ip: ip,
             pairs: [
                 ("isTest", "false"),
                 ("goformId", "switchWiFiChip"),
                 ("ChipEnum", chipEnum),
-                ("GuestEnable", guestEnabled ? "1" : "0"),
-                ("wifi_mbss_isolate", apMultiIsolation ? "1" : "0")
+                ("GuestEnable", (effectiveGuest ?? false) ? "1" : "0"),
+                ("wifi_mbss_isolate", (effectiveIsolate ?? false) ? "1" : "0")
             ],
             allowUnverifiedWrites: allowUnverifiedWrites,
             preAuth: (authed.waVersion, authed.crVersion)
@@ -4042,6 +4087,45 @@ public actor RouterClient {
         return enc
     }
 
+    private enum RedDecryptOutcome {
+        case empty
+        case plainOrDecrypted(String)
+        case failed
+    }
+
+    private func decryptRedSecretStrict(_ raw: String, ip: String, isMU3353: Bool) -> RedDecryptOutcome {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .empty }
+        guard isMU3353 else { return .plainOrDecrypted(trimmed) }
+        guard let key = redEncryptKeyByIP[ip],
+              let dec = ZteCrypto.aes256GcmRedDecrypt(trimmed, key: key) else {
+            return .failed
+        }
+        return .plainOrDecrypted(dec)
+    }
+
+    private func ensureRedKeyReady(
+        ip: String,
+        isMU3353: Bool,
+        wa: inout String,
+        cr: inout String,
+        expectedGen: UInt64,
+        forceRefresh: Bool = false
+    ) async throws {
+        guard isMU3353 else { return }
+        if forceRefresh {
+            redEncryptKeyByIP.removeValue(forKey: ip)
+            redEncryptNegotiationFailedByIP.removeValue(forKey: ip)
+        }
+        guard redEncryptKeyByIP[ip] == nil else { return }
+        switch try await negotiateRedEncryptKeyIfNeeded(ip: ip, wa: &wa, cr: &cr, expectedGen: expectedGen) {
+        case .success:
+            return
+        case .failure(let msg):
+            throw RouterClientError.writeRejected("加密信道初始化失败：\(msg)")
+        }
+    }
+
     private func decryptRedSecretIfNeeded(_ raw: String, ip: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
@@ -4063,8 +4147,8 @@ public actor RouterClient {
             _ = try await negotiateRedEncryptKeyIfNeeded(ip: ip, wa: &wa, cr: &cr, expectedGen: gen)
         }
 
-        let idNetCmd = "model_name,device_market_name,imei,sim_imsi,sim_iccid,wa_inner_version,hardware_version,web_version,wan_ipaddr,ipv6_wan_ipaddr,prefer_dns_auto,standby_dns_auto,prefer_dns_manual,standby_dns_manual,lan_ipaddr,mac_address,lan_mac,wa_mac,wifi_mac,lan_macaddr"
-        let cellCmd = "network_type,network_Z5g_CELL_ID,Z5g_CELL_ID,nr5g_cell_id,cell_id,lac_code,Z5g_tac,lte_tac,tac,Z5g_pci,nr5g_pci,Lte_pci,lte_pci,pci"
+        let idNetCmd = "model_name,device_market_name,imei,sim_imsi,sim_iccid,wa_inner_version,hardware_version,web_version,wan_ipaddr,ipv6_wan_ipaddr,prefer_dns_auto,standby_dns_auto,prefer_dns_manual,standby_dns_manual,lan_ipaddr,wlan_mac_address,mac_address,lan_mac,wa_mac"
+        let cellCmd = "network_type,network_Z5g_CELL_ID,network_cell_id,Z5g_CELL_ID,nr5g_cell_id,cell_id,lac_code,Z5g_tac,lte_tac,tac,network_Z5g_PCI,network_Z_PCI,Z5g_pci,nr5g_pci,Lte_pci,lte_pci,pci"
 
         async let idNetDataTask = sendGet(ip: ip, query: "isTest=false&cmd=\(idNetCmd)&multi_data=1", isWriteContext: true)
         async let cellDataTask = optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=\(cellCmd)&multi_data=1")
@@ -4102,9 +4186,9 @@ public actor RouterClient {
 
         let dns1 = firstValid(["prefer_dns_auto", "prefer_dns_manual"])
         let dns2 = firstValid(["standby_dns_auto", "standby_dns_manual"])
-        let cellId = firstValid(["network_Z5g_CELL_ID", "Z5g_CELL_ID", "nr5g_cell_id", "cell_id"])
+        let cellId = firstValid(["network_Z5g_CELL_ID", "network_cell_id", "Z5g_CELL_ID", "nr5g_cell_id", "cell_id"])
         let lac = firstValid(["lac_code", "Z5g_tac", "lte_tac", "tac"])
-        let rawPci = firstValid(["Z5g_pci", "nr5g_pci", "Lte_pci", "lte_pci", "pci"])
+        let rawPci = firstValid(["network_Z5g_PCI", "network_Z_PCI", "Z5g_pci", "nr5g_pci", "Lte_pci", "lte_pci", "pci"])
         let pci: String = {
             let trimmed = rawPci.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return "" }
@@ -4124,18 +4208,18 @@ public actor RouterClient {
         return DeviceDetailInfo(
             modelName: firstValid(["model_name"]),
             marketName: firstValid(["device_market_name"]),
-            imei: firstValid(["imei"], decrypt: true),
+            imei: firstValid(["imei"]),
             imsi: firstValid(["sim_imsi"], decrypt: true),
-            iccid: firstValid(["sim_iccid"], decrypt: true),
+            iccid: firstValid(["sim_iccid"]),
             softwareVersion: firstValid(["wa_inner_version"]),
             hardwareVersion: firstValid(["hardware_version"]),
             webVersion: firstValid(["web_version"]),
-            wanIpv4: firstValid(["wan_ipaddr"], decrypt: true),
-            wanIpv6: firstValid(["ipv6_wan_ipaddr"], decrypt: true),
+            wanIpv4: firstValid(["wan_ipaddr"]),
+            wanIpv6: firstValid(["ipv6_wan_ipaddr"]),
             dnsPrimary: dns1,
             dnsSecondary: dns2,
             lanIp: lanIp.isEmpty ? ip : lanIp,
-            lanMac: firstValid(["mac_address", "lan_mac", "wa_mac", "wifi_mac", "lan_macaddr"], decrypt: true),
+            lanMac: firstValid(["wlan_mac_address", "mac_address", "lan_mac", "wa_mac"]),
             cellId: cellId,
             lac: lac,
             pci: pci,
@@ -4231,6 +4315,7 @@ public actor RouterClient {
 
     private struct TrafficAlertWire: Decodable {
         var flux_data_volume_limit_switch: FlexibleScalar?
+        var flux_data_volume_limit_unit: FlexibleScalar?
         var flux_data_volume_limit_size: FlexibleScalar?
         var flux_data_volume_alert_percent: FlexibleScalar?
         var flux_auto_clear_flow_data_switch: FlexibleScalar?
@@ -4249,12 +4334,15 @@ public actor RouterClient {
             isWriteContext: true
         )
         let wire = try jsonDecoder.decode(TrafficAlertWire.self, from: data)
+        let limitUnit = wire.flux_data_volume_limit_unit?.trimmed.isEmpty == false ? (wire.flux_data_volume_limit_unit?.trimmed ?? "data") : "data"
         let sizeRaw = wire.flux_data_volume_limit_size?.trimmed ?? "100_1024"
+        var multiplier = 1024
         let limitGB: Double
         if sizeRaw.contains("_") {
             let parts = sizeRaw.split(separator: "_")
             let val = Double(parts.first ?? "0") ?? 0
             let unit = Int(parts.last ?? "1024") ?? 1024
+            multiplier = unit
             limitGB = unit == 1 ? (val / 1024.0) : (unit == 1_048_576 ? val * 1024.0 : val)
         } else {
             limitGB = Double(sizeRaw) ?? 100
@@ -4265,7 +4353,9 @@ public actor RouterClient {
             alertPercent: wire.flux_data_volume_alert_percent?.intValue ?? 80,
             autoClearEnabled: wire.flux_auto_clear_flow_data_switch?.trimmed == "on" || wire.flux_auto_clear_flow_data_switch?.trimmed == "1",
             clearDay: wire.flux_clear_date?.intValue ?? 1,
-            disconnectWhenOverLimit: wire.flux_limited_disconnect?.trimmed == "1"
+            disconnectWhenOverLimit: wire.flux_limited_disconnect?.trimmed == "1",
+            limitUnit: limitUnit,
+            sizeUnitMultiplier: multiplier
         )
     }
 
@@ -4274,19 +4364,36 @@ public actor RouterClient {
         settings: RouterTrafficAlertSettings,
         allowUnverifiedWrites: Bool = false
     ) async throws {
+        guard settings.limitGB.isFinite, settings.limitGB >= 0 else {
+            throw RouterClientError.writeRejected("流量限额无效")
+        }
         let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
-        let gbVal = String(format: "%.0f", max(1, settings.limitGB.rounded()))
+        let sizeToken: String
+        if settings.limitGB > 0 && settings.limitGB < 1 {
+            let mb = max(1, Int((settings.limitGB * 1024.0).rounded()))
+            sizeToken = "\(mb)_1"
+        } else if settings.sizeUnitMultiplier == 1 {
+            let mb = max(1, Int((settings.limitGB * 1024.0).rounded()))
+            sizeToken = "\(mb)_1"
+        } else if settings.sizeUnitMultiplier == 1_048_576 && settings.limitGB >= 1024 {
+            let tb = max(1, Int((settings.limitGB / 1024.0).rounded()))
+            sizeToken = "\(tb)_1048576"
+        } else {
+            let gb = max(1, Int(settings.limitGB.rounded()))
+            sizeToken = "\(gb)_1024"
+        }
         var pairs: [(String, String)] = [
             ("isTest", "false"),
             ("goformId", "DATA_LIMIT_SETTING"),
             ("flux_data_volume_limit_switch", settings.enabled ? "1" : "0"),
             ("flux_auto_clear_flow_data_switch", settings.autoClearEnabled ? "on" : "off"),
-            ("flux_limited_disconnect", settings.disconnectWhenOverLimit ? "1" : "0")
+            ("flux_limited_disconnect", settings.disconnectWhenOverLimit ? "1" : "0"),
+            ("notify_deviceui_enable", "0")
         ]
         if settings.enabled {
             pairs.append(contentsOf: [
-                ("flux_data_volume_limit_unit", "data"),
-                ("flux_data_volume_limit_size", "\(gbVal)_1024"),
+                ("flux_data_volume_limit_unit", settings.limitUnit == "time" ? "time" : "data"),
+                ("flux_data_volume_limit_size", sizeToken),
                 ("flux_data_volume_alert_percent", String(settings.alertPercent))
             ])
         }
@@ -4315,12 +4422,12 @@ public actor RouterClient {
         let data = try await sendGet(ip: ip, query: "isTest=false&cmd=sms_parameter_info", isWriteContext: true)
         let wire = try jsonDecoder.decode(SmsSettingWire.self, from: data)
         let validity: SmsValidityPeriod
-        switch wire.sms_para_validity_period?.intValue ?? 167 {
+        switch wire.sms_para_validity_period?.intValue ?? 143 {
         case 143: validity = .twelveHours
         case 167: validity = .oneDay
         case 173: validity = .oneWeek
         case 244, 255: validity = .largest
-        default: validity = .oneDay
+        default: validity = .twelveHours
         }
         return SmsCenterSettings(
             centerNumber: wire.sms_para_sca?.trimmed ?? "",
@@ -4349,6 +4456,7 @@ public actor RouterClient {
             allowUnverifiedWrites: allowUnverifiedWrites,
             preAuth: (authed.waVersion, authed.crVersion)
         )
+        try await pollSmsCommandStatus(ip: ip, smsCmd: 3, maxSeconds: 12)
     }
 
     // MARK: - APN, Manual Network Scan & Cell Lock
@@ -4361,44 +4469,132 @@ public actor RouterClient {
         let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
         var wa = authed.waVersion
         var cr = authed.crVersion
-        if authed.isMU3353 && redEncryptKeyByIP[ip] == nil {
-            _ = try await negotiateRedEncryptKeyIfNeeded(ip: ip, wa: &wa, cr: &cr, expectedGen: gen)
-        }
-        let cfgKeys = (0..<12).map { "APN_config\($0)" }.joined(separator: ",")
-        let query = "isTest=false&cmd=apn_mode,apn_Current_index,apn_num_preset,\(cfgKeys)&multi_data=1"
-        let data = try await sendGet(ip: ip, query: query, isWriteContext: true)
-        let dict = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        try await ensureRedKeyReady(ip: ip, isMU3353: authed.isMU3353, wa: &wa, cr: &cr, expectedGen: gen)
 
-        let isManual = ((dict["apn_mode"] as? String) ?? "").lowercased() == "manual"
-        let activeIdx = Int((dict["apn_Current_index"] as? String) ?? "0") ?? 0
-        let presetCount = Int((dict["apn_num_preset"] as? String) ?? "0") ?? 0
+        let v4Keys = (0..<20).map { "APN_config\($0)" }.joined(separator: ",")
+        let v6Keys = (0..<20).map { "ipv6_APN_config\($0)" }.joined(separator: ",")
 
-        var profiles: [ApnProfile] = []
-        for idx in 0..<12 {
-            let raw = ((dict["APN_config\(idx)"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !raw.isEmpty else { continue }
-            let parts = raw.split(separator: "$", omittingEmptySubsequences: false).map(String.init)
-            guard parts.count >= 2 else { continue }
-            let name = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
-            let apn = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty || !apn.isEmpty else { continue }
-            let pdp = parts.count > 10 && !parts[10].isEmpty ? parts[10] : "IPv4v6"
-            let auth = parts.count > 4 && !parts[4].isEmpty ? parts[4].lowercased() : "none"
-            let user = parts.count > 5 ? parts[5] : ""
-            let pwd = parts.count > 6 ? decryptRedSecretIfNeeded(parts[6], ip: ip) : ""
-            profiles.append(ApnProfile(
-                index: idx,
-                profileName: name.isEmpty ? "APN \(idx + 1)" : name,
-                apn: apn,
-                pdpType: pdp,
-                authMode: auth,
-                username: user,
-                password: pwd,
-                isDefault: idx == activeIdx,
-                isPreset: idx < presetCount
-            ))
+        func loadRawDicts() async throws -> ([String: Any], [String: Any]) {
+            async let metaTask = sendGet(
+                ip: ip,
+                query: "isTest=false&cmd=apn_mode,apn_Current_index,apn_num_preset,\(v4Keys)&multi_data=1",
+                isWriteContext: true
+            )
+            async let v6Task = optionalGetPropagatingCancel(
+                ip: ip,
+                query: "isTest=false&cmd=\(v6Keys)&multi_data=1"
+            )
+            let metaData = try await metaTask
+            let v6Data = try await v6Task
+            let d4 = (try? JSONSerialization.jsonObject(with: metaData) as? [String: Any]) ?? [:]
+            let d6 = v6Data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            return (d4, d6)
         }
-        return ApnSettingsSnapshot(isManualMode: isManual, activeIndex: activeIdx, profiles: profiles)
+
+        func intVal(_ dict: [String: Any], _ key: String, fallback: Int) -> Int {
+            if let n = dict[key] as? NSNumber { return n.intValue }
+            if let s = dict[key] as? String, let i = Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) { return i }
+            return fallback
+        }
+
+        func splitApnRecord(_ plain: String) -> [String] {
+            if plain.contains("($)") {
+                return plain.components(separatedBy: "($)")
+            }
+            return plain.split(separator: "$", omittingEmptySubsequences: false).map(String.init)
+        }
+
+        func parseDicts(_ d4: [String: Any], _ d6: [String: Any]) -> (snapshot: ApnSettingsSnapshot, hadDecryptFail: Bool) {
+            let isManual = ((d4["apn_mode"] as? String) ?? "").lowercased() == "manual"
+            let activeIdx = intVal(d4, "apn_Current_index", fallback: 0)
+            let presetCount = intVal(d4, "apn_num_preset", fallback: 0)
+
+            var hadFail = false
+            var profiles: [ApnProfile] = []
+
+            for idx in 0..<20 {
+                let raw4 = ((d4["APN_config\(idx)"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let raw6 = ((d6["ipv6_APN_config\(idx)"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !raw4.isEmpty || !raw6.isEmpty else { continue }
+
+                var cols4: [String] = []
+                if !raw4.isEmpty {
+                    switch decryptRedSecretStrict(raw4, ip: ip, isMU3353: authed.isMU3353) {
+                    case .empty: break
+                    case .plainOrDecrypted(let plain): cols4 = splitApnRecord(plain)
+                    case .failed: hadFail = true; continue
+                    }
+                }
+
+                var cols6: [String] = []
+                if !raw6.isEmpty {
+                    switch decryptRedSecretStrict(raw6, ip: ip, isMU3353: authed.isMU3353) {
+                    case .empty: break
+                    case .plainOrDecrypted(let plain): cols6 = splitApnRecord(plain)
+                    case .failed: hadFail = true; continue
+                    }
+                }
+
+                func col(_ arr: [String], _ i: Int) -> String {
+                    i < arr.count ? arr[i].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                }
+
+                let name = !col(cols4, 0).isEmpty ? col(cols4, 0) : col(cols6, 0)
+                let apn4 = col(cols4, 1)
+                let apn6 = col(cols6, 1)
+                guard !name.isEmpty || !apn4.isEmpty || !apn6.isEmpty else { continue }
+
+                let pdpRaw = !col(cols4, 7).isEmpty ? col(cols4, 7) : col(cols6, 7)
+                let pdp: String = {
+                    switch pdpRaw.lowercased() {
+                    case "ip", "ipv4": return "IP"
+                    case "ipv6": return "IPv6"
+                    case "ipv4v6": return "IPv4v6"
+                    default:
+                        if !apn4.isEmpty && !apn6.isEmpty { return "IPv4v6" }
+                        return apn4.isEmpty ? "IPv6" : "IP"
+                    }
+                }()
+
+                let auth4 = col(cols4, 4).isEmpty ? "none" : col(cols4, 4).lowercased()
+                let auth6 = col(cols6, 4).isEmpty ? auth4 : col(cols6, 4).lowercased()
+
+                profiles.append(ApnProfile(
+                    index: idx,
+                    profileName: name.isEmpty ? "APN \(idx + 1)" : name,
+                    apn: !apn4.isEmpty ? apn4 : apn6,
+                    pdpType: pdp,
+                    authMode: auth4,
+                    username: col(cols4, 5),
+                    password: col(cols4, 6),
+                    dnsMode: col(cols4, 10).isEmpty ? "auto" : col(cols4, 10),
+                    preferDnsManual: col(cols4, 11),
+                    standbyDnsManual: col(cols4, 12),
+                    ipv6Apn: apn6,
+                    ipv6AuthMode: auth6,
+                    ipv6Username: col(cols6, 5),
+                    ipv6Password: col(cols6, 6),
+                    ipv6DnsMode: col(cols6, 10).isEmpty ? "auto" : col(cols6, 10),
+                    ipv6PreferDnsManual: col(cols6, 11),
+                    ipv6StandbyDnsManual: col(cols6, 12),
+                    isDefault: idx == activeIdx,
+                    isPreset: idx < presetCount || idx == 0
+                ))
+            }
+            return (ApnSettingsSnapshot(isManualMode: isManual, activeIndex: activeIdx, profiles: profiles), hadFail)
+        }
+
+        var (d4, d6) = try await loadRawDicts()
+        var parsed = parseDicts(d4, d6)
+        if authed.isMU3353 && parsed.hadDecryptFail {
+            try await ensureRedKeyReady(ip: ip, isMU3353: true, wa: &wa, cr: &cr, expectedGen: gen, forceRefresh: true)
+            (d4, d6) = try await loadRawDicts()
+            parsed = parseDicts(d4, d6)
+            if parsed.hadDecryptFail {
+                throw RouterClientError.writeRejected("APN 加密记录解密失败，请重新登录后重试")
+            }
+        }
+        return parsed.snapshot
     }
 
     public func setDefaultApn(
@@ -4439,15 +4635,15 @@ public actor RouterClient {
         guard !cleanName.isEmpty, !cleanApn.isEmpty else {
             throw RouterClientError.writeRejected("配置文件名和 APN 名称不能为空")
         }
+        guard (0..<20).contains(profile.index) else {
+            throw RouterClientError.writeRejected("APN 槽位索引超出有效范围 (0–19)")
+        }
         let gen = sessionGeneration
         let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
         var wa = authed.waVersion
         var cr = authed.crVersion
 
         let run: () async throws -> Void = {
-            let wirePwd = profile.password.isEmpty ? "" : try await self.encryptRedSecretIfNeeded(
-                profile.password, ip: ip, isMU3353: authed.isMU3353, wa: &wa, cr: &cr, expectedGen: gen
-            )
             var pairs: [(String, String)] = [
                 ("isTest", "false"),
                 ("goformId", "APN_PROC_EX"),
@@ -4459,24 +4655,37 @@ public actor RouterClient {
                 ("apn_pdp_type", profile.pdpType),
                 ("apn_pdp_select", "auto"),
                 ("apn_pdp_addr", ""),
-                ("index", String(profile.index)),
-                ("apn_wan_apn", cleanApn),
-                ("apn_ppp_auth_mode", profile.authMode),
-                ("apn_ppp_username", profile.username),
-                ("apn_ppp_passwd", wirePwd),
-                ("dns_mode", "auto"),
-                ("prefer_dns_manual", ""),
-                ("standby_dns_manual", "")
+                ("index", String(profile.index))
             ]
-            if profile.pdpType == "IPv4v6" || profile.pdpType == "IPv6" {
+            if profile.pdpType == "IP" || profile.pdpType == "IPv4v6" {
+                let wirePwd = try await self.encryptRedSecretIfNeeded(
+                    profile.password, ip: ip, isMU3353: authed.isMU3353, wa: &wa, cr: &cr, expectedGen: gen
+                )
                 pairs.append(contentsOf: [
-                    ("apn_ipv6_wan_apn", cleanApn),
-                    ("apn_ipv6_ppp_auth_mode", profile.authMode),
-                    ("apn_ipv6_ppp_username", profile.username),
-                    ("apn_ipv6_ppp_passwd", wirePwd),
-                    ("ipv6_dns_mode", "auto"),
-                    ("ipv6_prefer_dns_manual", ""),
-                    ("ipv6_standby_dns_manual", "")
+                    ("apn_wan_apn", cleanApn),
+                    ("apn_ppp_auth_mode", profile.authMode),
+                    ("apn_ppp_username", profile.username),
+                    ("apn_ppp_passwd", wirePwd),
+                    ("dns_mode", profile.dnsMode),
+                    ("prefer_dns_manual", profile.preferDnsManual),
+                    ("standby_dns_manual", profile.standbyDnsManual)
+                ])
+            }
+            if profile.pdpType == "IPv4v6" || profile.pdpType == "IPv6" {
+                let v6Apn = profile.ipv6Apn.isEmpty ? cleanApn : profile.ipv6Apn
+                let v6User = profile.ipv6Username.isEmpty ? profile.username : profile.ipv6Username
+                let v6RawPwd = profile.ipv6Password.isEmpty ? profile.password : profile.ipv6Password
+                let wirePwd6 = try await self.encryptRedSecretIfNeeded(
+                    v6RawPwd, ip: ip, isMU3353: authed.isMU3353, wa: &wa, cr: &cr, expectedGen: gen
+                )
+                pairs.append(contentsOf: [
+                    ("apn_ipv6_wan_apn", v6Apn),
+                    ("apn_ipv6_ppp_auth_mode", profile.ipv6AuthMode),
+                    ("apn_ipv6_ppp_username", v6User),
+                    ("apn_ipv6_ppp_passwd", wirePwd6),
+                    ("ipv6_dns_mode", profile.ipv6DnsMode),
+                    ("ipv6_prefer_dns_manual", profile.ipv6PreferDnsManual),
+                    ("ipv6_standby_dns_manual", profile.ipv6StandbyDnsManual)
                 ])
             }
             try await self.executeSignedWrite(
@@ -4498,6 +4707,9 @@ public actor RouterClient {
         index: Int,
         allowUnverifiedWrites: Bool = false
     ) async throws {
+        guard index > 0 else {
+            throw RouterClientError.writeRejected("默认预置 APN (槽位 0) 不可删除")
+        }
         let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
         try await executeSignedWrite(
             ip: ip,
@@ -4516,6 +4728,7 @@ public actor RouterClient {
     private struct NetworkScanWire: Decodable {
         var m_netselect_status: FlexibleScalar?
         var network_m_netselect_contents: FlexibleScalar?
+        var m_netselect_result: FlexibleScalar?
     }
 
     public func scanAvailableNetworks(
@@ -4525,29 +4738,13 @@ public actor RouterClient {
     ) async throws -> [ScannedNetworkItem] {
         let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
 
-        func isPppDisconnected(_ raw: String) -> Bool {
-            let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return lower.isEmpty || lower == "ppp_disconnected" || lower == "ipv4_ipv6_disconnected" || lower == "ipv6_disconnected"
-        }
-
-        if let statusData = try await optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=ppp_status&multi_data=1"),
-           let statusDict = try? JSONSerialization.jsonObject(with: statusData) as? [String: Any],
-           let ppp = statusDict["ppp_status"] as? String,
-           !isPppDisconnected(ppp) {
-            if disconnectMobileDataFirst {
-                try await setMobileDataConnected(ip: ip, connected: false, allowUnverifiedWrites: allowUnverifiedWrites)
-                let waitEnd = Date().addingTimeInterval(8)
-                while Date() < waitEnd {
-                    try await Task.sleep(nanoseconds: 800_000_000)
-                    if let d = try await optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=ppp_status&multi_data=1"),
-                       let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                       let p = j["ppp_status"] as? String,
-                       isPppDisconnected(p) {
-                        break
-                    }
-                }
-            } else {
-                throw RouterClientError.writeRejected("手动搜网前需先断开移动数据连接（随身 Wi-Fi 局域网不会断开）。")
+        if disconnectMobileDataFirst {
+            try await setMobileDataConnected(ip: ip, connected: false, allowUnverifiedWrites: allowUnverifiedWrites)
+            if let d = try await optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=ppp_status&multi_data=1"),
+               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               let p = (j["ppp_status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !(p == "ppp_disconnected" || p == "ipv4_disconnected" || p == "ipv6_disconnected" || p == "ipv4_ipv6_disconnected") {
+                throw RouterClientError.writeRejected("移动数据尚未完全断开（当前状态：\(p)），请稍后再试。")
             }
         }
 
@@ -4555,31 +4752,45 @@ public actor RouterClient {
             ip: ip,
             pairs: [
                 ("isTest", "false"),
-                ("notCallback", "true"),
-                ("goformId", "SCAN_FOR_NETWORK")
+                ("goformId", "SCAN_NETWORK")
             ],
             allowUnverifiedWrites: allowUnverifiedWrites,
             preAuth: (authed.waVersion, authed.crVersion)
         )
-        let deadline = Date().addingTimeInterval(35)
+        let deadline = Date().addingTimeInterval(45)
+        var scanCompleted = false
         while Date() < deadline {
-            try await Task.sleep(nanoseconds: 1_500_000_000)
-            guard let data = try? await sendGet(ip: ip, query: "isTest=false&cmd=m_netselect_status,network_m_netselect_contents&multi_data=1", isWriteContext: true),
+            try await Task.sleep(nanoseconds: 1_200_000_000)
+            guard let data = try? await sendGet(ip: ip, query: "isTest=false&cmd=m_netselect_status", isWriteContext: true),
                   let wire = try? jsonDecoder.decode(NetworkScanWire.self, from: data) else { continue }
             let status = wire.m_netselect_status?.trimmed ?? ""
-            if status == "manual_selecting" || status == "searching" { continue }
-            let contents = wire.network_m_netselect_contents?.trimmed ?? ""
-            guard !contents.isEmpty else { return [] }
-            let entries = contents.split(separator: ";").map(String.init)
-            var result: [ScannedNetworkItem] = []
-            for entry in entries {
-                let cols = entry.split(separator: ",", omittingEmptySubsequences: false).map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-                guard cols.count >= 4, let rat = Int(cols[3]) else { continue }
-                result.append(ScannedNetworkItem(status: cols[0], operatorName: cols[1], plmn: cols[2], rat: rat))
+            if status.isEmpty || status == "manual_selecting" || status == "searching" {
+                continue
             }
-            return result
+            scanCompleted = true
+            break
         }
-        throw RouterClientError.operationTimedOut
+        guard scanCompleted else {
+            throw RouterClientError.operationTimedOut
+        }
+
+        let contentData = try await sendGet(ip: ip, query: "isTest=false&cmd=network_m_netselect_contents", isWriteContext: true)
+        let contentWire = try? jsonDecoder.decode(NetworkScanWire.self, from: contentData)
+        let contents = contentWire?.network_m_netselect_contents?.trimmed ?? ""
+        guard !contents.isEmpty else { return [] }
+        let entries = contents.split(separator: ";").map(String.init)
+        var result: [ScannedNetworkItem] = []
+        for entry in entries {
+            let cols = entry.split(separator: ",", omittingEmptySubsequences: false).map {
+                String($0).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard cols.count >= 4, let rat = Int(cols[3]) else { continue }
+            let opName = cols[1].trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            let plmn = cols[2].filter(\.isNumber)
+            guard !plmn.isEmpty else { continue }
+            result.append(ScannedNetworkItem(status: cols[0], operatorName: opName, plmn: plmn, rat: rat))
+        }
+        return result
     }
 
     public func registerManualNetwork(
@@ -4588,6 +4799,9 @@ public actor RouterClient {
         rat: Int,
         allowUnverifiedWrites: Bool = false
     ) async throws {
+        guard [0, 2, 7, 12].contains(rat) else {
+            throw RouterClientError.writeRejected("不支持的网络制式 RAT=\(rat)")
+        }
         let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
         try await executeSignedWrite(
             ip: ip,
@@ -4595,12 +4809,24 @@ public actor RouterClient {
                 ("isTest", "false"),
                 ("notCallback", "true"),
                 ("goformId", "SET_NETWORK"),
-                ("NetworkNumber", plmn),
+                ("NetworkNumber", plmn.filter(\.isNumber)),
                 ("Rat", String(rat))
             ],
             allowUnverifiedWrites: allowUnverifiedWrites,
             preAuth: (authed.waVersion, authed.crVersion)
         )
+        let deadline = Date().addingTimeInterval(60)
+        while Date() < deadline {
+            try await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let data = try? await sendGet(ip: ip, query: "isTest=false&cmd=m_netselect_result", isWriteContext: true),
+                  let wire = try? jsonDecoder.decode(NetworkScanWire.self, from: data) else { continue }
+            let res = wire.m_netselect_result?.trimmed.lowercased() ?? ""
+            if res == "manual_success" { return }
+            if res == "manual_fail" {
+                throw RouterClientError.writeRejected("注册至所选运营商网络失败")
+            }
+        }
+        throw RouterClientError.operationTimedOut
     }
 
     private struct CellLockWire: Decodable {
@@ -4702,13 +4928,17 @@ public actor RouterClient {
             isWriteContext: true
         )
         let wire = try jsonDecoder.decode(LanDhcpWire.self, from: data)
+        guard let lanIp = wire.lan_ipaddr?.trimmed, GatewayIPValidator.isValidRFC1918(lanIp),
+              let mask = wire.lan_netmask?.trimmed, !mask.isEmpty else {
+            throw RouterClientError.writeRejected("未能完整读取路由器 LAN/DHCP 配置，已禁止写入以防修改管理网段")
+        }
         return LanDhcpSettings(
-            ipAddress: wire.lan_ipaddr?.trimmed ?? ip,
-            subnetMask: wire.lan_netmask?.trimmed ?? "255.255.255.0",
+            ipAddress: lanIp,
+            subnetMask: mask,
             macAddress: wire.mac_address?.trimmed ?? "",
             dhcpEnabled: wire.dhcpEnabled?.trimmed != "0" && wire.dhcpEnabled?.trimmed.uppercased() != "DISABLE",
-            dhcpStart: wire.dhcpStart?.trimmed ?? "192.168.0.100",
-            dhcpEnd: wire.dhcpEnd?.trimmed ?? "192.168.0.200",
+            dhcpStart: wire.dhcpStart?.trimmed ?? "",
+            dhcpEnd: wire.dhcpEnd?.trimmed ?? "",
             dhcpLeaseHours: wire.dhcpLease_hour?.intValue ?? 24,
             mtu: wire.mtu?.intValue ?? 1500,
             mss: wire.tcp_mss?.intValue ?? 1460
@@ -4718,17 +4948,51 @@ public actor RouterClient {
     public func saveLanDhcpSettings(
         ip: String,
         settings: LanDhcpSettings,
+        previousSubnetIp: String? = nil,
         allowUnverifiedWrites: Bool = false
     ) async throws {
         guard GatewayIPValidator.isValidRFC1918(settings.ipAddress) else {
             throw RouterClientError.writeRejected("LAN IP 必须是有效的私有局域网 IPv4 地址")
         }
+        let maskParts = settings.subnetMask.split(separator: ".").compactMap { UInt32($0) }
+        guard maskParts.count == 4, maskParts.allSatisfy({ $0 <= 255 }) else {
+            throw RouterClientError.writeRejected("子网掩码格式无效")
+        }
+        let maskBits: UInt32 = (maskParts[0] << 24) | (maskParts[1] << 16) | (maskParts[2] << 8) | maskParts[3]
+        let invMask = ~maskBits
+        guard maskBits != 0, maskBits != 0xFFFF_FFFF, (invMask & (invMask &+ 1)) == 0 else {
+            throw RouterClientError.writeRejected("子网掩码必须是连续的有效掩码（例如 255.255.255.0）")
+        }
+        func ipv4ToUInt32(_ s: String) -> UInt32? {
+            let p = s.split(separator: ".").compactMap { UInt32($0) }
+            guard p.count == 4, p.allSatisfy({ $0 <= 255 }) else { return nil }
+            return (p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]
+        }
+        guard let gwNum = ipv4ToUInt32(settings.ipAddress) else {
+            throw RouterClientError.writeRejected("LAN IP 格式无效")
+        }
         if settings.dhcpEnabled {
             guard GatewayIPValidator.isValidRFC1918(settings.dhcpStart),
-                  GatewayIPValidator.isValidRFC1918(settings.dhcpEnd) else {
+                  GatewayIPValidator.isValidRFC1918(settings.dhcpEnd),
+                  let startNum = ipv4ToUInt32(settings.dhcpStart),
+                  let endNum = ipv4ToUInt32(settings.dhcpEnd) else {
                 throw RouterClientError.writeRejected("DHCP 起止 IP 地址无效")
             }
+            guard (startNum & maskBits) == (gwNum & maskBits),
+                  (endNum & maskBits) == (gwNum & maskBits) else {
+                throw RouterClientError.writeRejected("DHCP 地址池必须与 LAN 网关处于同一子网")
+            }
+            guard startNum <= endNum else {
+                throw RouterClientError.writeRejected("DHCP 起始 IP 不能大于结束 IP")
+            }
+            guard !(startNum...endNum).contains(gwNum) else {
+                throw RouterClientError.writeRejected("DHCP 地址池不能包含路由器 LAN 网关本身")
+            }
         }
+        let subnetChanged: Bool = {
+            guard let prev = previousSubnetIp, let prevNum = ipv4ToUInt32(prev) else { return false }
+            return (prevNum & maskBits) != (gwNum & maskBits)
+        }()
         let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
         var pairs: [(String, String)] = [
             ("isTest", "false"),
@@ -4737,7 +5001,7 @@ public actor RouterClient {
             ("lanNetmask", settings.subnetMask),
             ("lanDhcpType", settings.dhcpEnabled ? "SERVER" : "DISABLE"),
             ("dhcp_reboot_flag", "1"),
-            ("mac_ip_reset", "0")
+            ("mac_ip_reset", subnetChanged ? "1" : "0")
         ]
         if settings.dhcpEnabled {
             pairs.append(contentsOf: [
@@ -4760,8 +5024,8 @@ public actor RouterClient {
         mss: Int,
         allowUnverifiedWrites: Bool = false
     ) async throws {
-        guard (576...1500).contains(mtu), (536...1460).contains(mss) else {
-            throw RouterClientError.writeRejected("MTU 范围为 576–1500，MSS 范围为 536–1460")
+        guard (1300...1500).contains(mtu), (1260...1460).contains(mss), mtu - mss >= 40 else {
+            throw RouterClientError.writeRejected("MTU 范围为 1300–1500，MSS 范围为 1260–1460，且 MTU − MSS 须 ≥ 40")
         }
         let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
         try await executeSignedWrite(
@@ -4786,8 +5050,8 @@ public actor RouterClient {
         guard !oldPassword.isEmpty else {
             throw RouterClientError.writeRejected("请输入当前管理密码")
         }
-        guard (1...32).contains(newPassword.count) else {
-            throw RouterClientError.writeRejected("新密码长度应在 1–32 位之间")
+        guard (5...32).contains(newPassword.count) else {
+            throw RouterClientError.writeRejected("新密码长度应在 5–32 位之间")
         }
         let gen = sessionGeneration
         let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
@@ -4872,6 +5136,23 @@ public actor RouterClient {
             allowUnverifiedWrites: allowUnverifiedWrites,
             preAuth: (authed.waVersion, authed.crVersion)
         )
+        if settings.enabled {
+            let deadline = Date().addingTimeInterval(10)
+            while Date() < deadline {
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                if let d = try await optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=check_watchdog_urlip_valid&multi_data=1"),
+                   let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                   let valid = (j["check_watchdog_urlip_valid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   !valid.isEmpty {
+                    if valid == "invalid" {
+                        throw RouterClientError.writeRejected("看门狗检测地址校验失败，请检查域名或 IP 是否可达")
+                    }
+                    if valid == "valid" {
+                        break
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Firewall (DMZ, UPnP, System Security, Port Filter/Forward/Map, URL Filter)
@@ -4950,14 +5231,26 @@ public actor RouterClient {
 
     public func fetchPortFilter(ip: String, allowUnverifiedWrites: Bool = false) async throws -> PortFilterSnapshot {
         _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
-        let ruleKeys = (0..<10).map { "IPPortFilterRules_\($0)" }.joined(separator: ",")
-        let data = try await sendGet(ip: ip, query: "isTest=false&cmd=IPPortFilterEnable,DefaultFirewallPolicy,\(ruleKeys)&multi_data=1", isWriteContext: true)
+        let v4Keys = (0..<10).map { "IPPortFilterRules_\($0)" }.joined(separator: ",")
+        let v6Keys = (0..<10).map { "IPPortFilterRulesv6_\($0)" }.joined(separator: ",")
+        async let v4Task = sendGet(ip: ip, query: "isTest=false&cmd=IPPortFilterEnable,DefaultFirewallPolicy,\(v4Keys)&multi_data=1", isWriteContext: true)
+        async let v6Task = optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=\(v6Keys)&multi_data=1")
+        let data = try await v4Task
+        let v6Data = try await v6Task
         let dict = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        let v6Dict = v6Data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
         var rules: [PortFilterRule] = []
         for idx in 0..<10 {
             let raw = ((dict["IPPortFilterRules_\(idx)"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !raw.isEmpty else { continue }
-            rules.append(PortFilterRule(index: idx, raw: raw, summary: raw.replacingOccurrences(of: ",", with: " · ")))
+            if !raw.isEmpty {
+                rules.append(PortFilterRule(index: idx, isIpv6: false, raw: raw, summary: "IPv4 · " + raw.replacingOccurrences(of: ",", with: " · ")))
+            }
+        }
+        for idx in 0..<10 {
+            let raw6 = ((v6Dict["IPPortFilterRulesv6_\(idx)"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !raw6.isEmpty {
+                rules.append(PortFilterRule(index: idx, isIpv6: true, raw: raw6, summary: "IPv6 · " + raw6.replacingOccurrences(of: ",", with: " · ")))
+            }
         }
         return PortFilterSnapshot(
             enabled: ((dict["IPPortFilterEnable"] as? String) ?? "") == "1",
@@ -4993,23 +5286,30 @@ public actor RouterClient {
         protocolType: String,
         action: String,
         comment: String,
+        ipVersion: String = "ipv4",
         allowUnverifiedWrites: Bool = false
     ) async throws {
+        let proto = protocolType == "TCP&UDP" ? "None" : protocolType
+        let isPortless = proto == "None" || proto == "ICMP"
+        let sFrom = isPortless ? "0" : (sourcePortStart.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "1" : sourcePortStart.trimmingCharacters(in: .whitespacesAndNewlines))
+        let sTo = isPortless ? "0" : (sourcePortEnd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "65535" : sourcePortEnd.trimmingCharacters(in: .whitespacesAndNewlines))
+        let dFrom = isPortless ? "0" : (destPortStart.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "1" : destPortStart.trimmingCharacters(in: .whitespacesAndNewlines))
+        let dTo = isPortless ? "0" : (destPortEnd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "65535" : destPortEnd.trimmingCharacters(in: .whitespacesAndNewlines))
         let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
         try await executeSignedWrite(
             ip: ip,
             pairs: [
                 ("isTest", "false"),
                 ("goformId", "ADD_IP_PORT_FILETER_V4V6"),
-                ("ip_version", "ipv4"),
+                ("ip_version", ipVersion),
                 ("mac_address", mac.trimmingCharacters(in: .whitespacesAndNewlines)),
                 ("sip_address", sourceIp.trimmingCharacters(in: .whitespacesAndNewlines)),
                 ("dip_address", destIp.trimmingCharacters(in: .whitespacesAndNewlines)),
-                ("sFromPort", sourcePortStart.trimmingCharacters(in: .whitespacesAndNewlines)),
-                ("sToPort", sourcePortEnd.trimmingCharacters(in: .whitespacesAndNewlines)),
-                ("dFromPort", destPortStart.trimmingCharacters(in: .whitespacesAndNewlines)),
-                ("dToPort", destPortEnd.trimmingCharacters(in: .whitespacesAndNewlines)),
-                ("protocol", protocolType),
+                ("sFromPort", sFrom),
+                ("sToPort", sTo),
+                ("dFromPort", dFrom),
+                ("dToPort", dTo),
+                ("protocol", proto),
                 ("action", action),
                 ("comment", comment.trimmingCharacters(in: .whitespacesAndNewlines))
             ],
@@ -5018,15 +5318,15 @@ public actor RouterClient {
         )
     }
 
-    public func deletePortFilterRule(ip: String, index: Int, allowUnverifiedWrites: Bool = false) async throws {
+    public func deletePortFilterRule(ip: String, index: Int, isIpv6: Bool = false, allowUnverifiedWrites: Bool = false) async throws {
         let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
         try await executeSignedWrite(
             ip: ip,
             pairs: [
                 ("isTest", "false"),
                 ("goformId", "DEL_IP_PORT_FILETER_V4V6"),
-                ("delete_id", "\(index);"),
-                ("delete_id_v6", "")
+                ("delete_id", isIpv6 ? "" : "\(index);"),
+                ("delete_id_v6", isIpv6 ? "\(index);" : "")
             ],
             allowUnverifiedWrites: allowUnverifiedWrites,
             preAuth: (authed.waVersion, authed.crVersion)
@@ -5053,6 +5353,20 @@ public actor RouterClient {
             ))
         }
         return PortForwardSnapshot(enabled: ((dict["PortForwardEnable"] as? String) ?? "") == "1", rules: rules)
+    }
+
+    public func setPortForwardEnabled(ip: String, enabled: Bool, allowUnverifiedWrites: Bool = false) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "VIRTUAL_SERVER"),
+                ("PortForwardEnable", enabled ? "1" : "0")
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
     }
 
     public func addPortForwardRule(
@@ -5104,10 +5418,11 @@ public actor RouterClient {
             let raw = ((dict["PortMapRules_\(idx)"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !raw.isEmpty else { continue }
             let p = raw.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+            // B09 xt(): PortMapRules_N = [destIp, sourcePort, destPort, protocol, comment]
             rules.append(PortMapRule(
                 index: idx,
-                sourcePort: p.count > 0 ? p[0] : "",
-                destIp: p.count > 1 ? p[1] : "",
+                sourcePort: p.count > 1 ? p[1] : "",
+                destIp: p.count > 0 ? p[0] : "",
                 destPort: p.count > 2 ? p[2] : "",
                 protocolType: p.count > 3 ? p[3] : "TCP&UDP",
                 comment: p.count > 4 ? p[4] : ""
@@ -5133,6 +5448,7 @@ public actor RouterClient {
         destPort: String,
         protocolType: String,
         comment: String,
+        portMapEnabled: Bool = true,
         allowUnverifiedWrites: Bool = false
     ) async throws {
         guard GatewayIPValidator.isValidRFC1918(destIp.trimmingCharacters(in: .whitespacesAndNewlines)) else {
@@ -5144,7 +5460,7 @@ public actor RouterClient {
             pairs: [
                 ("isTest", "false"),
                 ("goformId", "ADD_PORT_MAP"),
-                ("portMapEnabled", "1"),
+                ("portMapEnabled", portMapEnabled ? "1" : "0"),
                 ("fromPort", sourcePort.trimmingCharacters(in: .whitespacesAndNewlines)),
                 ("ip_address", destIp.trimmingCharacters(in: .whitespacesAndNewlines)),
                 ("toPort", destPort.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -5215,6 +5531,7 @@ public actor RouterClient {
         var vpn_l2tp_passwd: FlexibleScalar?
         var ipsec_enable: FlexibleScalar?
         var ipsec_password: FlexibleScalar?
+        var vpn_ipsec_password: FlexibleScalar?
         var vpn_conn_status: FlexibleScalar?
     }
 
@@ -5223,37 +5540,66 @@ public actor RouterClient {
         let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
         var wa = authed.waVersion
         var cr = authed.crVersion
-        if authed.isMU3353 && redEncryptKeyByIP[ip] == nil {
-            _ = try await negotiateRedEncryptKeyIfNeeded(ip: ip, wa: &wa, cr: &cr, expectedGen: gen)
+        try await ensureRedKeyReady(ip: ip, isMU3353: authed.isMU3353, wa: &wa, cr: &cr, expectedGen: gen)
+
+        func loadWire() async throws -> VpnClientWire {
+            let data = try await sendGet(
+                ip: ip,
+                query: "isTest=false&cmd=vpn_type,vpn_auto_start,vpn_server_ip,vpn_account,vpn_passwd,vpn_l2tp_passwd,ipsec_enable,ipsec_password,vpn_ipsec_password,vpn_conn_status&multi_data=1",
+                isWriteContext: true
+            )
+            return try jsonDecoder.decode(VpnClientWire.self, from: data)
         }
-        let data = try await sendGet(
-            ip: ip,
-            query: "isTest=false&cmd=vpn_type,vpn_auto_start,vpn_server_ip,vpn_account,vpn_passwd,vpn_l2tp_passwd,ipsec_enable,ipsec_password,vpn_conn_status&multi_data=1",
-            isWriteContext: true
-        )
-        let wire = try jsonDecoder.decode(VpnClientWire.self, from: data)
-        let type = VpnProtocolType(rawValue: (wire.vpn_type?.trimmed ?? "L2TP").uppercased()) ?? .l2tp
-        return VpnClientSettings(
-            vpnType: type,
-            autoStart: wire.vpn_auto_start?.trimmed == "1",
-            serverIp: wire.vpn_server_ip?.trimmed ?? "",
-            account: wire.vpn_account?.trimmed ?? "",
-            password: decryptRedSecretIfNeeded(wire.vpn_passwd?.trimmed ?? "", ip: ip),
-            l2tpSecret: wire.vpn_l2tp_passwd?.trimmed ?? "",
-            ipsecEnabled: wire.ipsec_enable?.trimmed == "1",
-            ipsecPassword: wire.ipsec_password?.trimmed ?? "",
-            connectionStatus: wire.vpn_conn_status?.trimmed ?? ""
-        )
+
+        func decode(_ wire: VpnClientWire) -> (VpnClientSettings, Bool) {
+            var failed = false
+            func dec(_ raw: String?) -> String {
+                switch decryptRedSecretStrict(raw ?? "", ip: ip, isMU3353: authed.isMU3353) {
+                case .empty: return ""
+                case .plainOrDecrypted(let v): return v
+                case .failed: failed = true; return ""
+                }
+            }
+            let type = VpnProtocolType(rawValue: (wire.vpn_type?.trimmed ?? "L2TP").uppercased()) ?? .l2tp
+            let settings = VpnClientSettings(
+                vpnType: type,
+                autoStart: wire.vpn_auto_start?.trimmed == "1",
+                serverIp: wire.vpn_server_ip?.trimmed ?? "",
+                account: wire.vpn_account?.trimmed ?? "",
+                password: dec(wire.vpn_passwd?.trimmed),
+                l2tpSecret: dec(wire.vpn_l2tp_passwd?.trimmed),
+                ipsecEnabled: wire.ipsec_enable?.trimmed == "1",
+                ipsecPassword: dec(wire.ipsec_password?.trimmed),
+                vpnIpsecPassword: dec(wire.vpn_ipsec_password?.trimmed),
+                connectionStatus: wire.vpn_conn_status?.trimmed ?? ""
+            )
+            return (settings, failed)
+        }
+
+        var wire = try await loadWire()
+        var (settings, hadFail) = decode(wire)
+        if authed.isMU3353 && hadFail {
+            try await ensureRedKeyReady(ip: ip, isMU3353: true, wa: &wa, cr: &cr, expectedGen: gen, forceRefresh: true)
+            wire = try await loadWire()
+            (settings, hadFail) = decode(wire)
+            if hadFail {
+                throw RouterClientError.writeRejected("VPN 敏感字段解密失败，请重新登录后重试")
+            }
+        }
+        return settings
     }
 
     public func saveVpnClientSettings(ip: String, settings: VpnClientSettings, allowUnverifiedWrites: Bool = false) async throws {
+        guard settings.isSupportedForSave else {
+            throw RouterClientError.writeRejected("当前版本仅支持保存 PPTP / L2TP 配置；GRE / IPsec 请在原厂网页后台配置以防覆盖参数")
+        }
         let gen = sessionGeneration
         let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
         var wa = authed.waVersion
         var cr = authed.crVersion
 
         let run: () async throws -> Void = {
-            let wirePwd = settings.password.isEmpty ? "" : try await self.encryptRedSecretIfNeeded(
+            let wirePwd = try await self.encryptRedSecretIfNeeded(
                 settings.password, ip: ip, isMU3353: authed.isMU3353, wa: &wa, cr: &cr, expectedGen: gen
             )
             var pairs: [(String, String)] = [
@@ -5266,6 +5612,7 @@ public actor RouterClient {
                 ("vpn_passwd", wirePwd)
             ]
             if settings.vpnType == .l2tp {
+                // B09 to() asymmetric contract: L2TP secret & IPsec PSK are sent plaintext on write
                 pairs.append(contentsOf: [
                     ("vpn_l2tp_passwd", settings.l2tpSecret),
                     ("ipsec_enable", settings.ipsecEnabled ? "1" : "0"),
@@ -5297,44 +5644,66 @@ public actor RouterClient {
         let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
         var wa = authed.waVersion
         var cr = authed.crVersion
-        if authed.isMU3353 && redEncryptKeyByIP[ip] == nil {
-            _ = try await negotiateRedEncryptKeyIfNeeded(ip: ip, wa: &wa, cr: &cr, expectedGen: gen)
-        }
-        async let paramsTask = sendGet(
-            ip: ip,
-            query: "isTest=false&cmd=DDNS_Enable,DDNS_Mode,DDNSProvider,DDNSAccount,DDNSPassword,DDNS,DDNS_Hash_Value&multi_data=1",
-            isWriteContext: true
-        )
-        async let statusTask = optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=getddns_status")
-        let data = try await paramsTask
-        let stData = try await statusTask
-        let wire = try jsonDecoder.decode(DdnsWire.self, from: data)
-        let stWire = stData.flatMap { try? jsonDecoder.decode(DdnsWire.self, from: $0) }
+        try await ensureRedKeyReady(ip: ip, isMU3353: authed.isMU3353, wa: &wa, cr: &cr, expectedGen: gen)
 
-        let statusText: String
-        switch stWire?.getddns_status?.trimmed ?? "" {
-        case "0": statusText = "注册成功"
-        case "1": statusText = "账号或密码错误"
-        case "2": statusText = "网络异常"
-        case "3": statusText = "正在注册…"
-        case "4": statusText = "未注册"
-        case "5": statusText = "注册失败"
-        default: statusText = ""
+        func loadWire() async throws -> (DdnsWire, DdnsWire?) {
+            async let paramsTask = sendGet(
+                ip: ip,
+                query: "isTest=false&cmd=DDNS_Enable,DDNS_Mode,DDNSProvider,DDNSAccount,DDNSPassword,DDNS,DDNS_Hash_Value&multi_data=1",
+                isWriteContext: true
+            )
+            async let statusTask = optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=getddns_status")
+            let data = try await paramsTask
+            let stData = try await statusTask
+            return (try jsonDecoder.decode(DdnsWire.self, from: data), stData.flatMap { try? jsonDecoder.decode(DdnsWire.self, from: $0) })
         }
-        let account = decryptRedSecretIfNeeded(wire.DDNSAccount?.trimmed ?? "", ip: ip).trimmingCharacters(in: .whitespaces)
-        let password = decryptRedSecretIfNeeded(wire.DDNSPassword?.trimmed ?? "", ip: ip).trimmingCharacters(in: .whitespaces)
-        let domain = (wire.DDNS?.trimmed ?? "").trimmingCharacters(in: .whitespaces)
-        let provider = wire.DDNSProvider?.trimmed ?? "dyndns.org"
-        return DdnsSettings(
-            enabled: wire.DDNS_Enable?.trimmed == "1",
-            mode: wire.DDNS_Mode?.trimmed ?? "manual",
-            provider: DdnsSettings.providers.contains(provider) ? provider : "dyndns.org",
-            domain: domain,
-            account: account,
-            password: password,
-            hashValueText: wire.DDNS_Hash_Value?.trimmed ?? "",
-            statusText: statusText
-        )
+
+        func decode(_ wire: DdnsWire, _ stWire: DdnsWire?) -> (DdnsSettings, Bool) {
+            var failed = false
+            func dec(_ raw: String?) -> String {
+                switch decryptRedSecretStrict(raw ?? "", ip: ip, isMU3353: authed.isMU3353) {
+                case .empty: return ""
+                case .plainOrDecrypted(let v): return v.trimmingCharacters(in: .whitespaces)
+                case .failed: failed = true; return ""
+                }
+            }
+            let statusText: String
+            switch stWire?.getddns_status?.trimmed ?? "" {
+            case "0": statusText = "注册成功"
+            case "1": statusText = "账号或密码错误"
+            case "2": statusText = "网络异常"
+            case "3": statusText = "正在注册…"
+            case "4": statusText = "未注册"
+            case "5": statusText = "注册失败"
+            default: statusText = ""
+            }
+            let account = dec(wire.DDNSAccount?.trimmed)
+            let password = dec(wire.DDNSPassword?.trimmed)
+            let domain = (wire.DDNS?.trimmed ?? "").trimmingCharacters(in: .whitespaces)
+            let provider = wire.DDNSProvider?.trimmed ?? "dyndns.org"
+            return (DdnsSettings(
+                enabled: wire.DDNS_Enable?.trimmed == "1",
+                mode: wire.DDNS_Mode?.trimmed ?? "manual",
+                provider: DdnsSettings.providers.contains(provider) ? provider : "dyndns.org",
+                domain: domain,
+                account: account,
+                password: password,
+                hashValueText: wire.DDNS_Hash_Value?.trimmed ?? "",
+                statusText: statusText
+            ), failed)
+        }
+
+        var (wire, stWire) = try await loadWire()
+        var (settings, hadFail) = decode(wire, stWire)
+        if authed.isMU3353 && hadFail {
+            try await ensureRedKeyReady(ip: ip, isMU3353: true, wa: &wa, cr: &cr, expectedGen: gen, forceRefresh: true)
+            (wire, stWire) = try await loadWire()
+            (settings, hadFail) = decode(wire, stWire)
+            if hadFail {
+                throw RouterClientError.writeRejected("DDNS 凭据解密失败，请重新登录后重试")
+            }
+        }
+        return settings
     }
 
     public func saveDdnsSettings(ip: String, settings: DdnsSettings, allowUnverifiedWrites: Bool = false) async throws {

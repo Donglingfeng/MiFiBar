@@ -7,6 +7,7 @@ struct LanDhcpSettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var settings = LanDhcpSettings()
+    @State private var initialIpAddress = ""
     @State private var mtuText = "1500"
     @State private var mssText = "1460"
     @State private var loading = false
@@ -31,6 +32,18 @@ struct LanDhcpSettingsView: View {
             } else if loading && !loaded {
                 ProgressView("正在读取 LAN / DHCP 设置…").frame(maxWidth: .infinity).padding(.vertical, 40)
                     .listRowBackground(Color.clear)
+            } else if !loaded {
+                Section {
+                    ContentUnavailableView {
+                        Label("读取失败", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(errorText ?? "未能读取路由器 LAN / DHCP 配置，为避免覆盖管理网段已禁用写入。")
+                    } actions: {
+                        Button("重新读取") { Task { await reload() } }.primaryAction()
+                    }
+                    .padding(.vertical, 24)
+                }
+                .listRowBackground(Color.clear)
             } else {
                 if let errorText {
                     Section {
@@ -85,11 +98,11 @@ struct LanDhcpSettingsView: View {
                 }
 
                 Section("MTU / TCP MSS") {
-                    LabeledContent("MTU (576–1500)") {
+                    LabeledContent("MTU (1300–1500)") {
                         TextField("1500", text: $mtuText)
                             .keyboardType(.numberPad).multilineTextAlignment(.trailing).monospacedDigit()
                     }
-                    LabeledContent("TCP MSS (536–1460)") {
+                    LabeledContent("TCP MSS (1260–1460)") {
                         TextField("1460", text: $mssText)
                             .keyboardType(.numberPad).multilineTextAlignment(.trailing).monospacedDigit()
                     }
@@ -104,7 +117,7 @@ struct LanDhcpSettingsView: View {
                                 if ok { await reload() }
                             }
                         }
-                        .disabled(m.busy)
+                        .disabled(m.busy || !loaded)
                     }
                 }
             }
@@ -117,9 +130,10 @@ struct LanDhcpSettingsView: View {
         .alert("确认保存 LAN / DHCP 设置？", isPresented: $confirmingLan) {
             Button("确认并重启路由器", role: .destructive) {
                 let updated = settings
+                let prevIp = initialIpAddress
                 Task {
                     let ok = await m.runRouterWrite(successNotice: "LAN 设置已保存，设备即将重启", refreshOverview: false) { router, ip in
-                        try await router.saveLanDhcpSettings(ip: ip, settings: updated)
+                        try await router.saveLanDhcpSettings(ip: ip, settings: updated, previousSubnetIp: prevIp)
                     }
                     if ok {
                         m.disconnect()
@@ -142,6 +156,7 @@ struct LanDhcpSettingsView: View {
                 try await router.fetchLanDhcpSettings(ip: ip, allowUnverifiedWrites: allow)
             }
             settings = s
+            initialIpAddress = s.ipAddress
             mtuText = String(s.mtu)
             mssText = String(s.mss)
             loaded = true
@@ -183,7 +198,7 @@ struct AdminPasswordView: View {
                         SecureField("输入原管理密码", text: $oldPassword).multilineTextAlignment(.trailing)
                     }
                     LabeledContent("新密码") {
-                        SecureField("1–32 位字符", text: $newPassword).multilineTextAlignment(.trailing)
+                        SecureField("5–32 位字符", text: $newPassword).multilineTextAlignment(.trailing)
                     }
                     LabeledContent("确认新密码") {
                         SecureField("再次输入新密码", text: $confirmPassword).multilineTextAlignment(.trailing)
@@ -206,7 +221,7 @@ struct AdminPasswordView: View {
                         Button {
                             localError = nil
                             guard !oldPassword.isEmpty else { localError = "请输入当前管理密码"; return }
-                            guard !newPassword.isEmpty else { localError = "请输入新密码"; return }
+                            guard (5...32).contains(newPassword.count) else { localError = "新密码长度应在 5–32 位之间"; return }
                             guard newPassword == confirmPassword else { localError = "两次输入的新密码不一致"; return }
                             confirming = true
                         } label: {

@@ -234,8 +234,6 @@ public enum TelemetryParser {
         "sim_smart_switch_enabled",
         "sim_iccid",
         "ThermSensorTemp_0",
-        "wifi_chip_temp",
-        "pm_sensor_mdm",
         "flux_realtime_rx_thrpt",
         "flux_realtime_tx_thrpt",
         "flux_monthly_rx_bytes",

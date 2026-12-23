@@ -1,3 +1,4 @@
+import Darwin
 import SwiftUI
 import WidgetKit
 
@@ -53,7 +54,34 @@ final class Dashboard: ObservableObject {
         }
         set {
             UserDefaults.standard.set(newValue, forKey: "autoLoginSavedPassword")
+            #if os(iOS)
+            SharedAppGroup.autoLoginEnabled = newValue
+            #endif
         }
+    }
+
+    private static func currentLocalNetworkIdentity() -> LocalNetworkIdentity {
+        var ipv4s = Set<String>()
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&ifaddr) == 0, let first = ifaddr {
+            defer { freeifaddrs(ifaddr) }
+            var ptr: UnsafeMutablePointer<ifaddrs>? = first
+            while let current = ptr {
+                let flags = Int32(current.pointee.ifa_flags)
+                let isUp = (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0
+                if isUp, let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let ipStr = String(cString: host)
+                        if GatewayIPValidator.isValidRFC1918(ipStr) {
+                            ipv4s.insert(ipStr)
+                        }
+                    }
+                }
+                ptr = current.pointee.ifa_next
+            }
+        }
+        return LocalNetworkIdentity(ipv4Addresses: ipv4s)
     }
 
     var writable: Bool { unlocked && info?.writeSupportTier == .verified && failure == nil }
@@ -213,7 +241,7 @@ final class Dashboard: ObservableObject {
                 capacity = (sms.used, sms.total)
             case .clients:
                 let devices = try await router.fetchDevicesAndAcl(ip: ip, rawStations: result.rawStations,
-                    userIpAddr: result.userIpAddr, localIdentity: LocalNetworkIdentity())
+                    userIpAddr: result.userIpAddr, localIdentity: Self.currentLocalNetworkIdentity())
                 guard token == generation else { return }
                 clients = devices.online
                 blockedClients = devices.blocked
@@ -325,10 +353,14 @@ final class Dashboard: ObservableObject {
                 switchingSim = nil
                 switchingStartedAt = nil
             }
-            #if os(iOS)
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
-            #endif
-            notice = "已切换至 \(target.shortTitle(for: info?.simSlotScheme ?? scheme))"
+            if info?.activeSim == target {
+                #if os(iOS)
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                #endif
+                notice = "已切换至 \(target.shortTitle(for: info?.simSlotScheme ?? scheme))"
+            } else {
+                notice = "已发送切卡指令，请确认当前生效卡槽"
+            }
         } catch {
             guard generation == token else { return }
             withAnimation(.snappy(duration: 0.3)) {
@@ -433,7 +465,7 @@ final class Dashboard: ObservableObject {
                 ip: ip,
                 device: device,
                 userIpAddr: self.lastUserIpAddr,
-                localIdentity: LocalNetworkIdentity()
+                localIdentity: Self.currentLocalNetworkIdentity()
             )
         }
     }

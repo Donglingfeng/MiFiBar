@@ -167,7 +167,7 @@ struct PortFilterView: View {
     @State private var dip = ""
     @State private var dFrom = ""
     @State private var dTo = ""
-    @State private var proto = "TCP&UDP"
+    @State private var proto = "None"
     @State private var action = "Drop"
     @State private var comment = ""
 
@@ -214,7 +214,7 @@ struct PortFilterView: View {
                                         Button("删除", role: .destructive) {
                                             Task {
                                                 let ok = await m.runRouterWrite(successNotice: "已删除规则", refreshOverview: false) { r, ip in
-                                                    try await r.deletePortFilterRule(ip: ip, index: rule.index)
+                                                    try await r.deletePortFilterRule(ip: ip, index: rule.index, isIpv6: rule.isIpv6)
                                                 }
                                                 if ok { await reload() }
                                             }
@@ -247,7 +247,7 @@ struct PortFilterView: View {
                     LabeledContent("目标起始端口") { TextField("如 80", text: $dFrom).keyboardType(.numberPad).multilineTextAlignment(.trailing) }
                     LabeledContent("目标结束端口") { TextField("如 80", text: $dTo).keyboardType(.numberPad).multilineTextAlignment(.trailing) }
                     Picker("协议", selection: $proto) {
-                        Text("TCP & UDP").tag("TCP&UDP"); Text("TCP").tag("TCP"); Text("UDP").tag("UDP"); Text("ICMP").tag("ICMP")
+                        Text("全部 (None)").tag("None"); Text("TCP").tag("TCP"); Text("UDP").tag("UDP"); Text("ICMP").tag("ICMP")
                     }
                     Picker("动作", selection: $action) {
                         Text("拒绝 (Drop)").tag("Drop"); Text("允许 (Accept)").tag("Accept")
@@ -309,6 +309,21 @@ struct PortForwardView: View {
             } else if loading && !loaded {
                 ProgressView("正在读取端口转发…").frame(maxWidth: .infinity).padding(.vertical, 40).listRowBackground(Color.clear)
             } else {
+                Section {
+                    Toggle("启用端口转发", isOn: Binding(
+                        get: { snap.enabled },
+                        set: { next in
+                            snap.enabled = next
+                            Task {
+                                let ok = await m.runRouterWrite(successNotice: next ? "端口转发已开启" : "端口转发已关闭", refreshOverview: false) { r, ip in
+                                    try await r.setPortForwardEnabled(ip: ip, enabled: next)
+                                }
+                                if ok { await reload() } else { snap.enabled.toggle() }
+                            }
+                        }
+                    )).disabled(!m.writable || m.busy || !loaded)
+                }
+
                 Section("转发规则 · \(snap.rules.count)") {
                     if snap.rules.isEmpty {
                         Text("暂无端口转发规则").foregroundStyle(.secondary)
@@ -483,9 +498,10 @@ struct PortMapView: View {
                     ToolbarItem(placement: .cancellationAction) { Button("取消") { showingAdd = false } }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("添加") {
+                            let currentEnabled = snap.enabled
                             Task {
                                 let ok = await m.runRouterWrite(successNotice: "已添加端口映射", refreshOverview: false) { r, ip in
-                                    try await r.addPortMapRule(ip: ip, sourcePort: srcPort, destIp: dstIp, destPort: dstPort, protocolType: proto, comment: comment)
+                                    try await r.addPortMapRule(ip: ip, sourcePort: srcPort, destIp: dstIp, destPort: dstPort, protocolType: proto, comment: comment, portMapEnabled: currentEnabled)
                                 }
                                 if ok { showingAdd = false; await reload() }
                             }
@@ -596,6 +612,7 @@ struct VpnClientView: View {
     @State private var vpn = VpnClientSettings()
     @State private var loading = false
     @State private var loaded = false
+    @State private var errorText: String?
 
     var body: some View {
         Form {
@@ -608,13 +625,35 @@ struct VpnClientView: View {
                 }.listRowBackground(Color.clear)
             } else if loading && !loaded {
                 ProgressView("正在读取 VPN 配置…").frame(maxWidth: .infinity).padding(.vertical, 40).listRowBackground(Color.clear)
+            } else if !loaded {
+                Section {
+                    ContentUnavailableView {
+                        Label("读取失败", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(errorText ?? "未能安全读取 VPN 配置，为避免覆盖现有密码已禁用保存。")
+                    } actions: {
+                        Button("重新读取") { Task { await reload() } }.primaryAction()
+                    }
+                    .padding(.vertical, 24)
+                }.listRowBackground(Color.clear)
             } else {
+                if let errorText {
+                    Section {
+                        Label(errorText, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote).foregroundStyle(Color.critical)
+                    }
+                }
                 Section("VPN 连接配置") {
                     if !vpn.connectionStatus.isEmpty {
                         LabeledContent("连接状态", value: vpn.connectionStatus)
                     }
                     Picker("协议类型", selection: $vpn.vpnType) {
                         ForEach(VpnProtocolType.allCases) { Text($0.title).tag($0) }
+                    }
+                    if !vpn.isSupportedForSave {
+                        Label("当前版本仅支持保存 PPTP / L2TP 配置；GRE / IPsec 请在原厂网页后台编辑，以免覆盖协议专属参数。", systemImage: "info.circle")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
                     Toggle("开机自动连接", isOn: $vpn.autoStart)
                     LabeledContent("服务器地址") {
@@ -654,7 +693,7 @@ struct VpnClientView: View {
                             HStack { Spacer(); Text("保存 VPN 配置").fontWeight(.semibold); Spacer() }
                         }
                         .primaryAction()
-                        .disabled(m.busy)
+                        .disabled(m.busy || !vpn.isSupportedForSave)
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 2, trailing: 0))
                     }
@@ -669,9 +708,16 @@ struct VpnClientView: View {
     }
 
     private func reload() async {
-        loading = true; defer { loading = false }
-        if let v = try? await m.runRouterRead({ r, ip, a in try await r.fetchVpnClientSettings(ip: ip, allowUnverifiedWrites: a) }) {
-            vpn = v; loaded = true
+        loading = true
+        errorText = nil
+        defer { loading = false }
+        do {
+            vpn = try await m.runRouterRead { r, ip, a in
+                try await r.fetchVpnClientSettings(ip: ip, allowUnverifiedWrites: a)
+            }
+            loaded = true
+        } catch {
+            errorText = error.localizedDescription
         }
     }
 }

@@ -50,6 +50,13 @@ struct ApnSettingsView: View {
                                     }
                                     if ok { await reload() } else { manualMode = s.isManualMode }
                                 }
+                            } else if let targetProfile = s.profiles.first(where: \.isDefault) ?? s.profiles.first {
+                                Task {
+                                    let ok = await m.runRouterWrite(successNotice: "已切换至手动 APN") { router, ip in
+                                        try await router.setDefaultApn(ip: ip, manualMode: true, profile: targetProfile)
+                                    }
+                                    if ok { await reload() } else { manualMode = s.isManualMode }
+                                }
                             }
                         }
                     ))
@@ -82,7 +89,7 @@ struct ApnSettingsView: View {
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                if m.writable && manualMode && !profile.isDefault {
+                                if m.writable && manualMode && (!profile.isDefault || !s.isManualMode) {
                                     Button("启用") {
                                         Task {
                                             let ok = await m.runRouterWrite(successNotice: "已切换默认 APN") { router, ip in
@@ -121,8 +128,12 @@ struct ApnSettingsView: View {
             if m.writable, let s = snapshot {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("新增", systemImage: "plus") {
-                        let nextIdx = (s.profiles.map(\.index).max() ?? -1) + 1
-                        editingProfile = ApnProfile(index: min(19, nextIdx), profileName: "", apn: "")
+                        let used = Set(s.profiles.map(\.index))
+                        if let freeSlot = (1..<20).first(where: { !used.contains($0) }) {
+                            editingProfile = ApnProfile(index: freeSlot, profileName: "", apn: "")
+                        } else {
+                            m.notice = "APN 槽位已满（最多 20 条）"
+                        }
                     }
                     .primaryAction()
                     .disabled(m.busy)
@@ -299,40 +310,33 @@ struct NetworkScanView: View {
                             Circle()
                                 .fill(isMobileDataConnected ? Color.signalGood : Color.secondary)
                                 .frame(width: 7, height: 7)
-                            Text(isMobileDataConnected ? "已连接（需先断开）" : "已断开（可搜网）")
-                                .foregroundStyle(isMobileDataConnected ? Color.primary : Color.signalGood)
+                            Text(isMobileDataConnected ? "已连接" : "已断开")
+                                .foregroundStyle(isMobileDataConnected ? Color.signalGood : Color.secondary)
                         }
                         .font(.subheadline)
                     }
 
-                    if !isMobileDataConnected {
-                        Button("恢复移动数据连接") {
-                            Task {
-                                await m.runRouterWrite(successNotice: "已重新连接移动数据") { router, ip in
-                                    try await router.setMobileDataConnected(ip: ip, connected: true)
-                                }
+                    Button(isMobileDataConnected ? "断开移动数据（可选）" : "恢复移动数据连接") {
+                        let connect = !isMobileDataConnected
+                        Task {
+                            await m.runRouterWrite(successNotice: connect ? "已重新连接移动数据" : "已断开移动数据") { router, ip in
+                                try await router.setMobileDataConnected(ip: ip, connected: connect)
                             }
                         }
-                        .disabled(scanning || m.busy || !m.writable)
                     }
+                    .disabled(scanning || m.busy || !m.writable)
                 } footer: {
-                    Text("中兴基带要求先断开移动数据连接才允许搜网（随身 Wi-Fi 局域网管理不会断开）；内置官方 eSIM 部分固件可能限制手动选网。")
+                    Text("已修正为原厂 SCAN_NETWORK 指令，可直接搜网；如个别卡槽提示拒绝，可先点上方断开移动数据后再试。")
                 }
 
                 Section {
                     Button {
-                        if isMobileDataConnected {
-                            confirmingDisconnectAndScan = true
-                        } else {
-                            Task { await runScan(disconnectFirst: false) }
-                        }
+                        Task { await runScan(disconnectFirst: false) }
                     } label: {
                         HStack {
                             Spacer()
                             if scanning { ProgressView().padding(.trailing, 6) }
-                            Text(scanning
-                                ? "正在搜索周边运营商网络…"
-                                : (isMobileDataConnected ? "断开移动数据并搜网" : "扫描周边运营商网络"))
+                            Text(scanning ? "正在搜索周边运营商网络…" : "扫描周边运营商网络")
                                 .fontWeight(.semibold)
                             Spacer()
                         }
@@ -342,7 +346,7 @@ struct NetworkScanView: View {
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 2, trailing: 0))
                 } footer: {
-                    Text("手动搜网通常需要 10–30 秒。完成后可点击上方「恢复移动数据连接」重新联网。")
+                    Text("手动搜网通常需要 10–30 秒，搜网期间网络可能短暂中断。")
                 }
 
                 if let errorText {

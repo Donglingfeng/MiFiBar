@@ -85,7 +85,7 @@ struct RefreshStatusIntent: AppIntent {
 
     func perform() async throws -> some IntentResult {
         _ = await SharedTelemetryRefresher.refresh(
-            allowSavedAuth: true,
+            allowSavedAuth: SharedAppGroup.autoLoginEnabled,
             updateLiveActivities: true,
             reloadWidgets: true
         )
@@ -123,7 +123,7 @@ struct StatusProvider: AppIntentTimelineProvider {
     private func read(_ config: GatewayIntent) async -> StatusEntry {
         let outcome = await SharedTelemetryRefresher.refresh(
             gateway: config.gateway,
-            allowSavedAuth: true,
+            allowSavedAuth: SharedAppGroup.autoLoginEnabled,
             updateLiveActivities: false,
             reloadWidgets: false
         )

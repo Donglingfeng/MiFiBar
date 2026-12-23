@@ -212,6 +212,19 @@ enum SharedAppGroup {
         }
         return candidates[0]
     }()
+
+    private static let autoLoginKey = "mifibar.shared.autoLoginSavedPassword"
+
+    static var autoLoginEnabled: Bool {
+        get {
+            guard let defaults = UserDefaults(suiteName: id) else { return true }
+            if defaults.object(forKey: autoLoginKey) == nil { return true }
+            return defaults.bool(forKey: autoLoginKey)
+        }
+        set {
+            UserDefaults(suiteName: id)?.set(newValue, forKey: autoLoginKey)
+        }
+    }
 }
 
 enum SharedSnapshotStore {

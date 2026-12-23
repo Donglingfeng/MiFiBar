@@ -304,7 +304,7 @@ struct WifiAdvancedView: View {
             Button("确认应用") {
                 let nextIsolate = apMultiIsolation
                 let nextChip = chipMode
-                let guestOn = m.wifi?.guestEnabled ?? false
+                let guestOn = m.wifi?.guestEnabled
                 Task {
                     let ok = await m.runRouterWrite(successNotice: "Wi-Fi 频段设置已应用", refreshOverview: false) { router, ip in
                         try await router.setWifiChipMode(
