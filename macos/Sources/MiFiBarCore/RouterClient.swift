@@ -4055,37 +4055,91 @@ public actor RouterClient {
         ip: String,
         allowUnverifiedWrites: Bool = false
     ) async throws -> DeviceDetailInfo {
-        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
-        let cmd = "model_name,device_market_name,imei,sim_imsi,sim_iccid,wa_inner_version,hardware_version,web_version,wan_ipaddr,ipv6_wan_ipaddr,prefer_dns_auto,standby_dns_auto,prefer_dns_manual,standby_dns_manual,lan_ipaddr,mac_address,cell_id,lac_code,lte_pci,nr5g_pci,network_type"
-        let data = try await sendGet(ip: ip, query: "isTest=false&cmd=\(cmd)&multi_data=1", isWriteContext: true)
-        let dict = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-        func str(_ k: String) -> String {
+        let gen = sessionGeneration
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var wa = authed.waVersion
+        var cr = authed.crVersion
+        if authed.isMU3353 && redEncryptKeyByIP[ip] == nil {
+            _ = try await negotiateRedEncryptKeyIfNeeded(ip: ip, wa: &wa, cr: &cr, expectedGen: gen)
+        }
+
+        let idNetCmd = "model_name,device_market_name,imei,sim_imsi,sim_iccid,wa_inner_version,hardware_version,web_version,wan_ipaddr,ipv6_wan_ipaddr,prefer_dns_auto,standby_dns_auto,prefer_dns_manual,standby_dns_manual,lan_ipaddr,mac_address,lan_mac,wa_mac,wifi_mac,lan_macaddr"
+        let cellCmd = "network_type,network_Z5g_CELL_ID,Z5g_CELL_ID,nr5g_cell_id,cell_id,lac_code,Z5g_tac,lte_tac,tac,Z5g_pci,nr5g_pci,Lte_pci,lte_pci,pci"
+
+        async let idNetDataTask = sendGet(ip: ip, query: "isTest=false&cmd=\(idNetCmd)&multi_data=1", isWriteContext: true)
+        async let cellDataTask = optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=\(cellCmd)&multi_data=1")
+
+        let idNetData = try await idNetDataTask
+        let cellData = try await cellDataTask
+
+        var dict = (try? JSONSerialization.jsonObject(with: idNetData) as? [String: Any]) ?? [:]
+        if let cellData, let cellDict = try? JSONSerialization.jsonObject(with: cellData) as? [String: Any] {
+            for (k, v) in cellDict where dict[k] == nil {
+                dict[k] = v
+            }
+        }
+
+        func rawStr(_ k: String) -> String {
             if let s = dict[k] as? String { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
             if let n = dict[k] as? NSNumber { return n.stringValue }
             return ""
         }
-        let dns1 = !str("prefer_dns_auto").isEmpty ? str("prefer_dns_auto") : str("prefer_dns_manual")
-        let dns2 = !str("standby_dns_auto").isEmpty ? str("standby_dns_auto") : str("standby_dns_manual")
-        let pci = !str("nr5g_pci").isEmpty ? str("nr5g_pci") : str("lte_pci")
+
+        func isPlaceholder(_ s: String) -> Bool {
+            let lower = s.lowercased()
+            return lower.isEmpty || lower == "-" || lower == "--" || lower == "n/a" || lower == "null" || lower == "none"
+        }
+
+        func firstValid(_ keys: [String], decrypt: Bool = false) -> String {
+            for k in keys {
+                let raw = rawStr(k)
+                guard !isPlaceholder(raw) else { continue }
+                let val = decrypt ? decryptRedSecretIfNeeded(raw, ip: ip) : raw
+                if !isPlaceholder(val) { return val }
+            }
+            return ""
+        }
+
+        let dns1 = firstValid(["prefer_dns_auto", "prefer_dns_manual"])
+        let dns2 = firstValid(["standby_dns_auto", "standby_dns_manual"])
+        let cellId = firstValid(["network_Z5g_CELL_ID", "Z5g_CELL_ID", "nr5g_cell_id", "cell_id"])
+        let lac = firstValid(["lac_code", "Z5g_tac", "lte_tac", "tac"])
+        let rawPci = firstValid(["Z5g_pci", "nr5g_pci", "Lte_pci", "lte_pci", "pci"])
+        let pci: String = {
+            let trimmed = rawPci.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return "" }
+            let lower = trimmed.lowercased()
+            if lower.hasPrefix("0x"), let dec = Int(lower.dropFirst(2), radix: 16) {
+                return "\(dec) (\(lower))"
+            }
+            if trimmed.range(of: "^[0-9a-fA-F]+$", options: .regularExpression) != nil,
+               trimmed.range(of: "[a-fA-F]", options: .regularExpression) != nil,
+               let dec = Int(trimmed, radix: 16) {
+                return "\(dec) (0x\(lower))"
+            }
+            return trimmed
+        }()
+        let lanIp = firstValid(["lan_ipaddr"])
+
         return DeviceDetailInfo(
-            modelName: str("model_name"),
-            marketName: str("device_market_name"),
-            imei: str("imei"),
-            imsi: str("sim_imsi"),
-            iccid: str("sim_iccid"),
-            softwareVersion: str("wa_inner_version"),
-            hardwareVersion: str("hardware_version"),
-            webVersion: str("web_version"),
-            wanIpv4: str("wan_ipaddr"),
-            wanIpv6: str("ipv6_wan_ipaddr"),
+            modelName: firstValid(["model_name"]),
+            marketName: firstValid(["device_market_name"]),
+            imei: firstValid(["imei"], decrypt: true),
+            imsi: firstValid(["sim_imsi"], decrypt: true),
+            iccid: firstValid(["sim_iccid"], decrypt: true),
+            softwareVersion: firstValid(["wa_inner_version"]),
+            hardwareVersion: firstValid(["hardware_version"]),
+            webVersion: firstValid(["web_version"]),
+            wanIpv4: firstValid(["wan_ipaddr"], decrypt: true),
+            wanIpv6: firstValid(["ipv6_wan_ipaddr"], decrypt: true),
             dnsPrimary: dns1,
             dnsSecondary: dns2,
-            lanIp: str("lan_ipaddr").isEmpty ? ip : str("lan_ipaddr"),
-            lanMac: str("mac_address"),
-            cellId: str("cell_id"),
-            lac: str("lac_code"),
+            lanIp: lanIp.isEmpty ? ip : lanIp,
+            lanMac: firstValid(["mac_address", "lan_mac", "wa_mac", "wifi_mac", "lan_macaddr"], decrypt: true),
+            cellId: cellId,
+            lac: lac,
             pci: pci,
-            networkType: str("network_type")
+            networkType: firstValid(["network_type"])
         )
     }
 
@@ -4466,13 +4520,42 @@ public actor RouterClient {
 
     public func scanAvailableNetworks(
         ip: String,
+        disconnectMobileDataFirst: Bool = false,
         allowUnverifiedWrites: Bool = false
     ) async throws -> [ScannedNetworkItem] {
         let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+
+        func isPppDisconnected(_ raw: String) -> Bool {
+            let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return lower.isEmpty || lower == "ppp_disconnected" || lower == "ipv4_ipv6_disconnected" || lower == "ipv6_disconnected"
+        }
+
+        if let statusData = try await optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=ppp_status&multi_data=1"),
+           let statusDict = try? JSONSerialization.jsonObject(with: statusData) as? [String: Any],
+           let ppp = statusDict["ppp_status"] as? String,
+           !isPppDisconnected(ppp) {
+            if disconnectMobileDataFirst {
+                try await setMobileDataConnected(ip: ip, connected: false, allowUnverifiedWrites: allowUnverifiedWrites)
+                let waitEnd = Date().addingTimeInterval(8)
+                while Date() < waitEnd {
+                    try await Task.sleep(nanoseconds: 800_000_000)
+                    if let d = try await optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=ppp_status&multi_data=1"),
+                       let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                       let p = j["ppp_status"] as? String,
+                       isPppDisconnected(p) {
+                        break
+                    }
+                }
+            } else {
+                throw RouterClientError.writeRejected("手动搜网前需先断开移动数据连接（随身 Wi-Fi 局域网不会断开）。")
+            }
+        }
+
         try await executeSignedWrite(
             ip: ip,
             pairs: [
                 ("isTest", "false"),
+                ("notCallback", "true"),
                 ("goformId", "SCAN_FOR_NETWORK")
             ],
             allowUnverifiedWrites: allowUnverifiedWrites,
@@ -4484,7 +4567,7 @@ public actor RouterClient {
             guard let data = try? await sendGet(ip: ip, query: "isTest=false&cmd=m_netselect_status,network_m_netselect_contents&multi_data=1", isWriteContext: true),
                   let wire = try? jsonDecoder.decode(NetworkScanWire.self, from: data) else { continue }
             let status = wire.m_netselect_status?.trimmed ?? ""
-            if status == "manual_selecting" { continue }
+            if status == "manual_selecting" || status == "searching" { continue }
             let contents = wire.network_m_netselect_contents?.trimmed ?? ""
             guard !contents.isEmpty else { return [] }
             let entries = contents.split(separator: ";").map(String.init)
@@ -4510,6 +4593,7 @@ public actor RouterClient {
             ip: ip,
             pairs: [
                 ("isTest", "false"),
+                ("notCallback", "true"),
                 ("goformId", "SET_NETWORK"),
                 ("NetworkNumber", plmn),
                 ("Rat", String(rat))

@@ -272,6 +272,11 @@ struct NetworkScanView: View {
     @State private var scanning = false
     @State private var errorText: String?
     @State private var pendingRegister: ScannedNetworkItem?
+    @State private var confirmingDisconnectAndScan = false
+
+    private var isMobileDataConnected: Bool {
+        m.info?.isConnected == true
+    }
 
     var body: some View {
         List {
@@ -289,13 +294,45 @@ struct NetworkScanView: View {
                 .listRowBackground(Color.clear)
             } else {
                 Section {
+                    LabeledContent("移动数据状态") {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(isMobileDataConnected ? Color.signalGood : Color.secondary)
+                                .frame(width: 7, height: 7)
+                            Text(isMobileDataConnected ? "已连接（需先断开）" : "已断开（可搜网）")
+                                .foregroundStyle(isMobileDataConnected ? Color.primary : Color.signalGood)
+                        }
+                        .font(.subheadline)
+                    }
+
+                    if !isMobileDataConnected {
+                        Button("恢复移动数据连接") {
+                            Task {
+                                await m.runRouterWrite(successNotice: "已重新连接移动数据") { router, ip in
+                                    try await router.setMobileDataConnected(ip: ip, connected: true)
+                                }
+                            }
+                        }
+                        .disabled(scanning || m.busy || !m.writable)
+                    }
+                } footer: {
+                    Text("中兴基带要求先断开移动数据连接才允许搜网（随身 Wi-Fi 局域网管理不会断开）；内置官方 eSIM 部分固件可能限制手动选网。")
+                }
+
+                Section {
                     Button {
-                        Task { await runScan() }
+                        if isMobileDataConnected {
+                            confirmingDisconnectAndScan = true
+                        } else {
+                            Task { await runScan(disconnectFirst: false) }
+                        }
                     } label: {
                         HStack {
                             Spacer()
                             if scanning { ProgressView().padding(.trailing, 6) }
-                            Text(scanning ? "正在搜索周边运营商网络…" : "扫描周边运营商网络")
+                            Text(scanning
+                                ? "正在搜索周边运营商网络…"
+                                : (isMobileDataConnected ? "断开移动数据并搜网" : "扫描周边运营商网络"))
                                 .fontWeight(.semibold)
                             Spacer()
                         }
@@ -305,7 +342,7 @@ struct NetworkScanView: View {
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 2, trailing: 0))
                 } footer: {
-                    Text("手动搜网可能需要 10–30 秒，搜网期间移动数据连接可能短暂中断。")
+                    Text("手动搜网通常需要 10–30 秒。完成后可点击上方「恢复移动数据连接」重新联网。")
                 }
 
                 if let errorText {
@@ -346,6 +383,14 @@ struct NetworkScanView: View {
         .glassPage()
         .navigationTitle("手动搜网")
         .toolbar(.hidden, for: .tabBar)
+        .alert("断开移动数据并开始搜网？", isPresented: $confirmingDisconnectAndScan) {
+            Button("断开并搜网") {
+                Task { await runScan(disconnectFirst: true) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("搜网期间外部互联网会暂时断开（Wi-Fi 连接与 App 管理不受影响），搜网结束后可一键恢复连接。")
+        }
         .alert("注册到 \(pendingRegister?.operatorName ?? "")？",
                isPresented: Binding(get: { pendingRegister != nil }, set: { if !$0 { pendingRegister = nil } }),
                presenting: pendingRegister) { item in
@@ -362,19 +407,25 @@ struct NetworkScanView: View {
         }
     }
 
-    private func runScan() async {
+    private func runScan(disconnectFirst: Bool) async {
         scanning = true
         errorText = nil
         defer { scanning = false }
         do {
             networks = try await m.runRouterRead { router, ip, allow in
-                try await router.scanAvailableNetworks(ip: ip, allowUnverifiedWrites: allow)
+                try await router.scanAvailableNetworks(
+                    ip: ip,
+                    disconnectMobileDataFirst: disconnectFirst,
+                    allowUnverifiedWrites: allow
+                )
             }
+            await m.refresh()
             if networks.isEmpty {
                 errorText = "未扫描到可用网络，请稍后重试。"
             }
         } catch {
             errorText = error.localizedDescription
+            await m.refresh()
         }
     }
 }

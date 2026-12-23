@@ -26,6 +26,7 @@ final class Dashboard: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var unlocked = false
     @Published private(set) var switchingSim: SimCardOption?
+    @Published private(set) var switchingStartedAt: Date?
     @Published private(set) var wifi: WifiSettingsSnapshot?
     @Published private(set) var wifiLoading = false
     @Published private(set) var wifiError: String?
@@ -66,6 +67,7 @@ final class Dashboard: ObservableObject {
         unlocked = false
         busy = false
         switchingSim = nil
+        switchingStartedAt = nil
         wifi = nil
         wifiLoading = false
         wifiError = nil
@@ -309,20 +311,34 @@ final class Dashboard: ObservableObject {
         let token = generation
         let scheme = s.simSlotScheme
         busy = true
-        switchingSim = target
+        withAnimation(.snappy(duration: 0.3)) {
+            switchingSim = target
+            switchingStartedAt = Date()
+        }
         do {
             try await router.switchSim(ip: ip, target: target, scheme: scheme)
             guard generation == token else { return }
-            switchingSim = nil
             busy = false
             await refresh()
-            if generation == token {
-                notice = "已切换至 \(target.shortTitle(for: info?.simSlotScheme ?? scheme))"
+            guard generation == token else { return }
+            withAnimation(.snappy(duration: 0.32)) {
+                switchingSim = nil
+                switchingStartedAt = nil
             }
+            #if os(iOS)
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            #endif
+            notice = "已切换至 \(target.shortTitle(for: info?.simSlotScheme ?? scheme))"
         } catch {
             guard generation == token else { return }
-            switchingSim = nil
+            withAnimation(.snappy(duration: 0.3)) {
+                switchingSim = nil
+                switchingStartedAt = nil
+            }
             busy = false
+            #if os(iOS)
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            #endif
             notice = error.localizedDescription
             await refresh()
         }

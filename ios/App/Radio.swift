@@ -71,7 +71,16 @@ struct Radio: View {
             Section {
                 VStack(alignment: .leading, spacing: 14) {
                     if let switching = m.switchingSim {
-                        switchingBanner(target: switching, scheme: scheme)
+                        SimSwitchingBanner(
+                            from: s.activeSim,
+                            target: switching,
+                            scheme: scheme,
+                            startedAt: m.switchingStartedAt ?? Date()
+                        )
+                        .transition(.asymmetric(
+                            insertion: .move(edge: .top).combined(with: .opacity),
+                            removal: .opacity
+                        ))
                     }
 
                     if !physicalCards.isEmpty {
@@ -119,6 +128,8 @@ struct Radio: View {
                         .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                 }
+                .animation(.snappy(duration: 0.32), value: m.switchingSim)
+                .animation(.snappy(duration: 0.32), value: s.activeSim)
                 .padding(.top, 4)
                 .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                 .listRowBackground(Color.clear)
@@ -233,9 +244,10 @@ struct Radio: View {
                         traffic: m.trafficSummary(for: sim),
                         isActive: sim == s.activeSim,
                         isSwitchingTarget: m.switchingSim == sim,
+                        isAnySwitching: m.switchingSim != nil,
                         isSwitchable: canSwitch && sim != s.activeSim,
                         isReadOnlyBlocked: !m.writable && s.writeSupportTier == .verified && sim != s.activeSim,
-                        isDisabled: m.busy
+                        isBusy: m.busy
                     ) {
                         handleTap(sim: sim, snapshot: s)
                     }
@@ -252,35 +264,6 @@ struct Radio: View {
         } else if s.writeSupportTier == .verified {
             showingLoginPrompt = true
         }
-    }
-
-    private func switchingBanner(target: SimCardOption, scheme: SimSlotScheme) -> some View {
-        HStack(spacing: 12) {
-            ProgressView()
-                .tint(Color.downlink)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("正在切换至 \(target.shortTitle(for: scheme))…")
-                    .font(.subheadline.weight(.semibold))
-                Text("预计 15–30 秒，网络会短暂中断，请保持 App 在前台运行。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(uiColor: .secondarySystemGroupedBackground))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color.downlink.opacity(0.08))
-                )
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.downlink.opacity(0.35), lineWidth: 1)
-        )
     }
 
     private func signal(_ label: String, _ value: Double?, _ unit: String, _ grade: SignalGrade?) -> some View {
@@ -305,24 +288,112 @@ struct Radio: View {
     }
 }
 
+private struct SimSwitchingBanner: View {
+    let from: SimCardOption?
+    let target: SimCardOption
+    let scheme: SimSlotScheme
+    let startedAt: Date
+
+    var body: some View {
+        TimelineView(.periodic(from: startedAt, by: 0.5)) { context in
+            let elapsed = max(0, context.date.timeIntervalSince(startedAt))
+            let estimatedProgress = min(0.92, 1.0 - exp(-elapsed / 12.0))
+            let seconds = Int(elapsed)
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.left.arrow.right.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.downlink)
+                        .symbolEffect(.pulse)
+
+                    if let from {
+                        HStack(spacing: 5) {
+                            Text(from.shortTitle(for: scheme))
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "arrow.right")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(Color.downlink)
+                            Text(target.shortTitle(for: scheme))
+                                .foregroundStyle(.primary)
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    } else {
+                        Text("正在切换至 \(target.shortTitle(for: scheme))")
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Text("\(seconds) 秒")
+                        .font(.caption.weight(.medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .contentTransition(.numericText())
+                }
+
+                ProgressView(value: estimatedProgress)
+                    .tint(Color.downlink)
+                    .animation(.easeOut(duration: 0.5), value: estimatedProgress)
+
+                Text("预计 15–30 秒，网络会短暂中断并自动重连，请保持 App 在前台。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Color.downlink.opacity(0.06))
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.downlink.opacity(0.32), lineWidth: 1)
+            )
+        }
+    }
+}
+
 private struct SimSlotCard: View {
     let sim: SimCardOption
     let snapshot: OverviewSnapshot
     let traffic: SimTrafficSummary?
     let isActive: Bool
     let isSwitchingTarget: Bool
+    let isAnySwitching: Bool
     let isSwitchable: Bool
     let isReadOnlyBlocked: Bool
-    let isDisabled: Bool
+    let isBusy: Bool
     let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulseHighlight = false
 
     private var isEsim: Bool {
         sim.isBuiltInESIM(for: snapshot.simSlotScheme)
     }
 
+    private var isSteppingDown: Bool {
+        isActive && isAnySwitching && !isSwitchingTarget
+    }
+
+    private var isEmphasized: Bool {
+        isSwitchingTarget || (isActive && !isAnySwitching)
+    }
+
     private var subtitle: String {
         if isSwitchingTarget {
-            return "正在切换…"
+            return "正在接管网络…"
+        }
+        if isSteppingDown {
+            return "即将停用"
         }
         if isActive {
             let carrier = snapshot.carrierName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -334,21 +405,50 @@ private struct SimSlotCard: View {
         return isEsim ? "纯流量通道" : "支持收发短信"
     }
 
+    private var cardOpacity: Double {
+        if isSwitchingTarget { return 1.0 }
+        if isSteppingDown { return 0.66 }
+        if isAnySwitching || (isBusy && !isActive) { return 0.42 }
+        return 1.0
+    }
+
+    private var borderColor: Color {
+        if isSwitchingTarget {
+            let alpha = reduceMotion ? 0.85 : (pulseHighlight ? 0.95 : 0.42)
+            return Color.downlink.opacity(alpha)
+        }
+        if isActive && !isAnySwitching {
+            return Color.downlink.opacity(0.75)
+        }
+        return Color(uiColor: .separator).opacity(0.35)
+    }
+
     var body: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
-                    Image(systemName: isEsim ? (isActive ? "esim.fill" : "esim") : (isActive ? "simcard.fill" : "simcard"))
+                    Image(systemName: isEsim
+                        ? (isEmphasized ? "esim.fill" : "esim")
+                        : (isEmphasized ? "simcard.fill" : "simcard"))
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(isActive || isSwitchingTarget ? Color.downlink : .secondary)
+                        .foregroundStyle(isEmphasized ? Color.downlink : .secondary)
                         .accessibilityHidden(true)
 
                     Spacer(minLength: 4)
 
                     if isSwitchingTarget {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(Color.downlink)
+                        HStack(spacing: 4) {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(Color.downlink)
+                            Text("切换中")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.downlink)
+                        }
+                    } else if isSteppingDown {
+                        Text("切换出")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
                     } else if isActive {
                         HStack(spacing: 3) {
                             Image(systemName: "checkmark.circle.fill")
@@ -377,7 +477,7 @@ private struct SimSlotCard: View {
 
                     Text(subtitle)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(isSwitchingTarget ? Color.downlink : .secondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                 }
@@ -391,7 +491,7 @@ private struct SimSlotCard: View {
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.8)
                             ProgressView(value: min(1, max(0, t.progressFraction)))
-                                .tint(t.isOverQuota ? .critical : (isActive ? .downlink : .secondary))
+                                .tint(t.isOverQuota ? .critical : (isEmphasized ? .downlink : .secondary))
                                 .scaleEffect(y: 0.75, anchor: .center)
                         } else {
                             Text("\(t.cycleUsedLabel) \(usageText(t.usedGB))")
@@ -410,23 +510,41 @@ private struct SimSlotCard: View {
                     .fill(Color(uiColor: .secondarySystemGroupedBackground))
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(isActive || isSwitchingTarget ? Color.downlink.opacity(0.08) : Color.clear)
+                            .fill(isEmphasized ? Color.downlink.opacity(isSwitchingTarget && pulseHighlight ? 0.14 : 0.08) : Color.clear)
                     )
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(
-                        isActive || isSwitchingTarget
-                            ? Color.downlink.opacity(0.75)
-                            : Color(uiColor: .separator).opacity(0.35),
-                        lineWidth: isActive || isSwitchingTarget ? 1.5 : 0.75
-                    )
+                    .strokeBorder(borderColor, lineWidth: isEmphasized ? 1.5 : 0.75)
             )
             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
-        .disabled(isDisabled && !isActive)
-        .opacity(isDisabled && !isActive && !isSwitchingTarget ? 0.55 : 1)
+        .allowsHitTesting(!isBusy && !isAnySwitching && !isActive)
+        .opacity(cardOpacity)
+        .scaleEffect(isSwitchingTarget ? 1.01 : 1.0)
+        .animation(.snappy(duration: 0.28), value: isSwitchingTarget)
+        .animation(.snappy(duration: 0.28), value: isAnySwitching)
+        .animation(.snappy(duration: 0.28), value: isActive)
+        .onAppear {
+            if isSwitchingTarget && !reduceMotion {
+                withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
+                    pulseHighlight = true
+                }
+            }
+        }
+        .onChange(of: isSwitchingTarget) { _, switching in
+            if switching && !reduceMotion {
+                pulseHighlight = false
+                withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
+                    pulseHighlight = true
+                }
+            } else {
+                withAnimation(.easeOut(duration: 0.25)) {
+                    pulseHighlight = false
+                }
+            }
+        }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(isActive ? .isSelected : [])
     }

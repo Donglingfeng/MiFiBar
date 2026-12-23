@@ -47,10 +47,10 @@ struct DeviceDetailInfoView: View {
                 Section("SIM 与基站") {
                     copyRow("ICCID", d.iccid)
                     copyRow("IMSI", d.imsi)
-                    copyRow("网络类型", d.networkType)
+                    copyRow("网络类型", d.networkType == "NO_SERVICE" ? "无服务 (NO_SERVICE)" : (d.networkType.isEmpty ? (m.info?.networkBadge ?? "") : d.networkType))
                     copyRow("小区 ID (Cell ID)", d.cellId)
-                    copyRow("位置区 (LAC)", d.lac)
-                    copyRow("物理小区 (PCI)", d.pci)
+                    copyRow("位置区 (LAC / TAC)", d.lac)
+                    copyRow("物理小区 (PCI)", d.pci.isEmpty ? (m.info?.pciText == "—" ? "" : (m.info?.pciText ?? "")) : d.pci)
                 }
                 Section("网络地址") {
                     copyRow("WAN IPv4", d.wanIpv4)
@@ -82,14 +82,35 @@ struct DeviceDetailInfoView: View {
         .task { if m.unlocked { await reload() } }
     }
 
+    @ViewBuilder
     private func copyRow(_ label: String, _ value: String) -> some View {
         let shown = value.isEmpty ? "—" : value
-        return LabeledContent(label) {
-            Text(shown)
-                .font(.subheadline.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.trailing)
-                .textSelection(.enabled)
+        Group {
+            if shown.count > 22 {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(label)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                    Text(shown)
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                .padding(.vertical, 2)
+            } else {
+                LabeledContent(label) {
+                    Text(shown)
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .textSelection(.enabled)
+                }
+            }
         }
         .contextMenu {
             if !value.isEmpty {

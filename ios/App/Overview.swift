@@ -112,12 +112,83 @@ struct Overview: View {
                 }
             }
             Section {
-                if let temperature = s.cpuTempC {
-                    LabeledContent("CPU 温度", value: "\(temperature) °C").monospacedDigit()
+                let gridColumns = typeSize.isAccessibilitySize
+                    ? [GridItem(.flexible(), spacing: 10)]
+                    : [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+                let tempColor: Color = {
+                    guard let temp = s.cpuTempC else { return .secondary }
+                    if temp >= 68 { return .critical }
+                    if temp >= 55 { return .caution }
+                    return .signalGood
+                }()
+                let tempSubtitle: String = {
+                    if let battery = s.batteryPercent {
+                        return "电池 \(battery)%" + (s.isBatteryCharging ? " · 充电中" : "")
+                    }
+                    guard let temp = s.cpuTempC else { return "等待采样" }
+                    if temp >= 68 { return "温度偏高" }
+                    if temp >= 55 { return "机身温热" }
+                    return "运行正常"
+                }()
+                let bandHeadline = s.primaryBand?.isEmpty == false ? s.primaryBand! : s.networkBadge
+                let bandDetail: String = {
+                    if !s.bandSummary.isEmpty && s.bandSummary != "—" && s.bandSummary != bandHeadline {
+                        return s.bandSummary
+                    }
+                    if let qci = s.qciLabel, !qci.isEmpty { return qci }
+                    if let mod = s.compactModulationText, !mod.isEmpty { return mod }
+                    return s.networkBadge
+                }()
+                let isEsim = s.activeSim?.isBuiltInESIM(for: s.simSlotScheme) == true
+
+                LazyVGrid(columns: gridColumns, spacing: 10) {
+                    OverviewMetricTile(
+                        title: "无线信号",
+                        icon: "cellularbars",
+                        tint: signalColor,
+                        value: s.rsrp.map { "\(Int($0.rounded())) dBm" } ?? "—",
+                        subtitle: s.sinr.map { "SINR \(Int($0.rounded())) dB" } ?? (s.rsrpGrade?.rawValue ?? "点击查看"),
+                        chevron: true
+                    ) {
+                        m.page = .radio
+                    }
+
+                    OverviewMetricTile(
+                        title: "频段带宽",
+                        icon: "antenna.radiowaves.left.and.right",
+                        tint: .downlink,
+                        value: bandHeadline,
+                        subtitle: bandDetail,
+                        chevron: true
+                    ) {
+                        m.page = .radio
+                    }
+
+                    OverviewMetricTile(
+                        title: "设备温度",
+                        icon: "thermometer.medium",
+                        tint: tempColor,
+                        value: s.cpuTempC.map { "\($0) °C" } ?? "—",
+                        subtitle: tempSubtitle,
+                        chevron: false
+                    )
+
+                    OverviewMetricTile(
+                        title: "短信收件箱",
+                        icon: "message.fill",
+                        tint: s.unreadSmsCount > 0 ? .downlink : .secondary,
+                        value: s.unreadSmsCount > 0 ? "\(s.unreadSmsCount) 条未读" : "无未读",
+                        subtitle: isEsim ? "当前 eSIM 仅流量" : "轻点查看短信",
+                        chevron: true
+                    ) {
+                        m.page = .inbox
+                    }
                 }
-                if let battery = s.batteryPercent {
-                    LabeledContent("电池", value: "\(battery)%" + (s.isBatteryCharging ? " · 充电中" : "")).monospacedDigit()
-                }
+                .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+                .listRowBackground(Color.clear)
+            }
+
+            Section {
                 DisclosureGroup("设备信息") {
                     LabeledContent("网关", value: m.ip).monospacedDigit()
                     LabeledContent("固件", value: s.firmwareVersion)
@@ -152,6 +223,66 @@ struct Overview: View {
             return "device-f50pro"
         }
         return nil
+    }
+}
+
+private struct OverviewMetricTile: View {
+    let title: String
+    let icon: String
+    let tint: Color
+    let value: String
+    let subtitle: String
+    let chevron: Bool
+    var action: (() -> Void)? = nil
+
+    var body: some View {
+        if let action {
+            Button(action: action) {
+                tileContent
+            }
+            .buttonStyle(.plain)
+        } else {
+            tileContent
+        }
+    }
+
+    private var tileContent: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                if chevron {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            Text(value)
+                .font(.title3.bold())
+                .monospacedDigit()
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            Text(subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color(uiColor: .secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
 

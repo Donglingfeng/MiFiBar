@@ -200,29 +200,71 @@ private struct RootView: View {
 }
 
 private struct SettingsPane: View {
+    private enum Field: Hashable {
+        case host, password, quota, usage
+    }
+
     @EnvironmentObject private var m: Dashboard
     @Environment(\.scenePhase) private var phase
+    @FocusState private var focusedField: Field?
     @State private var host = ""
     @State private var password = ""
     @State private var remember = true
+    @State private var editingConnection = false
     @AppStorage("autoLoginSavedPassword") private var autoLoginSavedPassword = true
     @State private var quota = ""
     @State private var day = 1
     @State private var usage = ""
     @State private var confirmingUsage = false
 
+    private var showingConnectionEditor: Bool {
+        !m.unlocked || editingConnection
+    }
+
     var body: some View {
         Form {
             Section {
-                LabeledContent("网关地址") {
-                    TextField("局域网 IPv4", text: $host).keyboardType(.decimalPad)
-                        .multilineTextAlignment(.trailing).monospacedDigit()
+                if showingConnectionEditor {
+                    LabeledContent("网关地址") {
+                        TextField("局域网 IPv4", text: $host)
+                            .keyboardType(.decimalPad)
+                            .multilineTextAlignment(.trailing)
+                            .monospacedDigit()
+                            .focused($focusedField, equals: .host)
+                    }
+                    LabeledContent("管理密码") {
+                        SecureField(Vault.read(host) != nil ? "已保存（留空沿用）" : "选填", text: $password)
+                            .textContentType(.password)
+                            .submitLabel(.done)
+                            .multilineTextAlignment(.trailing)
+                            .focused($focusedField, equals: .password)
+                            .onSubmit { focusedField = nil }
+                    }
+                } else {
+                    HStack(spacing: 12) {
+                        Image(systemName: "checkmark.shield.fill")
+                            .font(.title3)
+                            .foregroundStyle(Color.signalGood)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(m.ip)
+                                .font(.body.weight(.semibold))
+                                .monospacedDigit()
+                            Text(Vault.read(m.ip) != nil ? "已登录 · 密码已安全保存" : "已登录 · 本次会话有效")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("修改") {
+                            withAnimation(.snappy(duration: 0.25)) {
+                                editingConnection = true
+                            }
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .buttonStyle(.borderless)
+                    }
+                    .padding(.vertical, 2)
                 }
-                LabeledContent("管理密码") {
-                    SecureField(Vault.read(host) != nil ? "已保存（留空沿用）" : "选填", text: $password)
-                        .textContentType(.password)
-                        .multilineTextAlignment(.trailing)
-                }
+
                 Toggle("记住管理密码", isOn: $remember)
                     .onChange(of: remember) { _, next in
                         if host == m.ip && m.unlocked {
@@ -232,21 +274,47 @@ private struct SettingsPane: View {
                 if remember || Vault.read(host) != nil {
                     Toggle("打开 App 自动登录", isOn: $autoLoginSavedPassword)
                 }
-                Button {
-                    let secret = password.isEmpty ? (Vault.read(host) ?? "") : password
-                    connect(secret)
-                } label: {
-                    Text(password.isEmpty && Vault.read(host) == nil ? "只读连接" : "验证密码并连接")
-                }.disabled(m.busy)
+
+                if showingConnectionEditor {
+                    Button {
+                        focusedField = nil
+                        let secret = password.isEmpty ? (Vault.read(host) ?? "") : password
+                        connect(secret)
+                    } label: {
+                        Text(password.isEmpty && Vault.read(host) == nil ? "只读连接" : "验证密码并连接")
+                    }.disabled(m.busy)
+
+                    if m.unlocked {
+                        Button("取消修改") {
+                            focusedField = nil
+                            password = ""
+                            host = m.ip
+                            withAnimation(.snappy(duration: 0.25)) {
+                                editingConnection = false
+                            }
+                        }
+                        .foregroundStyle(.secondary)
+                    }
+                }
+
                 if host == m.ip && Vault.read(m.ip) != nil {
                     if !m.unlocked {
                         Button("使用已存密码登录") {
+                            focusedField = nil
                             if let saved = Vault.read(m.ip) { remember = true; connect(saved) }
                         }.disabled(m.busy)
                     }
                     Button("忘记密码并断开", role: .destructive) {
-                        do { try Vault.remove(m.ip); m.disconnect(); password = ""; remember = false }
-                        catch { m.notice = error.localizedDescription }
+                        focusedField = nil
+                        do {
+                            try Vault.remove(m.ip)
+                            m.disconnect()
+                            password = ""
+                            remember = false
+                            editingConnection = false
+                        } catch {
+                            m.notice = error.localizedDescription
+                        }
                     }.disabled(m.busy)
                 }
                 if m.busy { ProgressView() }
@@ -339,9 +407,10 @@ private struct SettingsPane: View {
             }
             if let t = m.traffic, m.info?.activeSim != nil, host == m.ip, m.failure == nil, !m.busy {
                 Section("流量套餐 · \(t.cardLabel)") {
-                    amount("套餐额度", value: $quota)
+                    amount("套餐额度", value: $quota, field: .quota)
                     Stepper("每月 \(day) 日重置", value: $day, in: 1...28)
                     Button("保存到本机") {
+                        focusedField = nil
                         guard let value = Double(quota), value.isFinite, value >= 0 else {
                             m.notice = "请填写有效的套餐额度"
                             return
@@ -352,8 +421,9 @@ private struct SettingsPane: View {
                 }
                 Section("校准本账期用量") {
                     LabeledContent("当前用量", value: usageText(t.usedGB))
-                    amount("运营商已用", value: $usage)
+                    amount("运营商已用", value: $usage, field: .usage)
                     Button("校准用量") {
+                        focusedField = nil
                         guard let gb = Double(usage), gb.isFinite, gb >= 0 else {
                             m.notice = "请填写有效的已用流量"
                             return
@@ -370,21 +440,39 @@ private struct SettingsPane: View {
                 }
             }
         }
+        .scrollDismissesKeyboard(.interactively)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") {
+                    focusedField = nil
+                }
+                .fontWeight(.semibold)
+            }
+        }
         .listSectionSpacing(18)
         .glassPage()
         .navigationTitle("设置")
         .onAppear {
+            focusedField = nil
             usage = ""
             host = m.ip
             remember = Vault.read(m.ip) != nil || !m.unlocked
+            editingConnection = false
             quota = String(m.traffic?.quotaGB ?? 0)
             day = m.traffic?.resetDay ?? 1
             if m.unlocked && m.wifi == nil && !m.wifiLoading {
                 Task { await m.loadWifiSettings() }
             }
         }
+        .onChange(of: m.unlocked) { _, unlocked in
+            if unlocked {
+                focusedField = nil
+                editingConnection = false
+            }
+        }
         .onChange(of: host) { _, _ in password = ""; remember = Vault.read(host) != nil || true }
-        .onChange(of: phase) { _, next in if next == .background { password = "" } }
+        .onChange(of: phase) { _, next in if next == .background { focusedField = nil; password = "" } }
     }
 
     @ViewBuilder
@@ -419,16 +507,20 @@ private struct SettingsPane: View {
         }
     }
 
-    private func amount(_ title: String, value: Binding<String>) -> some View {
+    private func amount(_ title: String, value: Binding<String>, field: Field) -> some View {
         LabeledContent(title) {
             HStack(spacing: 6) {
-                TextField("0", text: value).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                TextField("0", text: value)
+                    .keyboardType(.decimalPad)
+                    .multilineTextAlignment(.trailing)
+                    .focused($focusedField, equals: field)
                 Text("GB").foregroundStyle(.secondary).fixedSize()
             }
         }
     }
 
     private func connect(_ secret: String) {
+        focusedField = nil
         password = ""
         Task { await m.connect(host, password: secret, remember: remember) }
     }
