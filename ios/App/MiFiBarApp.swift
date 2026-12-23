@@ -10,7 +10,11 @@ struct MiFiBarApp: App {
     @AppStorage("bgRefreshEnabled") private var bgRefreshEnabled = true
 
     static var bgRefreshTaskID: String {
-        (Bundle.main.bundleIdentifier ?? "xyz.rbxt.MiFiBar") + ".refresh"
+        if let list = Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String],
+           let first = list.first, !first.isEmpty {
+            return first
+        }
+        return "xyz.rbxt.MiFiBar.refresh"
     }
 
     static func scheduleBackgroundRefresh() {

@@ -180,20 +180,44 @@ struct CachedWidgetSnapshot: Codable, Equatable {
     var savedAt: Date
 }
 
+enum SharedAppGroup {
+    static let id: String = {
+        let bundleID = Bundle.main.bundleIdentifier ?? "xyz.rbxt.MiFiBar"
+        let base: String
+        if bundleID.hasSuffix(".widgets") {
+            base = String(bundleID.dropLast(".widgets".count))
+        } else if let range = bundleID.range(of: ".widgets.") {
+            base = String(bundleID[..<range.lowerBound]) + "." + String(bundleID[range.upperBound...])
+        } else {
+            base = bundleID
+        }
+
+        var candidates: [String] = ["group.\(base)"]
+        // AltStore rewrites bundle ID to com.<TEAMID>.xyz.rbxt.MiFiBar while group may be
+        // group.com.<TEAMID>.xyz.rbxt.MiFiBar or group.xyz.rbxt.MiFiBar.<TEAMID>.
+        let parts = base.split(separator: ".", maxSplits: 2)
+        if parts.count == 3 && parts[0] == "com" {
+            let team = parts[1]
+            let rest = parts[2]
+            candidates.append("group.\(rest).\(team)")
+            candidates.append("group.\(rest)")
+        }
+        candidates.append("group.xyz.rbxt.MiFiBar")
+
+        let fm = FileManager.default
+        for candidate in candidates {
+            if fm.containerURL(forSecurityApplicationGroupIdentifier: candidate) != nil {
+                return candidate
+            }
+        }
+        return candidates[0]
+    }()
+}
+
 enum SharedSnapshotStore {
     private static let storageKey = "mifibar.widget.snapshot.v1"
 
-    private static var appGroupID: String {
-        let id = Bundle.main.bundleIdentifier ?? "xyz.rbxt.MiFiBar"
-        if id.hasSuffix(".widgets") {
-            return "group.\(id.dropLast(".widgets".count))"
-        }
-        if let range = id.range(of: ".widgets.") {
-            let base = String(id[..<range.lowerBound]) + "." + String(id[range.upperBound...])
-            return "group.\(base)"
-        }
-        return "group.\(id)"
-    }
+    private static var appGroupID: String { SharedAppGroup.id }
 
     static func save(gateway: String, device: String, carrier: String, pulse: Pulse) {
         let payload = CachedWidgetSnapshot(
@@ -229,17 +253,7 @@ enum SharedSnapshotStore {
 // MARK: - Shared App Group Encrypted Credential Vault (App <-> Widget Extension)
 
 enum SharedCredentialVault {
-    private static var appGroupID: String {
-        let id = Bundle.main.bundleIdentifier ?? "xyz.rbxt.MiFiBar"
-        if id.hasSuffix(".widgets") {
-            return "group.\(id.dropLast(".widgets".count))"
-        }
-        if let range = id.range(of: ".widgets.") {
-            let base = String(id[..<range.lowerBound]) + "." + String(id[range.upperBound...])
-            return "group.\(base)"
-        }
-        return "group.\(id)"
-    }
+    private static var appGroupID: String { SharedAppGroup.id }
 
     private static func sharedDirectory() -> URL? {
         let fm = FileManager.default
