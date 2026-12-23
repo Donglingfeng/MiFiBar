@@ -2511,4 +2511,2808 @@ public actor RouterClient {
         }
         throw RouterClientError.operationTimedOut
     }
+
+    // MARK: - Wi-Fi & Guest Wi-Fi Management
+
+    private struct WifiModuleSwitchWire: Decodable {
+        var WiFiModuleSwitch: FlexibleScalar?
+    }
+
+    private struct WifiAccessPointItemWire: Decodable {
+        var ChipIndex: FlexibleScalar?
+        var AccessPointIndex: FlexibleScalar?
+        var AccessPointSwitchStatus: FlexibleScalar?
+        var SSID: FlexibleScalar?
+        var ApMaxStationNumber: FlexibleScalar?
+        var ApIsolate: FlexibleScalar?
+        var AuthMode: FlexibleScalar?
+        var EncrypType: FlexibleScalar?
+        var Password: FlexibleScalar?
+        var QrImageShow: FlexibleScalar?
+        var ApBroadcastDisabled: FlexibleScalar?
+        var Pmf_switch: FlexibleScalar?
+    }
+
+    private struct WifiAccessPointListWire: Decodable {
+        var ResponseList: [WifiAccessPointItemWire]?
+    }
+
+    private struct WifiGuestLeftTimeWire: Decodable {
+        var WiFiGuestLeftTime: FlexibleScalar?
+    }
+
+    private struct WifiExtraParamsWire: Decodable {
+        var wifi_lbd_enable: FlexibleScalar?
+        var lan_sec_ssid_control: FlexibleScalar?
+        var wifi_chip1_guest_ssid_active_time: FlexibleScalar?
+        var wifi_chip2_guest_ssid_active_time: FlexibleScalar?
+        var wifi_chip1_ssid2_access_sta_num: FlexibleScalar?
+        var wifi_chip2_ssid2_access_sta_num: FlexibleScalar?
+        var wifi_attr_max_station_number: FlexibleScalar?
+    }
+
+    private struct LegacyWifiBasicWire: Decodable {
+        var RadioOff: FlexibleScalar?
+        var m_ssid_enable: FlexibleScalar?
+        var wifi_attr_max_station_number: FlexibleScalar?
+        var SSID1: FlexibleScalar?
+        var AuthMode: FlexibleScalar?
+        var HideSSID: FlexibleScalar?
+        var NoForwarding: FlexibleScalar?
+        var MAX_Access_num: FlexibleScalar?
+        var WPAPSK1_encode: FlexibleScalar?
+        var WPAPSK1: FlexibleScalar?
+        var m_SSID: FlexibleScalar?
+        var m_AuthMode: FlexibleScalar?
+        var m_HideSSID: FlexibleScalar?
+        var m_NoForwarding: FlexibleScalar?
+        var m_MAX_Access_num: FlexibleScalar?
+        var m_WPAPSK1_encode: FlexibleScalar?
+        var m_WPAPSK1: FlexibleScalar?
+    }
+
+    private static func decodeWifiPassword(_ raw: String, redEncryptKey: Data?, base64Encoded: Bool) -> (value: String, failed: Bool) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", false) }
+
+        let stage1: String
+        if let redKey = redEncryptKey {
+            guard let decrypted = ZteCrypto.aes256GcmRedDecrypt(trimmed, key: redKey) else {
+                return ("", true)
+            }
+            stage1 = decrypted
+        } else {
+            stage1 = trimmed
+        }
+
+        if base64Encoded,
+           !stage1.isEmpty,
+           let decodedData = Data(base64Encoded: stage1),
+           let decodedStr = String(data: decodedData, encoding: .utf8) {
+            return (decodedStr, false)
+        }
+        return (stage1, false)
+    }
+
+    private static func encodeWifiPassword(_ plain: String, redEncryptKey: Data?, base64Encode: Bool) throws -> String {
+        let stage1 = base64Encode ? Data(plain.utf8).base64EncodedString() : plain
+        if let redKey = redEncryptKey {
+            guard let encrypted = ZteCrypto.aes256GcmRedEncrypt(stage1, key: redKey) else {
+                throw RouterClientError.writeRejected("Wi-Fi 密码加密失败，请重新登录后重试")
+            }
+            return encrypted
+        }
+        return stage1
+    }
+
+    private static func resolveWifiChipMode(wifiSwitch: String, main24gOn: Bool, main5gOn: Bool) -> String {
+        if wifiSwitch == "0" { return "0" }
+        if main24gOn && main5gOn { return "chip1_2" }
+        if main24gOn { return "chip1" }
+        if main5gOn { return "chip2" }
+        return "chip1_2"
+    }
+
+    private func waitForWifiModuleReady(ip: String, maxSeconds: TimeInterval = 12) async {
+        let deadline = Date().addingTimeInterval(maxSeconds)
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        while Date() < deadline {
+            if Task.isCancelled { return }
+            if let data = try? await sendGet(ip: ip, query: "isTest=false&cmd=queryWiFiModuleSwitch", isWriteContext: true),
+               let wire = try? jsonDecoder.decode(WifiModuleSwitchWire.self, from: data) {
+                let sw = wire.WiFiModuleSwitch?.trimmed ?? ""
+                if sw == "0" || sw == "1" {
+                    return
+                }
+            }
+            try? await Task.sleep(nanoseconds: 800_000_000)
+        }
+    }
+
+    /// Reads Main Wi-Fi and Guest Wi-Fi settings from the router (requires authenticated management session).
+    public func fetchWifiSettings(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> WifiSettingsSnapshot {
+        let genBeforeAuth = sessionGeneration
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var wa = authed.waVersion
+        var cr = authed.crVersion
+        if authed.isMU3353 && redEncryptKeyByIP[ip] == nil {
+            _ = try await negotiateRedEncryptKeyIfNeeded(ip: ip, wa: &wa, cr: &cr, expectedGen: genBeforeAuth)
+        }
+
+        async let swDataTask = optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=queryWiFiModuleSwitch")
+        async let apDataTask = optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=queryAccessPointInfo")
+        async let extraDataTask = optionalGetPropagatingCancel(
+            ip: ip,
+            query: "isTest=false&cmd=wifi_lbd_enable,lan_sec_ssid_control,wifi_chip1_guest_ssid_active_time,wifi_chip2_guest_ssid_active_time,wifi_chip1_ssid2_access_sta_num,wifi_chip2_ssid2_access_sta_num,wifi_attr_max_station_number&multi_data=1"
+        )
+        let swData = try await swDataTask
+        var apData = try await apDataTask
+        let extraData = try await extraDataTask
+
+        var apList = apData.flatMap { try? jsonDecoder.decode(WifiAccessPointListWire.self, from: $0).ResponseList } ?? []
+
+        if !apList.isEmpty {
+            let swWire = swData.flatMap { try? jsonDecoder.decode(WifiModuleSwitchWire.self, from: $0) }
+            let extraWire = extraData.flatMap { try? jsonDecoder.decode(WifiExtraParamsWire.self, from: $0) }
+            let wifiSwitch = swWire?.WiFiModuleSwitch?.trimmed ?? "1"
+            let maxTotal = max(1, extraWire?.wifi_attr_max_station_number?.intValue ?? 16)
+            let bandSteering = extraWire?.wifi_lbd_enable?.trimmed == "1"
+            let allowAdmin = extraWire?.lan_sec_ssid_control?.trimmed == "0"
+            let sta24 = max(0, extraWire?.wifi_chip1_ssid2_access_sta_num?.intValue ?? 0)
+            let sta5 = max(0, extraWire?.wifi_chip2_ssid2_access_sta_num?.intValue ?? 0)
+
+            var activeRedKey = redEncryptKeyByIP[ip]
+            let parseAPs: ([WifiAccessPointItemWire], Data?) -> (bands: [String: WifiBandConfig], hadFail: Bool) = { items, key in
+                var mainMaxByChip: [Int: Int] = [:]
+                for item in items {
+                    let chip = item.ChipIndex?.intValue ?? 0
+                    let apIdx = item.AccessPointIndex?.intValue ?? 0
+                    if apIdx == 0 {
+                        mainMaxByChip[chip] = max(0, item.ApMaxStationNumber?.intValue ?? 8)
+                    }
+                }
+                var dict: [String: WifiBandConfig] = [:]
+                var anyFail = false
+                for item in items {
+                    let chip = item.ChipIndex?.intValue ?? 0
+                    let apIdx = item.AccessPointIndex?.intValue ?? 0
+                    let secMode = WifiSecurityMode.fromWire(item.AuthMode?.trimmed ?? "OPEN")
+                    let rawPwd = item.Password?.trimmed ?? ""
+                    let decoded = Self.decodeWifiPassword(rawPwd, redEncryptKey: key, base64Encoded: true)
+                    if secMode.requiresPassword && !rawPwd.isEmpty && decoded.failed {
+                        anyFail = true
+                    }
+                    let connected = (apIdx == 1) ? (chip == 1 ? sta5 : sta24) : 0
+                    let cfg = WifiBandConfig(
+                        chipIndex: chip,
+                        accessPointIndex: apIdx,
+                        enabled: item.AccessPointSwitchStatus?.trimmed == "1",
+                        ssid: item.SSID?.trimmed ?? "",
+                        securityMode: secMode,
+                        password: secMode.requiresPassword ? decoded.value : "",
+                        broadcastEnabled: item.ApBroadcastDisabled?.trimmed != "1",
+                        apIsolate: item.ApIsolate?.trimmed == "1",
+                        pmfEnabled: item.Pmf_switch?.trimmed == "1",
+                        maxStations: max(1, item.ApMaxStationNumber?.intValue ?? 8),
+                        mainMaxStations: apIdx == 1 ? (mainMaxByChip[chip] ?? 0) : 0,
+                        connectedCount: connected,
+                        qrImageShow: item.QrImageShow?.trimmed != "0"
+                    )
+                    dict["\(chip)-\(apIdx)"] = cfg
+                }
+                return (dict, anyFail)
+            }
+
+            var parsed = parseAPs(apList, activeRedKey)
+            if authed.isMU3353 && parsed.hadFail {
+                await withRedEncryptLock(ip: ip) {
+                    if self.redEncryptKeyByIP[ip] == activeRedKey {
+                        self.redEncryptKeyByIP.removeValue(forKey: ip)
+                        self.redEncryptNegotiationFailedByIP.removeValue(forKey: ip)
+                    }
+                }
+                let ren = try await negotiateRedEncryptKeyIfNeeded(ip: ip, wa: &wa, cr: &cr, expectedGen: genBeforeAuth)
+                if case .success(let newKey) = ren {
+                    activeRedKey = newKey
+                    if let retryData = try await optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=queryAccessPointInfo"),
+                       let retryList = try? jsonDecoder.decode(WifiAccessPointListWire.self, from: retryData).ResponseList,
+                       !retryList.isEmpty {
+                        apData = retryData
+                        apList = retryList
+                        parsed = parseAPs(retryList, activeRedKey)
+                    }
+                }
+            }
+
+            let main24 = parsed.bands["0-0"]
+            let main5 = parsed.bands["1-0"]
+            let guest24 = parsed.bands["0-1"]
+            let guest5 = parsed.bands["1-1"]
+
+            let chipMode = Self.resolveWifiChipMode(
+                wifiSwitch: wifiSwitch,
+                main24gOn: main24?.enabled == true,
+                main5gOn: main5?.enabled == true
+            )
+            // Band steering is only active when BOTH 2.4G and 5G chips are concurrently enabled (`chip1_2`).
+            // On single-active-band units like MU3353 (`chip1` or `chip2`), `wifi_lbd_enable` may remain "1" in NVRAM
+            // while the Web UI forces single-band mode.
+            let effectiveBandSteering = bandSteering && chipMode == "chip1_2"
+            let guestOn = (guest24?.enabled == true) || (guest5?.enabled == true)
+            let rawActiveTime = (chipMode == "chip2"
+                ? extraWire?.wifi_chip2_guest_ssid_active_time?.trimmed
+                : extraWire?.wifi_chip1_guest_ssid_active_time?.trimmed) ?? "0"
+            let activeTime = GuestWifiActiveTime.fromWire(rawActiveTime)
+
+            let leftChip = (chipMode == "chip2") ? "2" : "1"
+            let leftData = try await optionalGetPropagatingCancel(
+                ip: ip,
+                query: "isTest=false&cmd=queryWiFiGuestLeftTime&chip_index=\(leftChip)"
+            )
+            let leftWire = leftData.flatMap { try? jsonDecoder.decode(WifiGuestLeftTimeWire.self, from: $0) }
+            let leftSeconds = max(0, leftWire?.WiFiGuestLeftTime?.intValue ?? 0)
+
+            return WifiSettingsSnapshot(
+                wifiModuleEnabled: wifiSwitch != "0",
+                bandSteeringEnabled: effectiveBandSteering,
+                activeChipMode: chipMode,
+                guestEnabled: guestOn,
+                allowGuestAdminAccess: allowAdmin,
+                guestActiveTime: activeTime,
+                guestRemainingSeconds: leftSeconds,
+                maxTotalStations: maxTotal,
+                main24g: main24,
+                main5g: main5,
+                guest24g: guest24,
+                guest5g: guest5,
+                usesLegacyApi: false
+            )
+        }
+
+        // Legacy ZTE Web UI fallback (`m_ssid_enable` / `SSID1` / `m_SSID`)
+        let legacyData = try await sendGet(
+            ip: ip,
+            query: "isTest=false&cmd=m_ssid_enable,RadioOff,NoForwarding,m_NoForwarding,WPAPSK1_encode,m_WPAPSK1_encode,WPAPSK1,m_WPAPSK1,wifi_attr_max_station_number,SSID1,AuthMode,HideSSID,MAX_Access_num,m_SSID,m_AuthMode,m_HideSSID,m_MAX_Access_num&multi_data=1",
+            isWriteContext: true
+        )
+        guard let legacy = try? jsonDecoder.decode(LegacyWifiBasicWire.self, from: legacyData),
+              !(legacy.SSID1?.trimmed ?? "").isEmpty || !(legacy.m_SSID?.trimmed ?? "").isEmpty else {
+            throw RouterClientError.writeRejected("当前设备固件暂不支持在 App 中读取客人 Wi-Fi 配置")
+        }
+
+        let maxTotal = max(1, legacy.wifi_attr_max_station_number?.intValue ?? 16)
+        let radioOn = legacy.RadioOff?.trimmed != "0"
+        let guestOn = legacy.m_ssid_enable?.trimmed == "1"
+        let mainSec = WifiSecurityMode.fromWire(legacy.AuthMode?.trimmed ?? "WPA2PSK")
+        let guestSec = WifiSecurityMode.fromWire(legacy.m_AuthMode?.trimmed ?? "WPA2PSK")
+        let mainMax = max(1, legacy.MAX_Access_num?.intValue ?? 8)
+        let guestMax = max(1, legacy.m_MAX_Access_num?.intValue ?? 4)
+        let mainPwdEnc = !(legacy.WPAPSK1_encode?.trimmed ?? "").isEmpty
+        let guestPwdEnc = !(legacy.m_WPAPSK1_encode?.trimmed ?? "").isEmpty
+        let mainPwd = Self.decodeWifiPassword(
+            mainPwdEnc ? (legacy.WPAPSK1_encode?.trimmed ?? "") : (legacy.WPAPSK1?.trimmed ?? ""),
+            redEncryptKey: redEncryptKeyByIP[ip],
+            base64Encoded: mainPwdEnc
+        ).value
+        let guestPwd = Self.decodeWifiPassword(
+            guestPwdEnc ? (legacy.m_WPAPSK1_encode?.trimmed ?? "") : (legacy.m_WPAPSK1?.trimmed ?? ""),
+            redEncryptKey: redEncryptKeyByIP[ip],
+            base64Encoded: guestPwdEnc
+        ).value
+
+        let main24 = WifiBandConfig(
+            chipIndex: 0,
+            accessPointIndex: 0,
+            enabled: radioOn,
+            ssid: legacy.SSID1?.trimmed ?? "",
+            securityMode: mainSec,
+            password: mainSec.requiresPassword ? mainPwd : "",
+            broadcastEnabled: legacy.HideSSID?.trimmed != "1",
+            apIsolate: legacy.NoForwarding?.trimmed == "1",
+            maxStations: mainMax,
+            mainMaxStations: 0
+        )
+        let guest24 = WifiBandConfig(
+            chipIndex: 0,
+            accessPointIndex: 1,
+            enabled: guestOn,
+            ssid: legacy.m_SSID?.trimmed ?? "",
+            securityMode: guestSec,
+            password: guestSec.requiresPassword ? guestPwd : "",
+            broadcastEnabled: legacy.m_HideSSID?.trimmed != "1",
+            apIsolate: legacy.m_NoForwarding?.trimmed == "1",
+            maxStations: guestMax,
+            mainMaxStations: mainMax
+        )
+
+        return WifiSettingsSnapshot(
+            wifiModuleEnabled: radioOn,
+            bandSteeringEnabled: false,
+            activeChipMode: radioOn ? "chip1" : "0",
+            guestEnabled: guestOn,
+            allowGuestAdminAccess: false,
+            guestActiveTime: .unlimited,
+            guestRemainingSeconds: 0,
+            maxTotalStations: maxTotal,
+            main24g: main24,
+            main5g: nil,
+            guest24g: guest24,
+            guest5g: nil,
+            usesLegacyApi: true
+        )
+    }
+
+    /// Toggles Guest Wi-Fi switch, admin-page access policy, and guest access duration.
+    public func updateGuestWifiSwitch(
+        ip: String,
+        current: WifiSettingsSnapshot,
+        enabled: Bool,
+        allowAdminAccess: Bool,
+        activeTime: GuestWifiActiveTime,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        guard current.wifiModuleEnabled else {
+            throw RouterClientError.writeRejected("设备 Wi-Fi 总开关未开启，请先开启 Wi-Fi")
+        }
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+
+        if current.usesLegacyApi {
+            try await executeSignedWrite(
+                ip: ip,
+                pairs: [
+                    ("isTest", "false"),
+                    ("goformId", "SET_WIFI_INFO"),
+                    ("m_ssid_enable", enabled ? "1" : "0")
+                ],
+                allowUnverifiedWrites: allowUnverifiedWrites,
+                preAuth: (authed.waVersion, authed.crVersion)
+            )
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            return
+        }
+
+        let chipIndex = current.activeChipMode == "chip2" ? "1" : "0"
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "setAccessPointInfo"),
+                ("ChipIndex", chipIndex),
+                ("AccessPointIndex", "1"),
+                ("AccessPointSwitchStatus", enabled ? "1" : "0"),
+                ("lan_sec_ssid_control", allowAdminAccess ? "0" : "1"),
+                ("GuestSSIDActiveTime", activeTime.rawValue)
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+        await waitForWifiModuleReady(ip: ip)
+    }
+
+    /// Updates a Guest Wi-Fi or Main Wi-Fi band's SSID, security mode, password, broadcast, isolation, and max stations.
+    public func updateWifiBand(
+        ip: String,
+        current: WifiSettingsSnapshot,
+        updated: WifiBandConfig,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        guard current.wifiModuleEnabled else {
+            throw RouterClientError.writeRejected("设备 Wi-Fi 总开关未开启，请先开启 Wi-Fi")
+        }
+        let cleanSsid: String
+        switch WifiConfigValidator.validateSsid(updated.ssid) {
+        case .success(let value): cleanSsid = value
+        case .failure(let err): throw RouterClientError.writeRejected(err.localizedDescription)
+        }
+        let cleanPwd: String
+        switch WifiConfigValidator.validatePassword(updated.password, securityMode: updated.securityMode) {
+        case .success(let value): cleanPwd = value
+        case .failure(let err): throw RouterClientError.writeRejected(err.localizedDescription)
+        }
+
+        if !current.bandSteeringEnabled {
+            let siblingMax = updated.isGuest ? updated.mainMaxStations : 0
+            switch WifiConfigValidator.validateMaxStations(
+                updated.maxStations,
+                connectedCount: updated.connectedCount,
+                siblingMaxStations: siblingMax,
+                totalLimit: current.maxTotalStations,
+                enforceSumLimit: updated.isGuest
+            ) {
+            case .success: break
+            case .failure(let err): throw RouterClientError.writeRejected(err.localizedDescription)
+            }
+        }
+
+        let genBeforeAuth = sessionGeneration
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var wa = authed.waVersion
+        var cr = authed.crVersion
+
+        let broadcastDisabled = updated.broadcastEnabled ? "0" : "1"
+        let apIsolate = updated.apIsolate ? "1" : "0"
+        let cipher = updated.securityMode.cipherWireValue
+        let pmfFlag = (updated.securityMode.forcesPmfOn || updated.pmfEnabled) ? "1" : "0"
+
+        if current.usesLegacyApi {
+            var pairs: [(String, String)] = [
+                ("isTest", "false"),
+                ("goformId", updated.isGuest ? "SET_WIFI_SSID2_SETTINGS" : "SET_WIFI_INFO")
+            ]
+            if updated.isGuest {
+                pairs.append(contentsOf: [
+                    ("m_SSID", cleanSsid),
+                    ("m_HideSSID", broadcastDisabled),
+                    ("m_MAX_Access_num", String(updated.maxStations)),
+                    ("m_AuthMode", updated.securityMode.rawValue),
+                    ("m_NoForwarding", apIsolate),
+                    ("m_EncrypType", cipher)
+                ])
+                if updated.securityMode.requiresPassword {
+                    let wirePwd = try Self.encodeWifiPassword(cleanPwd, redEncryptKey: redEncryptKeyByIP[ip], base64Encode: true)
+                    pairs.append(("m_WPAPSK1", wirePwd))
+                }
+            } else {
+                pairs.append(contentsOf: [
+                    ("SSID1", cleanSsid),
+                    ("HideSSID", broadcastDisabled),
+                    ("MAX_Access_num", String(updated.maxStations)),
+                    ("AuthMode", updated.securityMode.rawValue),
+                    ("NoForwarding", apIsolate),
+                    ("EncrypType", cipher)
+                ])
+                if updated.securityMode.requiresPassword {
+                    let wirePwd = try Self.encodeWifiPassword(cleanPwd, redEncryptKey: redEncryptKeyByIP[ip], base64Encode: true)
+                    pairs.append(("WPAPSK1", wirePwd))
+                }
+            }
+            try await executeSignedWrite(
+                ip: ip,
+                pairs: pairs,
+                allowUnverifiedWrites: allowUnverifiedWrites,
+                preAuth: (wa, cr)
+            )
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            return
+        }
+
+        let performModernWrite: () async throws -> Void = {
+            var activeRedKey = self.redEncryptKeyByIP[ip]
+            if authed.isMU3353 && activeRedKey == nil {
+                switch try await self.negotiateRedEncryptKeyIfNeeded(
+                    ip: ip,
+                    wa: &wa,
+                    cr: &cr,
+                    expectedGen: genBeforeAuth,
+                    holdingRedLock: true
+                ) {
+                case .success(let key):
+                    activeRedKey = key
+                case .failure(let msg):
+                    throw RouterClientError.writeRejected("加密信道初始化失败：\(msg)")
+                }
+            }
+
+            let wirePassword: String?
+            if updated.securityMode.requiresPassword {
+                wirePassword = try Self.encodeWifiPassword(cleanPwd, redEncryptKey: activeRedKey, base64Encode: true)
+            } else {
+                wirePassword = nil
+            }
+
+            var pairs: [(String, String)] = [("isTest", "false")]
+            if current.bandSteeringEnabled {
+                let switchStr = updated.enabled ? "1" : "0"
+                pairs.append(contentsOf: [
+                    ("goformId", updated.isGuest ? "setAccessPointInfo_24G_5G_ALL" : "setAccessPointInfo_24G_5G"),
+                    ("ChipIndex", "9"),
+                    ("AccessPointIndex", String(updated.accessPointIndex)),
+                    ("AccessPointSwitchStatus", switchStr),
+                    ("AccessPointSwitchStatus_5G", switchStr),
+                    ("SSID", cleanSsid),
+                    ("SSID_5G", cleanSsid),
+                    ("ApIsolate", apIsolate),
+                    ("ApIsolate_5G", apIsolate),
+                    ("AuthMode", updated.securityMode.rawValue),
+                    ("AuthMode_5G", updated.securityMode.rawValue),
+                    ("ApBroadcastDisabled", broadcastDisabled),
+                    ("ApBroadcastDisabled_5G", broadcastDisabled),
+                    ("EncrypType", cipher),
+                    ("EncrypType_5G", cipher),
+                    ("QrImageShow", updated.qrImageShow ? "1" : "0"),
+                    ("QrImageShow_5G", updated.qrImageShow ? "1" : "0")
+                ])
+                if let wirePassword {
+                    pairs.append(("Password", wirePassword))
+                    pairs.append(("Password_5G", wirePassword))
+                }
+                if updated.securityMode.requiresPassword {
+                    pairs.append(("Pmf_switch", pmfFlag))
+                    pairs.append(("Pmf_switch_5G", pmfFlag))
+                }
+            } else {
+                pairs.append(contentsOf: [
+                    ("goformId", "setAccessPointInfo"),
+                    ("ChipIndex", String(updated.chipIndex)),
+                    ("AccessPointIndex", String(updated.accessPointIndex)),
+                    ("AccessPointSwitchStatus", updated.enabled ? "1" : "0"),
+                    ("SSID", cleanSsid),
+                    ("ApIsolate", apIsolate),
+                    ("AuthMode", updated.securityMode.rawValue),
+                    ("ApBroadcastDisabled", broadcastDisabled),
+                    ("ApMaxStationNumber", String(updated.maxStations)),
+                    ("EncrypType", cipher),
+                    ("QrImageShow", updated.qrImageShow ? "1" : "0")
+                ])
+                if let wirePassword {
+                    pairs.append(("Password", wirePassword))
+                }
+                if updated.securityMode.requiresPassword {
+                    pairs.append(("Pmf_switch", pmfFlag))
+                }
+            }
+
+            try await self.executeSignedWrite(
+                ip: ip,
+                pairs: pairs,
+                allowUnverifiedWrites: allowUnverifiedWrites,
+                preAuth: (wa, cr)
+            )
+        }
+
+        if authed.isMU3353 {
+            try await withRedEncryptLock(ip: ip) {
+                try await performModernWrite()
+            }
+        } else {
+            try await performModernWrite()
+        }
+
+        await waitForWifiModuleReady(ip: ip)
+    }
+
+    // MARK: - Mobile Network, Smart Switch, Band Lock & SIM PIN
+
+    private struct MobileNetworkWire: Decodable {
+        var ppp_status: FlexibleScalar?
+        var network_net_select: FlexibleScalar?
+        var network_current_network_mode: FlexibleScalar?
+        var sim_smart_switch_enabled: FlexibleScalar?
+        var connectionMode: FlexibleScalar?
+        var ConnectionMode: FlexibleScalar?
+        var autoConnectWhenRoaming: FlexibleScalar?
+        var dial_roam_setting_option: FlexibleScalar?
+    }
+
+    private struct BandLockWire: Decodable {
+        var nr5g_band_lock: FlexibleScalar?
+        var lte_band_ext_lock: FlexibleScalar?
+        var nr5g_band_factory: FlexibleScalar?
+        var lte_support_band: FlexibleScalar?
+    }
+
+    private struct SimPinWire: Decodable {
+        var sim_pin_status: FlexibleScalar?
+        var sim_pinnumber: FlexibleScalar?
+        var puknumber: FlexibleScalar?
+    }
+
+    private static func parseBandInts(_ raw: String?) -> [Int] {
+        guard let raw else { return [] }
+        return raw.split { $0 == "," || $0 == ";" || $0 == " " }
+            .compactMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .filter { $0 > 0 }
+    }
+
+    public func fetchMobileNetworkSettings(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> MobileNetworkSettings {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        async let netDataTask = sendGet(
+            ip: ip,
+            query: "isTest=false&cmd=ppp_status,network_net_select,network_current_network_mode,sim_smart_switch_enabled,dial_roam_setting_option&multi_data=1",
+            isWriteContext: true
+        )
+        async let modeDataTask = optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=ConnectionMode")
+        let netData = try await netDataTask
+        let modeData = try await modeDataTask
+
+        let netWire = try jsonDecoder.decode(MobileNetworkWire.self, from: netData)
+        let modeWire = modeData.flatMap { try? jsonDecoder.decode(MobileNetworkWire.self, from: $0) }
+
+        let ppp = netWire.ppp_status?.trimmed ?? ""
+        let connected = ppp == "ppp_connected" || ppp == "ipv4_connected" || ppp == "ipv6_connected" || ppp == "ipv4_ipv6_connected"
+        let connMode = (modeWire?.connectionMode?.trimmed ?? modeWire?.ConnectionMode?.trimmed ?? "auto_dial").lowercased()
+        let roamRaw = (modeWire?.autoConnectWhenRoaming?.trimmed ?? netWire.dial_roam_setting_option?.trimmed ?? "off").lowercased()
+        let bearerRaw = netWire.network_net_select?.trimmed ?? netWire.network_current_network_mode?.trimmed ?? "4G_AND_5G"
+
+        return MobileNetworkSettings(
+            isDataConnected: connected,
+            pppStatus: ppp,
+            autoDial: connMode != "manual_dial",
+            allowRoaming: roamRaw == "on" || roamRaw == "1",
+            bearerMode: NetworkBearerMode.fromWire(bearerRaw),
+            dualSimSmartSwitchEnabled: netWire.sim_smart_switch_enabled?.trimmed == "1"
+        )
+    }
+
+    public func setMobileDataConnected(
+        ip: String,
+        connected: Bool,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("notCallback", "true"),
+                ("goformId", connected ? "CONNECT_NETWORK" : "DISCONNECT_NETWORK")
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
+    }
+
+    public func updateConnectionMode(
+        ip: String,
+        autoDial: Bool,
+        allowRoaming: Bool,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "SET_CONNECTION_MODE"),
+                ("ConnectionMode", autoDial ? "auto_dial" : "manual_dial"),
+                ("dial_roam_setting_option", allowRoaming ? "on" : "off")
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func setBearerPreference(
+        ip: String,
+        mode: NetworkBearerMode,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "SET_BEARER_PREFERENCE"),
+                ("BearerPreference", mode.rawValue)
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+    }
+
+    public func setDualSimSmartSwitch(
+        ip: String,
+        enabled: Bool,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "SET_DUAL_SIM_SMART_SWITCH"),
+                ("sim_smart_switch_enabled", enabled ? "1" : "0")
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func fetchBandLockSettings(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> BandLockSettings {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let data = try await sendGet(
+            ip: ip,
+            query: "isTest=false&cmd=nr5g_band_lock,lte_band_ext_lock,nr5g_band_factory,lte_support_band&multi_data=1",
+            isWriteContext: true
+        )
+        let wire = try jsonDecoder.decode(BandLockWire.self, from: data)
+        let sup5 = Self.parseBandInts(wire.nr5g_band_factory?.trimmed)
+        let lock5 = Set(Self.parseBandInts(wire.nr5g_band_lock?.trimmed))
+        let sup4 = Self.parseBandInts(wire.lte_support_band?.trimmed)
+        let lock4 = Set(Self.parseBandInts(wire.lte_band_ext_lock?.trimmed))
+        return BandLockSettings(
+            supported5GBands: sup5.isEmpty ? BandLockSettings.default5GBands : Array(Set(sup5)).sorted(),
+            locked5GBands: lock5,
+            supported4GBands: sup4.isEmpty ? BandLockSettings.default4GBands : Array(Set(sup4)).sorted(),
+            locked4GBands: lock4
+        )
+    }
+
+    public func setNr5gBandLock(
+        ip: String,
+        bands: Set<Int>,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        guard !bands.isEmpty else {
+            throw RouterClientError.writeRejected("请至少选择一个 5G 频段")
+        }
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "WAN_PERFORM_NR5G_BAND_LOCK"),
+                ("nr5g_band_mask", BandLockSettings.encodeNr5gBandList(bands))
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
+    }
+
+    public func setLteBandLock(
+        ip: String,
+        bands: Set<Int>,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let valid = bands.filter { (1...64).contains($0) }
+        guard !valid.isEmpty else {
+            throw RouterClientError.writeRejected("请至少选择一个 4G 频段")
+        }
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "BAND_SELECT_EX"),
+                ("lte_band_ext_1_64", BandLockSettings.encodeLteBandMask1To64(valid))
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
+    }
+
+    public func fetchSimPinStatus(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> SimPinStatus {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let data = try await sendGet(
+            ip: ip,
+            query: "isTest=false&cmd=sim_pinnumber,sim_pin_status,puknumber&multi_data=1",
+            isWriteContext: true
+        )
+        let wire = try jsonDecoder.decode(SimPinWire.self, from: data)
+        return SimPinStatus(
+            isEnabled: wire.sim_pin_status?.trimmed == "1",
+            remainingPinAttempts: wire.sim_pinnumber?.intValue ?? 3,
+            remainingPukAttempts: wire.puknumber?.intValue ?? 10
+        )
+    }
+
+    private func encryptPinForWire(
+        _ pin: String,
+        ip: String,
+        isMU3353: Bool,
+        wa: inout String,
+        cr: inout String,
+        expectedGen: UInt64
+    ) async throws -> String {
+        let trimmed = pin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (4...8).contains(trimmed.count), trimmed.allSatisfy(\.isNumber) else {
+            throw RouterClientError.writeRejected("PIN 码应为 4–8 位数字")
+        }
+        if isMU3353 {
+            var activeKey = redEncryptKeyByIP[ip]
+            if activeKey == nil {
+                switch try await negotiateRedEncryptKeyIfNeeded(ip: ip, wa: &wa, cr: &cr, expectedGen: expectedGen, holdingRedLock: true) {
+                case .success(let k): activeKey = k
+                case .failure(let msg): throw RouterClientError.writeRejected("加密信道初始化失败：\(msg)")
+                }
+            }
+            guard let key = activeKey, let enc = ZteCrypto.aes256GcmRedEncrypt(trimmed, key: key) else {
+                throw RouterClientError.writeRejected("PIN 码加密失败")
+            }
+            return enc
+        }
+        return trimmed
+    }
+
+    public func setSimPinEnabled(
+        ip: String,
+        enabled: Bool,
+        currentPin: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let gen = sessionGeneration
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var wa = authed.waVersion
+        var cr = authed.crVersion
+
+        let run: () async throws -> Void = {
+            let wirePin = try await self.encryptPinForWire(currentPin, ip: ip, isMU3353: authed.isMU3353, wa: &wa, cr: &cr, expectedGen: gen)
+            try await self.executeSignedWrite(
+                ip: ip,
+                pairs: [
+                    ("isTest", "false"),
+                    ("goformId", enabled ? "ENABLE_PIN" : "DISABLE_PIN"),
+                    ("OldPinNumber", wirePin)
+                ],
+                allowUnverifiedWrites: allowUnverifiedWrites,
+                preAuth: (wa, cr)
+            )
+        }
+        if authed.isMU3353 {
+            try await withRedEncryptLock(ip: ip) { try await run() }
+        } else {
+            try await run()
+        }
+    }
+
+    public func changeSimPin(
+        ip: String,
+        oldPin: String,
+        newPin: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let gen = sessionGeneration
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var wa = authed.waVersion
+        var cr = authed.crVersion
+
+        let run: () async throws -> Void = {
+            let oldWire = try await self.encryptPinForWire(oldPin, ip: ip, isMU3353: authed.isMU3353, wa: &wa, cr: &cr, expectedGen: gen)
+            let newWire = try await self.encryptPinForWire(newPin, ip: ip, isMU3353: authed.isMU3353, wa: &wa, cr: &cr, expectedGen: gen)
+            try await self.executeSignedWrite(
+                ip: ip,
+                pairs: [
+                    ("isTest", "false"),
+                    ("goformId", "ENABLE_PIN"),
+                    ("OldPinNumber", oldWire),
+                    ("NewPinNumber", newWire)
+                ],
+                allowUnverifiedWrites: allowUnverifiedWrites,
+                preAuth: (wa, cr)
+            )
+        }
+        if authed.isMU3353 {
+            try await withRedEncryptLock(ip: ip) { try await run() }
+        } else {
+            try await run()
+        }
+    }
+
+    // MARK: - Device Speed Limit & Static IP Binding
+
+    private struct StaticAddrItemWire: Decodable {
+        var hostname: FlexibleScalar?
+        var mac: FlexibleScalar?
+        var ip: FlexibleScalar?
+    }
+
+    private struct StaticAddrListWire: Decodable {
+        var current_static_addr_list: [StaticAddrItemWire]?
+    }
+
+    public func fetchDeviceSpeedLimits(
+        ip: String,
+        maxSlots: Int = 16,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> [DeviceSpeedLimitRule] {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let count = max(1, min(32, maxSlots))
+        let keys = (0..<count).map { "userspeedlimit_\($0)" }.joined(separator: ",")
+        let data = try await sendGet(ip: ip, query: "isTest=false&cmd=\(keys)&multi_data=1", isWriteContext: true)
+        guard let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return []
+        }
+        var rules: [DeviceSpeedLimitRule] = []
+        for idx in 0..<count {
+            let raw = (dict["userspeedlimit_\(idx)"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !raw.isEmpty else { continue }
+            let parts = raw.split(separator: ",", omittingEmptySubsequences: false).map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard parts.count >= 4 else { continue }
+            let mac = parts[0]
+            let ipAddr = parts[1]
+            let up = Int(parts[2]) ?? 0
+            let down = Int(parts[3]) ?? 0
+            if !mac.isEmpty || !ipAddr.isEmpty {
+                rules.append(DeviceSpeedLimitRule(index: idx, mac: mac, ip: ipAddr, uploadKBps: up, downloadKBps: down))
+            }
+        }
+        return rules
+    }
+
+    public func setDeviceSpeedLimit(
+        ip: String,
+        mac: String,
+        deviceIp: String,
+        uploadKBps: Int,
+        downloadKBps: Int,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        guard let normalized = MacAddressHelper.normalize(mac) else {
+            throw RouterClientError.writeRejected("无效的 MAC 地址")
+        }
+        let up = max(0, uploadKBps)
+        let down = max(0, downloadKBps)
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "SPEED_CONTROL_ADD"),
+                ("option", "mac"),
+                ("mac", normalized.wireLower),
+                ("ip_addr", deviceIp),
+                ("upload_speed", String(up)),
+                ("download_speed", String(down))
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func deleteDeviceSpeedLimit(
+        ip: String,
+        ruleIndex: Int,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "SPEED_CONTROL_DELETE"),
+                ("delete_id", String(ruleIndex))
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func fetchStaticIpBindings(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> [StaticIpBinding] {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let data = try await sendGet(ip: ip, query: "isTest=false&cmd=current_static_addr_list", isWriteContext: true)
+        let wire = try? jsonDecoder.decode(StaticAddrListWire.self, from: data)
+        return (wire?.current_static_addr_list ?? []).compactMap { item in
+            let mac = item.mac?.trimmed ?? ""
+            let ipAddr = item.ip?.trimmed ?? ""
+            guard !mac.isEmpty, !ipAddr.isEmpty else { return nil }
+            return StaticIpBinding(hostName: item.hostname?.trimmed ?? "", mac: mac, ip: ipAddr)
+        }
+    }
+
+    public func addStaticIpBinding(
+        ip: String,
+        mac: String,
+        staticIp: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        guard let normalized = MacAddressHelper.normalize(mac) else {
+            throw RouterClientError.writeRejected("请输入有效的 MAC 地址（如 AA:BB:CC:DD:EE:FF）")
+        }
+        let trimmedIp = staticIp.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard GatewayIPValidator.isValidRFC1918(trimmedIp) else {
+            throw RouterClientError.writeRejected("请输入有效的局域网 IPv4 地址")
+        }
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "BIND_STATIC_ADDRESS_ADD"),
+                ("mac_address", normalized.wireLower),
+                ("ip_address", trimmedIp)
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func deleteStaticIpBinding(
+        ip: String,
+        mac: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let cleaned = mac.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "BIND_STATIC_ADDRESS_DEL"),
+                ("mac_address", "\(cleaned);")
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    // MARK: - Wi-Fi Advanced, Sleep, Coverage, WPS & NFC
+
+    private struct WifiChipAdvancedItemWire: Decodable {
+        var ChipIndex: FlexibleScalar?
+        var WirelessMode: FlexibleScalar?
+        var CountryCode: FlexibleScalar?
+        var Channel: FlexibleScalar?
+        var BandWidth: FlexibleScalar?
+        var web_chip1_wifi5_compatible_switch: FlexibleScalar?
+        var web_chip2_wifi5_compatible_switch: FlexibleScalar?
+    }
+
+    private struct WifiChipAdvancedListWire: Decodable {
+        var ResponseList: [WifiChipAdvancedItemWire]?
+    }
+
+    private struct WifiWpsItemWire: Decodable {
+        var ChipIndex: FlexibleScalar?
+        var WpsStatus: FlexibleScalar?
+    }
+
+    private struct WifiWpsListWire: Decodable {
+        var ResponseList: [WifiWpsItemWire]?
+    }
+
+    private struct WifiCoverageWire: Decodable {
+        var WiFiCoverage: FlexibleScalar?
+    }
+
+    private struct WifiAdvancedExtraWire: Decodable {
+        var wifi_lbd_enable: FlexibleScalar?
+        var wifi_mbss_isolate: FlexibleScalar?
+        var sysIdleTimeToSleep: FlexibleScalar?
+        var web_wifi_nfc_switch: FlexibleScalar?
+        var web_wifi_nfc_flag: FlexibleScalar?
+    }
+
+    public func fetchWifiAdvanced(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> WifiAdvancedSnapshot {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        async let swTask = optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=queryWiFiModuleSwitch")
+        async let apTask = optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=queryAccessPointInfo")
+        async let advTask = optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=queryWiFiChipAdvancedInfo")
+        async let covTask = optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=queryWiFiCoverage")
+        async let wpsTask = optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=queryWpsStatus")
+        async let extraTask = optionalGetPropagatingCancel(
+            ip: ip,
+            query: "isTest=false&cmd=wifi_lbd_enable,wifi_mbss_isolate,sysIdleTimeToSleep,web_wifi_nfc_switch,web_wifi_nfc_flag&multi_data=1"
+        )
+
+        let swData = try await swTask
+        let apData = try await apTask
+        let advData = try await advTask
+        let covData = try await covTask
+        let wpsData = try await wpsTask
+        let extraData = try await extraTask
+
+        let swWire = swData.flatMap { try? jsonDecoder.decode(WifiModuleSwitchWire.self, from: $0) }
+        let wifiSwitch = swWire?.WiFiModuleSwitch?.trimmed ?? "1"
+        let apList = apData.flatMap { try? jsonDecoder.decode(WifiAccessPointListWire.self, from: $0).ResponseList } ?? []
+        var main24On = false
+        var main5On = false
+        for ap in apList where (ap.AccessPointIndex?.intValue ?? 0) == 0 {
+            if (ap.ChipIndex?.intValue ?? 0) == 0 { main24On = ap.AccessPointSwitchStatus?.trimmed == "1" }
+            if (ap.ChipIndex?.intValue ?? 0) == 1 { main5On = ap.AccessPointSwitchStatus?.trimmed == "1" }
+        }
+        let chipMode = Self.resolveWifiChipMode(wifiSwitch: wifiSwitch, main24gOn: main24On, main5gOn: main5On)
+
+        let advList = advData.flatMap { try? jsonDecoder.decode(WifiChipAdvancedListWire.self, from: $0).ResponseList } ?? []
+        var chip24: WifiChipAdvancedConfig?
+        var chip5: WifiChipAdvancedConfig?
+        for item in advList {
+            let idx = item.ChipIndex?.intValue ?? 0
+            let cfg = WifiChipAdvancedConfig(
+                chipIndex: idx,
+                wirelessMode: item.WirelessMode?.trimmed ?? "0",
+                countryCode: item.CountryCode?.trimmed ?? "CN",
+                channel: item.Channel?.trimmed ?? "0",
+                bandWidth: item.BandWidth?.trimmed ?? "0",
+                wifi5Compatible: idx == 1
+                    ? (item.web_chip2_wifi5_compatible_switch?.trimmed == "1")
+                    : (item.web_chip1_wifi5_compatible_switch?.trimmed == "1")
+            )
+            if idx == 1 { chip5 = cfg } else { chip24 = cfg }
+        }
+
+        let covWire = covData.flatMap { try? jsonDecoder.decode(WifiCoverageWire.self, from: $0) }
+        let covRaw = covWire?.WiFiCoverage?.trimmed ?? "long_mode"
+        let wpsList = wpsData.flatMap { try? jsonDecoder.decode(WifiWpsListWire.self, from: $0).ResponseList } ?? []
+        let wps24 = wpsList.first { ($0.ChipIndex?.intValue ?? 0) == 0 }?.WpsStatus?.trimmed == "1"
+        let wps5 = wpsList.first { ($0.ChipIndex?.intValue ?? 0) == 1 }?.WpsStatus?.trimmed == "1"
+
+        let extra = extraData.flatMap { try? jsonDecoder.decode(WifiAdvancedExtraWire.self, from: $0) }
+        let rawLbd = extra?.wifi_lbd_enable?.trimmed == "1"
+        return WifiAdvancedSnapshot(
+            wifiModuleEnabled: wifiSwitch != "0",
+            bandSteeringEnabled: rawLbd && chipMode == "chip1_2",
+            activeChipMode: chipMode,
+            apMultiIsolation: extra?.wifi_mbss_isolate?.trimmed == "1",
+            chip24g: chip24,
+            chip5g: chip5,
+            sleepDuration: WifiSleepDuration.fromWire(extra?.sysIdleTimeToSleep?.trimmed ?? "0"),
+            coverageRaw: covRaw,
+            coverage: WifiCoverageLevel.fromWire(covRaw),
+            wpsActive24g: wps24,
+            wpsActive5g: wps5,
+            nfcEnabled: extra?.web_wifi_nfc_switch?.trimmed == "1",
+            nfcTarget: NfcTargetAp.fromWire(extra?.web_wifi_nfc_flag?.trimmed ?? "1")
+        )
+    }
+
+    public func setWifiModuleAndBandSteering(
+        ip: String,
+        enabled: Bool,
+        bandSteering: Bool,
+        apMultiIsolation: Bool,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var pairs: [(String, String)] = [
+            ("isTest", "false"),
+            ("goformId", "switchWiFiModule"),
+            ("SwitchOption", enabled ? "1" : "0")
+        ]
+        if enabled {
+            pairs.append(("wifi_lbd_enable", bandSteering ? "1" : "0"))
+            pairs.append(("wifi_mbss_isolate", apMultiIsolation ? "1" : "0"))
+        }
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: pairs,
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+        await waitForWifiModuleReady(ip: ip)
+    }
+
+    public func setWifiChipMode(
+        ip: String,
+        chipEnum: String,
+        guestEnabled: Bool,
+        apMultiIsolation: Bool,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "switchWiFiChip"),
+                ("ChipEnum", chipEnum),
+                ("GuestEnable", guestEnabled ? "1" : "0"),
+                ("wifi_mbss_isolate", apMultiIsolation ? "1" : "0")
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+        await waitForWifiModuleReady(ip: ip)
+    }
+
+    public func updateWifiChipAdvanced(
+        ip: String,
+        config: WifiChipAdvancedConfig,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var pairs: [(String, String)] = [
+            ("isTest", "false"),
+            ("goformId", "setWiFiChipAdvancedInfo"),
+            ("ChipIndex", String(config.chipIndex)),
+            ("WirelessMode", config.wirelessMode),
+            ("CountryCode", config.countryCode),
+            ("Channel", config.channel),
+            ("BandWidth", config.bandWidth)
+        ]
+        if config.chipIndex == 0 {
+            pairs.append(("web_chip1_wifi5_compatible_switch", config.wifi5Compatible ? "1" : "0"))
+        } else {
+            pairs.append(("web_chip2_wifi5_compatible_switch", config.wifi5Compatible ? "1" : "0"))
+        }
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: pairs,
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+        await waitForWifiModuleReady(ip: ip)
+    }
+
+    public func setWifiSleepDuration(
+        ip: String,
+        duration: WifiSleepDuration,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "SET_WIFI_SLEEP_INFO"),
+                ("sysIdleTimeToSleep", duration.rawValue)
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func setWifiCoverage(
+        ip: String,
+        level: WifiCoverageLevel,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "setWiFiCoverage"),
+                ("WiFiCoverage", level.rawValue)
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+        await waitForWifiModuleReady(ip: ip)
+    }
+
+    public func triggerWps(
+        ip: String,
+        chipIndex: Int,
+        accessPointIndex: Int = 0,
+        bandSteering: Bool,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", bandSteering ? "startWps_CAP" : "startWps"),
+                ("ChipIndex", bandSteering ? "9" : String(chipIndex)),
+                ("ActiveWpsAccessPointIndex", String(accessPointIndex)),
+                ("WpsMode", "PBC")
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func updateNfcSettings(
+        ip: String,
+        enabled: Bool,
+        target: NfcTargetAp,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "WIFI_NFC_SET"),
+                ("web_wifi_nfc_switch", enabled ? "1" : "0"),
+                ("web_wifi_nfc_flag", target.rawValue)
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    // MARK: - Device Maintenance, Timed Reboot & OTA
+
+    private struct MaintenanceWire: Decodable {
+        var led_off_mode_switch: FlexibleScalar?
+        var is_support_indicator_light: FlexibleScalar?
+        var reboot_schedule_enable: FlexibleScalar?
+        var reboot_schedule_mode: FlexibleScalar?
+        var reboot_hour1: FlexibleScalar?
+        var reboot_min1: FlexibleScalar?
+        var reboot_hour2: FlexibleScalar?
+        var reboot_min2: FlexibleScalar?
+        var reboot_timeframe_hours1: FlexibleScalar?
+        var reboot_timeframe_hours2: FlexibleScalar?
+        var reboot_dow: FlexibleScalar?
+        var reboot_dod: FlexibleScalar?
+        var new_version_state: FlexibleScalar?
+        var dm_new_version: FlexibleScalar?
+        var dm_description: FlexibleScalar?
+        var dm_last_check_time: FlexibleScalar?
+        var wa_inner_version: FlexibleScalar?
+    }
+
+    private struct OtaAutoSettingWire: Decodable {
+        var UpgMode: FlexibleScalar?
+        var UpgRoamPermission: FlexibleScalar?
+    }
+
+    public func fetchDeviceMaintenance(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> DeviceMaintenanceSnapshot {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        async let mainTask = sendGet(
+            ip: ip,
+            query: "isTest=false&cmd=led_off_mode_switch,is_support_indicator_light,reboot_schedule_enable,reboot_schedule_mode,reboot_hour1,reboot_min1,reboot_hour2,reboot_min2,reboot_timeframe_hours1,reboot_timeframe_hours2,reboot_dow,reboot_dod,new_version_state,dm_new_version,dm_description,dm_last_check_time,wa_inner_version&multi_data=1",
+            isWriteContext: true
+        )
+        async let otaAutoTask = optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=GetUpgAutoSetting")
+        let mainData = try await mainTask
+        let otaAutoData = try await otaAutoTask
+
+        let wire = try jsonDecoder.decode(MaintenanceWire.self, from: mainData)
+        let otaAuto = otaAutoData.flatMap { try? jsonDecoder.decode(OtaAutoSettingWire.self, from: $0) }
+
+        let mode = wire.reboot_schedule_mode?.trimmed == "1" ? "1" : "2"
+        let hour = mode == "1" ? (wire.reboot_hour1?.intValue ?? 3) : (wire.reboot_hour2?.intValue ?? 3)
+        let minute = mode == "1" ? (wire.reboot_min1?.intValue ?? 0) : (wire.reboot_min2?.intValue ?? 0)
+        let timeframe = (mode == "1" ? wire.reboot_timeframe_hours1?.trimmed : wire.reboot_timeframe_hours2?.trimmed) ?? "00-01"
+
+        let schedule = TimedRebootSchedule(
+            enabled: wire.reboot_schedule_enable?.trimmed == "1",
+            mode: mode,
+            hour: hour,
+            minute: minute,
+            dayOfWeek: wire.reboot_dow?.trimmed ?? "1",
+            intervalDays: wire.reboot_dod?.trimmed ?? "1",
+            timeframeHours: timeframe.isEmpty ? "00-01" : timeframe
+        )
+
+        let otaState = wire.new_version_state?.trimmed ?? ""
+        let hasNew = otaState == "1" || otaState == "version_has_new_critical_software" || otaState == "version_has_new_optional_software"
+        let ota = OtaUpdateStatus(
+            currentVersion: wire.wa_inner_version?.trimmed ?? "",
+            state: otaState,
+            hasNewVersion: hasNew,
+            newVersion: wire.dm_new_version?.trimmed ?? "",
+            releaseNotes: wire.dm_description?.trimmed ?? "",
+            autoCheckEnabled: otaAuto?.UpgMode?.trimmed == "1",
+            allowRoamingUpdate: otaAuto?.UpgRoamPermission?.trimmed == "1",
+            lastCheckTime: wire.dm_last_check_time?.trimmed ?? ""
+        )
+
+        return DeviceMaintenanceSnapshot(
+            indicatorLightOn: wire.led_off_mode_switch?.trimmed == "1",
+            supportsIndicatorLight: wire.is_support_indicator_light?.trimmed != "0",
+            timedReboot: schedule,
+            ota: ota
+        )
+    }
+
+    public func setIndicatorLight(
+        ip: String,
+        lightOn: Bool,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "INDICATOR_LIGHT_SETTING"),
+                ("led_off_mode_switch", lightOn ? "1" : "0")
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func saveTimedReboot(
+        ip: String,
+        schedule: TimedRebootSchedule,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let hh = String(schedule.hour)
+        let mm = String(format: "%02d", schedule.minute)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "FIX_TIME_REBOOT_SCHEDULE"),
+                ("reboot_schedule_enable", schedule.enabled ? "1" : "0"),
+                ("reboot_schedule_mode", schedule.mode),
+                ("reboot_hour1", hh),
+                ("reboot_min1", mm),
+                ("reboot_hour2", hh),
+                ("reboot_min2", mm),
+                ("reboot_timeframe_hours1", schedule.timeframeHours),
+                ("reboot_timeframe_hours2", schedule.timeframeHours),
+                ("reboot_dow", schedule.dayOfWeek),
+                ("reboot_dod", schedule.intervalDays)
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func checkOtaUpdate(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> OtaUpdateStatus {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "IF_UPGRADE"),
+                ("select_op", "check"),
+                ("ota_manual_check_roam_state", "1")
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            let snap = try await fetchDeviceMaintenance(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+            let st = snap.ota.state.lowercased()
+            if snap.ota.hasNewVersion || st == "0" || st == "version_no_new_software" || st == "version_checking_failed" || st == "network_unavailable" {
+                return snap.ota
+            }
+        }
+        return try await fetchDeviceMaintenance(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites).ota
+    }
+
+    public func rebootDevice(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "REBOOT_DEVICE")
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func shutdownDevice(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "SHUTDOWN_DEVICE")
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func restoreFactorySettings(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "RESTORE_FACTORY_SETTINGS")
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    // MARK: - Full Web Admin APIs (Detail Info, Offline, Diagnostics, Traffic Alert, SMS Settings)
+
+    private func encryptRedSecretIfNeeded(
+        _ plain: String,
+        ip: String,
+        isMU3353: Bool,
+        wa: inout String,
+        cr: inout String,
+        expectedGen: UInt64
+    ) async throws -> String {
+        guard isMU3353 else { return plain }
+        var key = redEncryptKeyByIP[ip]
+        if key == nil {
+            switch try await negotiateRedEncryptKeyIfNeeded(ip: ip, wa: &wa, cr: &cr, expectedGen: expectedGen, holdingRedLock: true) {
+            case .success(let k): key = k
+            case .failure(let msg): throw RouterClientError.writeRejected("加密信道初始化失败：\(msg)")
+            }
+        }
+        guard let k = key, let enc = ZteCrypto.aes256GcmRedEncrypt(plain, key: k) else {
+            throw RouterClientError.writeRejected("加密敏感参数失败")
+        }
+        return enc
+    }
+
+    private func decryptRedSecretIfNeeded(_ raw: String, ip: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let key = redEncryptKeyByIP[ip], let dec = ZteCrypto.aes256GcmRedDecrypt(trimmed, key: key) {
+            return dec
+        }
+        return trimmed
+    }
+
+    public func fetchDeviceDetailInfo(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> DeviceDetailInfo {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let cmd = "model_name,device_market_name,imei,sim_imsi,sim_iccid,wa_inner_version,hardware_version,web_version,wan_ipaddr,ipv6_wan_ipaddr,prefer_dns_auto,standby_dns_auto,prefer_dns_manual,standby_dns_manual,lan_ipaddr,mac_address,cell_id,lac_code,lte_pci,nr5g_pci,network_type"
+        let data = try await sendGet(ip: ip, query: "isTest=false&cmd=\(cmd)&multi_data=1", isWriteContext: true)
+        let dict = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        func str(_ k: String) -> String {
+            if let s = dict[k] as? String { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if let n = dict[k] as? NSNumber { return n.stringValue }
+            return ""
+        }
+        let dns1 = !str("prefer_dns_auto").isEmpty ? str("prefer_dns_auto") : str("prefer_dns_manual")
+        let dns2 = !str("standby_dns_auto").isEmpty ? str("standby_dns_auto") : str("standby_dns_manual")
+        let pci = !str("nr5g_pci").isEmpty ? str("nr5g_pci") : str("lte_pci")
+        return DeviceDetailInfo(
+            modelName: str("model_name"),
+            marketName: str("device_market_name"),
+            imei: str("imei"),
+            imsi: str("sim_imsi"),
+            iccid: str("sim_iccid"),
+            softwareVersion: str("wa_inner_version"),
+            hardwareVersion: str("hardware_version"),
+            webVersion: str("web_version"),
+            wanIpv4: str("wan_ipaddr"),
+            wanIpv6: str("ipv6_wan_ipaddr"),
+            dnsPrimary: dns1,
+            dnsSecondary: dns2,
+            lanIp: str("lan_ipaddr").isEmpty ? ip : str("lan_ipaddr"),
+            lanMac: str("mac_address"),
+            cellId: str("cell_id"),
+            lac: str("lac_code"),
+            pci: pci,
+            networkType: str("network_type")
+        )
+    }
+
+    private struct OfflineStationWire: Decodable {
+        var hostname: FlexibleScalar?
+        var mac_addr: FlexibleScalar?
+        var ip_addr: FlexibleScalar?
+    }
+
+    private struct OfflineListWire: Decodable {
+        var offline_station_list: [OfflineStationWire]?
+    }
+
+    public func fetchOfflineDevices(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> [OfflineDevice] {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let data = try await sendGet(ip: ip, query: "isTest=false&cmd=offline_station_list", isWriteContext: true)
+        let wire = try? jsonDecoder.decode(OfflineListWire.self, from: data)
+        return (wire?.offline_station_list ?? []).compactMap { item in
+            let mac = item.mac_addr?.trimmed ?? ""
+            guard !mac.isEmpty else { return nil }
+            return OfflineDevice(
+                name: item.hostname?.trimmed ?? "",
+                mac: mac,
+                ip: item.ip_addr?.trimmed ?? ""
+            )
+        }
+    }
+
+    public func runNetworkDiagnostic(
+        ip: String,
+        host: String,
+        mode: DiagToolMode,
+        pingCount: Int = 4,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> String {
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty else {
+            throw RouterClientError.writeRejected("请输入有效的目标域名或 IP 地址")
+        }
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var pairs: [(String, String)] = [
+            ("isTest", "false"),
+            ("goformId", "DIAGLOG"),
+            ("DIAG_URL", cleanHost),
+            ("DIAG_CHECK", mode.rawValue)
+        ]
+        if mode == .ping {
+            pairs.append(contentsOf: [
+                ("ping_count", String(max(1, min(10, pingCount)))),
+                ("ping_type", "0"),
+                ("ping_quiet", "0"),
+                ("ping_size", "32")
+            ])
+        }
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: pairs,
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+        try? await Task.sleep(nanoseconds: 2_500_000_000)
+
+        let endpoint: String
+        switch mode {
+        case .ping: endpoint = "PingMessages"
+        case .traceroute: endpoint = "TracerouteMessages"
+        case .nslookup: endpoint = "NslookupMessages"
+        }
+        guard let url = URL(string: "http://\(ip)/\(endpoint)?_=\(Int(Date().timeIntervalSince1970 * 1000))") else {
+            return "诊断命令已执行，未读取到输出文本。"
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 12
+        req.setValue("http://\(ip)/index.html", forHTTPHeaderField: "Referer")
+        if let cookie = sessionCookieHeaderByIP[ip] {
+            req.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
+        if let (data, _) = try? await transport.send(req, isWrite: true),
+           let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !text.isEmpty {
+            return text
+        }
+        return "诊断指令已提交，请稍后再次点击查看输出。"
+    }
+
+    private struct TrafficAlertWire: Decodable {
+        var flux_data_volume_limit_switch: FlexibleScalar?
+        var flux_data_volume_limit_size: FlexibleScalar?
+        var flux_data_volume_alert_percent: FlexibleScalar?
+        var flux_auto_clear_flow_data_switch: FlexibleScalar?
+        var flux_clear_date: FlexibleScalar?
+        var flux_limited_disconnect: FlexibleScalar?
+    }
+
+    public func fetchTrafficAlertSettings(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> RouterTrafficAlertSettings {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let data = try await sendGet(
+            ip: ip,
+            query: "isTest=false&cmd=flux_data_volume_limit_switch,flux_data_volume_limit_unit,flux_data_volume_limit_size,flux_data_volume_alert_percent,flux_auto_clear_flow_data_switch,flux_clear_date,flux_limited_disconnect&multi_data=1",
+            isWriteContext: true
+        )
+        let wire = try jsonDecoder.decode(TrafficAlertWire.self, from: data)
+        let sizeRaw = wire.flux_data_volume_limit_size?.trimmed ?? "100_1024"
+        let limitGB: Double
+        if sizeRaw.contains("_") {
+            let parts = sizeRaw.split(separator: "_")
+            let val = Double(parts.first ?? "0") ?? 0
+            let unit = Int(parts.last ?? "1024") ?? 1024
+            limitGB = unit == 1 ? (val / 1024.0) : (unit == 1_048_576 ? val * 1024.0 : val)
+        } else {
+            limitGB = Double(sizeRaw) ?? 100
+        }
+        return RouterTrafficAlertSettings(
+            enabled: wire.flux_data_volume_limit_switch?.trimmed == "1",
+            limitGB: max(0, limitGB),
+            alertPercent: wire.flux_data_volume_alert_percent?.intValue ?? 80,
+            autoClearEnabled: wire.flux_auto_clear_flow_data_switch?.trimmed == "on" || wire.flux_auto_clear_flow_data_switch?.trimmed == "1",
+            clearDay: wire.flux_clear_date?.intValue ?? 1,
+            disconnectWhenOverLimit: wire.flux_limited_disconnect?.trimmed == "1"
+        )
+    }
+
+    public func saveTrafficAlertSettings(
+        ip: String,
+        settings: RouterTrafficAlertSettings,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let gbVal = String(format: "%.0f", max(1, settings.limitGB.rounded()))
+        var pairs: [(String, String)] = [
+            ("isTest", "false"),
+            ("goformId", "DATA_LIMIT_SETTING"),
+            ("flux_data_volume_limit_switch", settings.enabled ? "1" : "0"),
+            ("flux_auto_clear_flow_data_switch", settings.autoClearEnabled ? "on" : "off"),
+            ("flux_limited_disconnect", settings.disconnectWhenOverLimit ? "1" : "0")
+        ]
+        if settings.enabled {
+            pairs.append(contentsOf: [
+                ("flux_data_volume_limit_unit", "data"),
+                ("flux_data_volume_limit_size", "\(gbVal)_1024"),
+                ("flux_data_volume_alert_percent", String(settings.alertPercent))
+            ])
+        }
+        if settings.autoClearEnabled {
+            pairs.append(("flux_clear_date", String(settings.clearDay)))
+        }
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: pairs,
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    private struct SmsSettingWire: Decodable {
+        var sms_para_sca: FlexibleScalar?
+        var sms_para_status_report: FlexibleScalar?
+        var sms_para_validity_period: FlexibleScalar?
+    }
+
+    public func fetchSmsCenterSettings(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> SmsCenterSettings {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let data = try await sendGet(ip: ip, query: "isTest=false&cmd=sms_parameter_info", isWriteContext: true)
+        let wire = try jsonDecoder.decode(SmsSettingWire.self, from: data)
+        let validity: SmsValidityPeriod
+        switch wire.sms_para_validity_period?.intValue ?? 167 {
+        case 143: validity = .twelveHours
+        case 167: validity = .oneDay
+        case 173: validity = .oneWeek
+        case 244, 255: validity = .largest
+        default: validity = .oneDay
+        }
+        return SmsCenterSettings(
+            centerNumber: wire.sms_para_sca?.trimmed ?? "",
+            validity: validity,
+            deliveryReport: wire.sms_para_status_report?.trimmed == "1"
+        )
+    }
+
+    public func saveSmsCenterSettings(
+        ip: String,
+        settings: SmsCenterSettings,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "SET_MESSAGE_CENTER"),
+                ("save_time", settings.validity.rawValue),
+                ("MessageCenter", settings.centerNumber.trimmingCharacters(in: .whitespacesAndNewlines)),
+                ("status_save", settings.deliveryReport ? "1" : "0"),
+                ("save_location", "native"),
+                ("notCallback", "true")
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    // MARK: - APN, Manual Network Scan & Cell Lock
+
+    public func fetchApnSettings(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> ApnSettingsSnapshot {
+        let gen = sessionGeneration
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var wa = authed.waVersion
+        var cr = authed.crVersion
+        if authed.isMU3353 && redEncryptKeyByIP[ip] == nil {
+            _ = try await negotiateRedEncryptKeyIfNeeded(ip: ip, wa: &wa, cr: &cr, expectedGen: gen)
+        }
+        let cfgKeys = (0..<12).map { "APN_config\($0)" }.joined(separator: ",")
+        let query = "isTest=false&cmd=apn_mode,apn_Current_index,apn_num_preset,\(cfgKeys)&multi_data=1"
+        let data = try await sendGet(ip: ip, query: query, isWriteContext: true)
+        let dict = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+
+        let isManual = ((dict["apn_mode"] as? String) ?? "").lowercased() == "manual"
+        let activeIdx = Int((dict["apn_Current_index"] as? String) ?? "0") ?? 0
+        let presetCount = Int((dict["apn_num_preset"] as? String) ?? "0") ?? 0
+
+        var profiles: [ApnProfile] = []
+        for idx in 0..<12 {
+            let raw = ((dict["APN_config\(idx)"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { continue }
+            let parts = raw.split(separator: "$", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count >= 2 else { continue }
+            let name = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            let apn = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty || !apn.isEmpty else { continue }
+            let pdp = parts.count > 10 && !parts[10].isEmpty ? parts[10] : "IPv4v6"
+            let auth = parts.count > 4 && !parts[4].isEmpty ? parts[4].lowercased() : "none"
+            let user = parts.count > 5 ? parts[5] : ""
+            let pwd = parts.count > 6 ? decryptRedSecretIfNeeded(parts[6], ip: ip) : ""
+            profiles.append(ApnProfile(
+                index: idx,
+                profileName: name.isEmpty ? "APN \(idx + 1)" : name,
+                apn: apn,
+                pdpType: pdp,
+                authMode: auth,
+                username: user,
+                password: pwd,
+                isDefault: idx == activeIdx,
+                isPreset: idx < presetCount
+            ))
+        }
+        return ApnSettingsSnapshot(isManualMode: isManual, activeIndex: activeIdx, profiles: profiles)
+    }
+
+    public func setDefaultApn(
+        ip: String,
+        manualMode: Bool,
+        profile: ApnProfile?,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var pairs: [(String, String)] = [
+            ("isTest", "false"),
+            ("goformId", "APN_PROC_EX"),
+            ("apn_mode", manualMode ? "manual" : "auto")
+        ]
+        if manualMode, let profile {
+            pairs.append(contentsOf: [
+                ("apn_action", "set_default"),
+                ("set_default_flag", "1"),
+                ("apn_pdp_type", profile.pdpType),
+                ("index", String(profile.index))
+            ])
+        }
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: pairs,
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func saveApnProfile(
+        ip: String,
+        profile: ApnProfile,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let cleanName = profile.profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanApn = profile.apn.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty, !cleanApn.isEmpty else {
+            throw RouterClientError.writeRejected("配置文件名和 APN 名称不能为空")
+        }
+        let gen = sessionGeneration
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var wa = authed.waVersion
+        var cr = authed.crVersion
+
+        let run: () async throws -> Void = {
+            let wirePwd = profile.password.isEmpty ? "" : try await self.encryptRedSecretIfNeeded(
+                profile.password, ip: ip, isMU3353: authed.isMU3353, wa: &wa, cr: &cr, expectedGen: gen
+            )
+            var pairs: [(String, String)] = [
+                ("isTest", "false"),
+                ("goformId", "APN_PROC_EX"),
+                ("apn_action", "save"),
+                ("apn_mode", "manual"),
+                ("profile_name", cleanName),
+                ("apn_wan_dial", "*99#"),
+                ("apn_select", "manual"),
+                ("apn_pdp_type", profile.pdpType),
+                ("apn_pdp_select", "auto"),
+                ("apn_pdp_addr", ""),
+                ("index", String(profile.index)),
+                ("apn_wan_apn", cleanApn),
+                ("apn_ppp_auth_mode", profile.authMode),
+                ("apn_ppp_username", profile.username),
+                ("apn_ppp_passwd", wirePwd),
+                ("dns_mode", "auto"),
+                ("prefer_dns_manual", ""),
+                ("standby_dns_manual", "")
+            ]
+            if profile.pdpType == "IPv4v6" || profile.pdpType == "IPv6" {
+                pairs.append(contentsOf: [
+                    ("apn_ipv6_wan_apn", cleanApn),
+                    ("apn_ipv6_ppp_auth_mode", profile.authMode),
+                    ("apn_ipv6_ppp_username", profile.username),
+                    ("apn_ipv6_ppp_passwd", wirePwd),
+                    ("ipv6_dns_mode", "auto"),
+                    ("ipv6_prefer_dns_manual", ""),
+                    ("ipv6_standby_dns_manual", "")
+                ])
+            }
+            try await self.executeSignedWrite(
+                ip: ip,
+                pairs: pairs,
+                allowUnverifiedWrites: allowUnverifiedWrites,
+                preAuth: (wa, cr)
+            )
+        }
+        if authed.isMU3353 {
+            try await withRedEncryptLock(ip: ip) { try await run() }
+        } else {
+            try await run()
+        }
+    }
+
+    public func deleteApnProfile(
+        ip: String,
+        index: Int,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "APN_PROC_EX"),
+                ("apn_action", "delete"),
+                ("apn_mode", "manual"),
+                ("index", String(index))
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    private struct NetworkScanWire: Decodable {
+        var m_netselect_status: FlexibleScalar?
+        var network_m_netselect_contents: FlexibleScalar?
+    }
+
+    public func scanAvailableNetworks(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> [ScannedNetworkItem] {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "SCAN_FOR_NETWORK")
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+        let deadline = Date().addingTimeInterval(35)
+        while Date() < deadline {
+            try await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let data = try? await sendGet(ip: ip, query: "isTest=false&cmd=m_netselect_status,network_m_netselect_contents&multi_data=1", isWriteContext: true),
+                  let wire = try? jsonDecoder.decode(NetworkScanWire.self, from: data) else { continue }
+            let status = wire.m_netselect_status?.trimmed ?? ""
+            if status == "manual_selecting" { continue }
+            let contents = wire.network_m_netselect_contents?.trimmed ?? ""
+            guard !contents.isEmpty else { return [] }
+            let entries = contents.split(separator: ";").map(String.init)
+            var result: [ScannedNetworkItem] = []
+            for entry in entries {
+                let cols = entry.split(separator: ",", omittingEmptySubsequences: false).map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                guard cols.count >= 4, let rat = Int(cols[3]) else { continue }
+                result.append(ScannedNetworkItem(status: cols[0], operatorName: cols[1], plmn: cols[2], rat: rat))
+            }
+            return result
+        }
+        throw RouterClientError.operationTimedOut
+    }
+
+    public func registerManualNetwork(
+        ip: String,
+        plmn: String,
+        rat: Int,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "SET_NETWORK"),
+                ("NetworkNumber", plmn),
+                ("Rat", String(rat))
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    private struct CellLockWire: Decodable {
+        var lte_pci_lock: FlexibleScalar?
+        var lte_earfcn_lock: FlexibleScalar?
+        var nr5g_cell_lock: FlexibleScalar?
+    }
+
+    public func fetchCellLockSettings(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> CellLockSettings {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let data = try await sendGet(
+            ip: ip,
+            query: "isTest=false&cmd=lte_pci_lock,lte_earfcn_lock,nr5g_cell_lock&multi_data=1",
+            isWriteContext: true
+        )
+        let wire = try jsonDecoder.decode(CellLockWire.self, from: data)
+        let nrParts = (wire.nr5g_cell_lock?.trimmed ?? "").split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+        return CellLockSettings(
+            ltePci: wire.lte_pci_lock?.trimmed ?? "",
+            lteEarfcn: wire.lte_earfcn_lock?.trimmed ?? "",
+            nrPci: nrParts.count > 0 ? nrParts[0] : "",
+            nrEarfcn: nrParts.count > 1 ? nrParts[1] : "",
+            nrBand: nrParts.count > 2 ? nrParts[2] : "",
+            nrScs: nrParts.count > 3 ? nrParts[3] : ""
+        )
+    }
+
+    public func saveLteCellLock(
+        ip: String,
+        pci: String,
+        earfcn: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "LTE_LOCK_CELL_SET"),
+                ("lte_pci_lock", pci.trimmingCharacters(in: .whitespacesAndNewlines)),
+                ("lte_earfcn_lock", earfcn.trimmingCharacters(in: .whitespacesAndNewlines))
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func saveNr5gCellLock(
+        ip: String,
+        pci: String,
+        earfcn: String,
+        band: String,
+        scs: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let p = pci.trimmingCharacters(in: .whitespacesAndNewlines)
+        let e = earfcn.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = band.trimmingCharacters(in: .whitespacesAndNewlines)
+        let s = scs.trimmingCharacters(in: .whitespacesAndNewlines)
+        let combined = (p.isEmpty && e.isEmpty && b.isEmpty) ? ",,," : "\(p),\(e),\(b),\(s)"
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "NR5G_LOCK_CELL_SET"),
+                ("nr5g_cell_lock", combined)
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    // MARK: - LAN/DHCP, Admin Password & WatchDog
+
+    private struct LanDhcpWire: Decodable {
+        var lan_ipaddr: FlexibleScalar?
+        var lan_netmask: FlexibleScalar?
+        var mac_address: FlexibleScalar?
+        var dhcpEnabled: FlexibleScalar?
+        var dhcpStart: FlexibleScalar?
+        var dhcpEnd: FlexibleScalar?
+        var dhcpLease_hour: FlexibleScalar?
+        var mtu: FlexibleScalar?
+        var tcp_mss: FlexibleScalar?
+    }
+
+    public func fetchLanDhcpSettings(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> LanDhcpSettings {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let data = try await sendGet(
+            ip: ip,
+            query: "isTest=false&cmd=lan_ipaddr,lan_netmask,mac_address,dhcpEnabled,dhcpStart,dhcpEnd,dhcpLease_hour,mtu,tcp_mss&multi_data=1",
+            isWriteContext: true
+        )
+        let wire = try jsonDecoder.decode(LanDhcpWire.self, from: data)
+        return LanDhcpSettings(
+            ipAddress: wire.lan_ipaddr?.trimmed ?? ip,
+            subnetMask: wire.lan_netmask?.trimmed ?? "255.255.255.0",
+            macAddress: wire.mac_address?.trimmed ?? "",
+            dhcpEnabled: wire.dhcpEnabled?.trimmed != "0" && wire.dhcpEnabled?.trimmed.uppercased() != "DISABLE",
+            dhcpStart: wire.dhcpStart?.trimmed ?? "192.168.0.100",
+            dhcpEnd: wire.dhcpEnd?.trimmed ?? "192.168.0.200",
+            dhcpLeaseHours: wire.dhcpLease_hour?.intValue ?? 24,
+            mtu: wire.mtu?.intValue ?? 1500,
+            mss: wire.tcp_mss?.intValue ?? 1460
+        )
+    }
+
+    public func saveLanDhcpSettings(
+        ip: String,
+        settings: LanDhcpSettings,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        guard GatewayIPValidator.isValidRFC1918(settings.ipAddress) else {
+            throw RouterClientError.writeRejected("LAN IP 必须是有效的私有局域网 IPv4 地址")
+        }
+        if settings.dhcpEnabled {
+            guard GatewayIPValidator.isValidRFC1918(settings.dhcpStart),
+                  GatewayIPValidator.isValidRFC1918(settings.dhcpEnd) else {
+                throw RouterClientError.writeRejected("DHCP 起止 IP 地址无效")
+            }
+        }
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var pairs: [(String, String)] = [
+            ("isTest", "false"),
+            ("goformId", "DHCP_SETTING"),
+            ("lanIp", settings.ipAddress),
+            ("lanNetmask", settings.subnetMask),
+            ("lanDhcpType", settings.dhcpEnabled ? "SERVER" : "DISABLE"),
+            ("dhcp_reboot_flag", "1"),
+            ("mac_ip_reset", "0")
+        ]
+        if settings.dhcpEnabled {
+            pairs.append(contentsOf: [
+                ("dhcpStart", settings.dhcpStart),
+                ("dhcpEnd", settings.dhcpEnd),
+                ("dhcpLease", String(settings.dhcpLeaseHours))
+            ])
+        }
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: pairs,
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func saveMtuMss(
+        ip: String,
+        mtu: Int,
+        mss: Int,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        guard (576...1500).contains(mtu), (536...1460).contains(mss) else {
+            throw RouterClientError.writeRejected("MTU 范围为 576–1500，MSS 范围为 536–1460")
+        }
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "SET_DEVICE_MTU"),
+                ("mtu", String(mtu)),
+                ("tcp_mss", String(mss))
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func changeAdminPassword(
+        ip: String,
+        oldPassword: String,
+        newPassword: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        guard !oldPassword.isEmpty else {
+            throw RouterClientError.writeRejected("请输入当前管理密码")
+        }
+        guard (1...32).contains(newPassword.count) else {
+            throw RouterClientError.writeRejected("新密码长度应在 1–32 位之间")
+        }
+        let gen = sessionGeneration
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var wa = authed.waVersion
+        var cr = authed.crVersion
+
+        let run: () async throws -> Void = {
+            let oldHash = ZteCrypto.sha256UpperHex(oldPassword)
+            let newWire = try await self.encryptRedSecretIfNeeded(
+                newPassword, ip: ip, isMU3353: authed.isMU3353, wa: &wa, cr: &cr, expectedGen: gen
+            )
+            try await self.executeSignedWrite(
+                ip: ip,
+                pairs: [
+                    ("isTest", "false"),
+                    ("goformId", "CHANGE_PASSWORD"),
+                    ("oldPassword", oldHash),
+                    ("newPassword", newWire)
+                ],
+                allowUnverifiedWrites: allowUnverifiedWrites,
+                preAuth: (wa, cr)
+            )
+        }
+        if authed.isMU3353 {
+            try await withRedEncryptLock(ip: ip) { try await run() }
+        } else {
+            try await run()
+        }
+    }
+
+    private struct WatchDogWire: Decodable {
+        var net_link_detect_enable: FlexibleScalar?
+        var net_link_detect_url: FlexibleScalar?
+        var net_link_detect_time_gap: FlexibleScalar?
+        var net_link_detect_ping_times: FlexibleScalar?
+        var watch_dog_reboot_enable: FlexibleScalar?
+    }
+
+    public func fetchWatchDogSettings(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> WatchDogSettings {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let data = try await sendGet(
+            ip: ip,
+            query: "isTest=false&cmd=net_link_detect_enable,net_link_detect_url,net_link_detect_time_gap,net_link_detect_ping_times,watch_dog_reboot_enable&multi_data=1",
+            isWriteContext: true
+        )
+        let wire = try jsonDecoder.decode(WatchDogWire.self, from: data)
+        return WatchDogSettings(
+            enabled: wire.net_link_detect_enable?.trimmed == "1",
+            detectUrl: wire.net_link_detect_url?.trimmed ?? "www.baidu.com",
+            intervalMinutes: wire.net_link_detect_time_gap?.intValue ?? 5,
+            pingTimes: wire.net_link_detect_ping_times?.intValue ?? 3,
+            rebootOnFail: wire.watch_dog_reboot_enable?.trimmed == "1"
+        )
+    }
+
+    public func saveWatchDogSettings(
+        ip: String,
+        settings: WatchDogSettings,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var pairs: [(String, String)] = [
+            ("isTest", "false"),
+            ("notCallback", "true"),
+            ("goformId", "WATCH_DOG_SWITCH"),
+            ("net_link_detect_enable", settings.enabled ? "1" : "0")
+        ]
+        if settings.enabled {
+            pairs.append(contentsOf: [
+                ("net_link_detect_url", settings.detectUrl.trimmingCharacters(in: .whitespacesAndNewlines)),
+                ("net_link_detect_ping_times", String(settings.pingTimes)),
+                ("net_link_detect_time_gap", String(settings.intervalMinutes)),
+                ("watch_dog_reboot_enable", settings.rebootOnFail ? "1" : "0")
+            ])
+        }
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: pairs,
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    // MARK: - Firewall (DMZ, UPnP, System Security, Port Filter/Forward/Map, URL Filter)
+
+    private struct FirewallSecurityWire: Decodable {
+        var DMZEnable: FlexibleScalar?
+        var DMZIPAddress: FlexibleScalar?
+        var upnpEnabled: FlexibleScalar?
+        var RemoteManagement: FlexibleScalar?
+        var WANPingFilter: FlexibleScalar?
+    }
+
+    public func fetchFirewallSecurity(
+        ip: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws -> FirewallSecuritySettings {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let data = try await sendGet(
+            ip: ip,
+            query: "isTest=false&cmd=DMZEnable,DMZIPAddress,upnpEnabled,RemoteManagement,WANPingFilter&multi_data=1",
+            isWriteContext: true
+        )
+        let wire = try jsonDecoder.decode(FirewallSecurityWire.self, from: data)
+        return FirewallSecuritySettings(
+            dmzEnabled: wire.DMZEnable?.trimmed == "1",
+            dmzIpAddress: wire.DMZIPAddress?.trimmed ?? "",
+            upnpEnabled: wire.upnpEnabled?.trimmed == "1",
+            remoteManagementEnabled: wire.RemoteManagement?.trimmed == "1",
+            wanPingBlocked: wire.WANPingFilter?.trimmed == "1"
+        )
+    }
+
+    public func saveDmz(ip: String, enabled: Bool, dmzIp: String, allowUnverifiedWrites: Bool = false) async throws {
+        let trimmed = dmzIp.trimmingCharacters(in: .whitespacesAndNewlines)
+        if enabled && !GatewayIPValidator.isValidRFC1918(trimmed) {
+            throw RouterClientError.writeRejected("请输入有效的局域网 DMZ 主机 IP 地址")
+        }
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var pairs: [(String, String)] = [
+            ("isTest", "false"),
+            ("goformId", "DMZ_SETTING"),
+            ("DMZEnabled", enabled ? "1" : "0")
+        ]
+        if enabled { pairs.append(("DMZIPAddress", trimmed)) }
+        try await executeSignedWrite(ip: ip, pairs: pairs, allowUnverifiedWrites: allowUnverifiedWrites, preAuth: (authed.waVersion, authed.crVersion))
+    }
+
+    public func saveUpnp(ip: String, enabled: Bool, allowUnverifiedWrites: Bool = false) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [("isTest", "false"), ("goformId", "UPNP_SETTING"), ("upnp_setting_option", enabled ? "1" : "0")],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func saveSystemSecurity(ip: String, remoteManagement: Bool, wanPingBlocked: Bool, allowUnverifiedWrites: Bool = false) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let r = remoteManagement ? "1" : "0"
+        let p = wanPingBlocked ? "1" : "0"
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "FW_SYS"),
+                ("remoteManagementEnabled", r),
+                ("pingFrmWANFilterEnabled", p),
+                ("RemoteManagement", r),
+                ("WANPingFilter", p)
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func fetchPortFilter(ip: String, allowUnverifiedWrites: Bool = false) async throws -> PortFilterSnapshot {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let ruleKeys = (0..<10).map { "IPPortFilterRules_\($0)" }.joined(separator: ",")
+        let data = try await sendGet(ip: ip, query: "isTest=false&cmd=IPPortFilterEnable,DefaultFirewallPolicy,\(ruleKeys)&multi_data=1", isWriteContext: true)
+        let dict = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        var rules: [PortFilterRule] = []
+        for idx in 0..<10 {
+            let raw = ((dict["IPPortFilterRules_\(idx)"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { continue }
+            rules.append(PortFilterRule(index: idx, raw: raw, summary: raw.replacingOccurrences(of: ",", with: " · ")))
+        }
+        return PortFilterSnapshot(
+            enabled: ((dict["IPPortFilterEnable"] as? String) ?? "") == "1",
+            defaultPolicyDrop: ((dict["DefaultFirewallPolicy"] as? String) ?? "") == "1",
+            rules: rules
+        )
+    }
+
+    public func savePortFilterBasic(ip: String, enabled: Bool, defaultPolicyDrop: Bool, allowUnverifiedWrites: Bool = false) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "BASIC_SETTING"),
+                ("portFilterEnabled", enabled ? "1" : "0"),
+                ("defaultFirewallPolicy", defaultPolicyDrop ? "1" : "0")
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func addPortFilterRule(
+        ip: String,
+        mac: String,
+        sourceIp: String,
+        destIp: String,
+        sourcePortStart: String,
+        sourcePortEnd: String,
+        destPortStart: String,
+        destPortEnd: String,
+        protocolType: String,
+        action: String,
+        comment: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "ADD_IP_PORT_FILETER_V4V6"),
+                ("ip_version", "ipv4"),
+                ("mac_address", mac.trimmingCharacters(in: .whitespacesAndNewlines)),
+                ("sip_address", sourceIp.trimmingCharacters(in: .whitespacesAndNewlines)),
+                ("dip_address", destIp.trimmingCharacters(in: .whitespacesAndNewlines)),
+                ("sFromPort", sourcePortStart.trimmingCharacters(in: .whitespacesAndNewlines)),
+                ("sToPort", sourcePortEnd.trimmingCharacters(in: .whitespacesAndNewlines)),
+                ("dFromPort", destPortStart.trimmingCharacters(in: .whitespacesAndNewlines)),
+                ("dToPort", destPortEnd.trimmingCharacters(in: .whitespacesAndNewlines)),
+                ("protocol", protocolType),
+                ("action", action),
+                ("comment", comment.trimmingCharacters(in: .whitespacesAndNewlines))
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func deletePortFilterRule(ip: String, index: Int, allowUnverifiedWrites: Bool = false) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "DEL_IP_PORT_FILETER_V4V6"),
+                ("delete_id", "\(index);"),
+                ("delete_id_v6", "")
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func fetchPortForward(ip: String, allowUnverifiedWrites: Bool = false) async throws -> PortForwardSnapshot {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let ruleKeys = (0..<10).map { "PortForwardRules_\($0)" }.joined(separator: ",")
+        let data = try await sendGet(ip: ip, query: "isTest=false&cmd=PortForwardEnable,\(ruleKeys)&multi_data=1", isWriteContext: true)
+        let dict = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        var rules: [PortForwardRule] = []
+        for idx in 0..<10 {
+            let raw = ((dict["PortForwardRules_\(idx)"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { continue }
+            let p = raw.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+            rules.append(PortForwardRule(
+                index: idx,
+                ipAddress: p.count > 0 ? p[0] : "",
+                portStart: p.count > 1 ? p[1] : "",
+                portEnd: p.count > 2 ? p[2] : "",
+                protocolType: p.count > 3 ? p[3] : "TCP&UDP",
+                comment: p.count > 4 ? p[4] : ""
+            ))
+        }
+        return PortForwardSnapshot(enabled: ((dict["PortForwardEnable"] as? String) ?? "") == "1", rules: rules)
+    }
+
+    public func addPortForwardRule(
+        ip: String,
+        targetIp: String,
+        portStart: String,
+        portEnd: String,
+        protocolType: String,
+        comment: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        guard GatewayIPValidator.isValidRFC1918(targetIp.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw RouterClientError.writeRejected("请输入有效的局域网目标 IP")
+        }
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "FW_FORWARD_ADD"),
+                ("ipAddress", targetIp.trimmingCharacters(in: .whitespacesAndNewlines)),
+                ("portStart", portStart.trimmingCharacters(in: .whitespacesAndNewlines)),
+                ("portEnd", portEnd.trimmingCharacters(in: .whitespacesAndNewlines)),
+                ("protocol", protocolType),
+                ("comment", comment.trimmingCharacters(in: .whitespacesAndNewlines))
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func deletePortForwardRule(ip: String, index: Int, allowUnverifiedWrites: Bool = false) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [("isTest", "false"), ("goformId", "FW_FORWARD_DEL"), ("delete_id", "\(index);")],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func fetchPortMap(ip: String, allowUnverifiedWrites: Bool = false) async throws -> PortMapSnapshot {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let ruleKeys = (0..<10).map { "PortMapRules_\($0)" }.joined(separator: ",")
+        let data = try await sendGet(ip: ip, query: "isTest=false&cmd=PortMapEnable,\(ruleKeys)&multi_data=1", isWriteContext: true)
+        let dict = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        var rules: [PortMapRule] = []
+        for idx in 0..<10 {
+            let raw = ((dict["PortMapRules_\(idx)"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { continue }
+            let p = raw.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+            rules.append(PortMapRule(
+                index: idx,
+                sourcePort: p.count > 0 ? p[0] : "",
+                destIp: p.count > 1 ? p[1] : "",
+                destPort: p.count > 2 ? p[2] : "",
+                protocolType: p.count > 3 ? p[3] : "TCP&UDP",
+                comment: p.count > 4 ? p[4] : ""
+            ))
+        }
+        return PortMapSnapshot(enabled: ((dict["PortMapEnable"] as? String) ?? "") == "1", rules: rules)
+    }
+
+    public func setPortMapEnabled(ip: String, enabled: Bool, allowUnverifiedWrites: Bool = false) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [("isTest", "false"), ("goformId", "ADD_PORT_MAP"), ("portMapEnabled", enabled ? "1" : "0")],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func addPortMapRule(
+        ip: String,
+        sourcePort: String,
+        destIp: String,
+        destPort: String,
+        protocolType: String,
+        comment: String,
+        allowUnverifiedWrites: Bool = false
+    ) async throws {
+        guard GatewayIPValidator.isValidRFC1918(destIp.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw RouterClientError.writeRejected("请输入有效的局域网目标 IP")
+        }
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "ADD_PORT_MAP"),
+                ("portMapEnabled", "1"),
+                ("fromPort", sourcePort.trimmingCharacters(in: .whitespacesAndNewlines)),
+                ("ip_address", destIp.trimmingCharacters(in: .whitespacesAndNewlines)),
+                ("toPort", destPort.trimmingCharacters(in: .whitespacesAndNewlines)),
+                ("protocol", protocolType),
+                ("comment", comment.trimmingCharacters(in: .whitespacesAndNewlines))
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func deletePortMapRule(ip: String, index: Int, allowUnverifiedWrites: Bool = false) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [("isTest", "false"), ("goformId", "DEL_PORT_MAP"), ("delete_id", "\(index);")],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    private struct UrlFilterWire: Decodable {
+        var websURLFilters: FlexibleScalar?
+    }
+
+    public func fetchUrlFilterRules(ip: String, allowUnverifiedWrites: Bool = false) async throws -> [UrlFilterRule] {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let data = try await sendGet(ip: ip, query: "isTest=false&cmd=websURLFilters", isWriteContext: true)
+        let wire = try? jsonDecoder.decode(UrlFilterWire.self, from: data)
+        let raw = wire?.websURLFilters?.trimmed ?? ""
+        guard !raw.isEmpty else { return [] }
+        return raw.split(separator: ";").enumerated().compactMap { idx, item in
+            let url = String(item).trimmingCharacters(in: .whitespacesAndNewlines)
+            return url.isEmpty ? nil : UrlFilterRule(index: idx, url: url)
+        }
+    }
+
+    public func addUrlFilterRule(ip: String, domain: String, allowUnverifiedWrites: Bool = false) async throws {
+        let clean = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { throw RouterClientError.writeRejected("请输入要过滤的域名") }
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [("isTest", "false"), ("goformId", "URL_FILTER_ADD"), ("addURLFilter", clean)],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    public func deleteUrlFilterRule(ip: String, index: Int, allowUnverifiedWrites: Bool = false) async throws {
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [("isTest", "false"), ("goformId", "URL_FILTER_DELETE"), ("url_filter_delete_id", "\(index);")],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
+
+    // MARK: - VPN Client, DDNS & Syslog Level
+
+    private struct VpnClientWire: Decodable {
+        var vpn_type: FlexibleScalar?
+        var vpn_auto_start: FlexibleScalar?
+        var vpn_server_ip: FlexibleScalar?
+        var vpn_account: FlexibleScalar?
+        var vpn_passwd: FlexibleScalar?
+        var vpn_l2tp_passwd: FlexibleScalar?
+        var ipsec_enable: FlexibleScalar?
+        var ipsec_password: FlexibleScalar?
+        var vpn_conn_status: FlexibleScalar?
+    }
+
+    public func fetchVpnClientSettings(ip: String, allowUnverifiedWrites: Bool = false) async throws -> VpnClientSettings {
+        let gen = sessionGeneration
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var wa = authed.waVersion
+        var cr = authed.crVersion
+        if authed.isMU3353 && redEncryptKeyByIP[ip] == nil {
+            _ = try await negotiateRedEncryptKeyIfNeeded(ip: ip, wa: &wa, cr: &cr, expectedGen: gen)
+        }
+        let data = try await sendGet(
+            ip: ip,
+            query: "isTest=false&cmd=vpn_type,vpn_auto_start,vpn_server_ip,vpn_account,vpn_passwd,vpn_l2tp_passwd,ipsec_enable,ipsec_password,vpn_conn_status&multi_data=1",
+            isWriteContext: true
+        )
+        let wire = try jsonDecoder.decode(VpnClientWire.self, from: data)
+        let type = VpnProtocolType(rawValue: (wire.vpn_type?.trimmed ?? "L2TP").uppercased()) ?? .l2tp
+        return VpnClientSettings(
+            vpnType: type,
+            autoStart: wire.vpn_auto_start?.trimmed == "1",
+            serverIp: wire.vpn_server_ip?.trimmed ?? "",
+            account: wire.vpn_account?.trimmed ?? "",
+            password: decryptRedSecretIfNeeded(wire.vpn_passwd?.trimmed ?? "", ip: ip),
+            l2tpSecret: wire.vpn_l2tp_passwd?.trimmed ?? "",
+            ipsecEnabled: wire.ipsec_enable?.trimmed == "1",
+            ipsecPassword: wire.ipsec_password?.trimmed ?? "",
+            connectionStatus: wire.vpn_conn_status?.trimmed ?? ""
+        )
+    }
+
+    public func saveVpnClientSettings(ip: String, settings: VpnClientSettings, allowUnverifiedWrites: Bool = false) async throws {
+        let gen = sessionGeneration
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var wa = authed.waVersion
+        var cr = authed.crVersion
+
+        let run: () async throws -> Void = {
+            let wirePwd = settings.password.isEmpty ? "" : try await self.encryptRedSecretIfNeeded(
+                settings.password, ip: ip, isMU3353: authed.isMU3353, wa: &wa, cr: &cr, expectedGen: gen
+            )
+            var pairs: [(String, String)] = [
+                ("isTest", "false"),
+                ("goformId", "VPN_CLIENT_SET"),
+                ("vpn_type", settings.vpnType.rawValue),
+                ("vpn_auto_start", settings.autoStart ? "1" : "0"),
+                ("vpn_server_ip", settings.serverIp.trimmingCharacters(in: .whitespacesAndNewlines)),
+                ("vpn_account", settings.account.trimmingCharacters(in: .whitespacesAndNewlines)),
+                ("vpn_passwd", wirePwd)
+            ]
+            if settings.vpnType == .l2tp {
+                pairs.append(contentsOf: [
+                    ("vpn_l2tp_passwd", settings.l2tpSecret),
+                    ("ipsec_enable", settings.ipsecEnabled ? "1" : "0"),
+                    ("ipsec_password", settings.ipsecPassword)
+                ])
+            }
+            try await self.executeSignedWrite(ip: ip, pairs: pairs, allowUnverifiedWrites: allowUnverifiedWrites, preAuth: (wa, cr))
+        }
+        if authed.isMU3353 {
+            try await withRedEncryptLock(ip: ip) { try await run() }
+        } else {
+            try await run()
+        }
+    }
+
+    private struct DdnsWire: Decodable {
+        var DDNS_Enable: FlexibleScalar?
+        var DDNS_Mode: FlexibleScalar?
+        var DDNSProvider: FlexibleScalar?
+        var DDNSAccount: FlexibleScalar?
+        var DDNSPassword: FlexibleScalar?
+        var DDNS: FlexibleScalar?
+        var DDNS_Hash_Value: FlexibleScalar?
+        var getddns_status: FlexibleScalar?
+    }
+
+    public func fetchDdnsSettings(ip: String, allowUnverifiedWrites: Bool = false) async throws -> DdnsSettings {
+        let gen = sessionGeneration
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var wa = authed.waVersion
+        var cr = authed.crVersion
+        if authed.isMU3353 && redEncryptKeyByIP[ip] == nil {
+            _ = try await negotiateRedEncryptKeyIfNeeded(ip: ip, wa: &wa, cr: &cr, expectedGen: gen)
+        }
+        async let paramsTask = sendGet(
+            ip: ip,
+            query: "isTest=false&cmd=DDNS_Enable,DDNS_Mode,DDNSProvider,DDNSAccount,DDNSPassword,DDNS,DDNS_Hash_Value&multi_data=1",
+            isWriteContext: true
+        )
+        async let statusTask = optionalGetPropagatingCancel(ip: ip, query: "isTest=false&cmd=getddns_status")
+        let data = try await paramsTask
+        let stData = try await statusTask
+        let wire = try jsonDecoder.decode(DdnsWire.self, from: data)
+        let stWire = stData.flatMap { try? jsonDecoder.decode(DdnsWire.self, from: $0) }
+
+        let statusText: String
+        switch stWire?.getddns_status?.trimmed ?? "" {
+        case "0": statusText = "注册成功"
+        case "1": statusText = "账号或密码错误"
+        case "2": statusText = "网络异常"
+        case "3": statusText = "正在注册…"
+        case "4": statusText = "未注册"
+        case "5": statusText = "注册失败"
+        default: statusText = ""
+        }
+        let account = decryptRedSecretIfNeeded(wire.DDNSAccount?.trimmed ?? "", ip: ip).trimmingCharacters(in: .whitespaces)
+        let password = decryptRedSecretIfNeeded(wire.DDNSPassword?.trimmed ?? "", ip: ip).trimmingCharacters(in: .whitespaces)
+        let domain = (wire.DDNS?.trimmed ?? "").trimmingCharacters(in: .whitespaces)
+        let provider = wire.DDNSProvider?.trimmed ?? "dyndns.org"
+        return DdnsSettings(
+            enabled: wire.DDNS_Enable?.trimmed == "1",
+            mode: wire.DDNS_Mode?.trimmed ?? "manual",
+            provider: DdnsSettings.providers.contains(provider) ? provider : "dyndns.org",
+            domain: domain,
+            account: account,
+            password: password,
+            hashValueText: wire.DDNS_Hash_Value?.trimmed ?? "",
+            statusText: statusText
+        )
+    }
+
+    public func saveDdnsSettings(ip: String, settings: DdnsSettings, allowUnverifiedWrites: Bool = false) async throws {
+        let gen = sessionGeneration
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        var wa = authed.waVersion
+        var cr = authed.crVersion
+
+        let run: () async throws -> Void = {
+            var pairs: [(String, String)] = [
+                ("isTest", "false"),
+                ("goformId", "DDNS"),
+                ("DDNS_Enable", settings.enabled ? "1" : "0")
+            ]
+            if settings.enabled {
+                let accRaw = settings.account.isEmpty ? " " : settings.account
+                let pwdRaw = settings.password.isEmpty ? " " : settings.password
+                let accWire = try await self.encryptRedSecretIfNeeded(accRaw, ip: ip, isMU3353: authed.isMU3353, wa: &wa, cr: &cr, expectedGen: gen)
+                let pwdWire = try await self.encryptRedSecretIfNeeded(pwdRaw, ip: ip, isMU3353: authed.isMU3353, wa: &wa, cr: &cr, expectedGen: gen)
+                pairs.append(contentsOf: [
+                    ("DDNS_Mode", settings.mode),
+                    ("DDNSProvider", settings.provider),
+                    ("DDNSAccount", accWire),
+                    ("DDNSPassword", pwdWire),
+                    ("DDNS", settings.domain.isEmpty ? " " : settings.domain)
+                ])
+                if settings.provider == "freedns.afraid.org" {
+                    pairs.append(("DDNS_Hash_Value", settings.hashValueText))
+                }
+            }
+            try await self.executeSignedWrite(ip: ip, pairs: pairs, allowUnverifiedWrites: allowUnverifiedWrites, preAuth: (wa, cr))
+        }
+        if authed.isMU3353 {
+            try await withRedEncryptLock(ip: ip) { try await run() }
+        } else {
+            try await run()
+        }
+    }
+
+    private struct SyslogWire: Decodable {
+        var syslog_level: FlexibleScalar?
+    }
+
+    public func fetchSyslogLevel(ip: String, allowUnverifiedWrites: Bool = false) async throws -> SyslogLevelOption {
+        _ = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let data = try await sendGet(ip: ip, query: "isTest=false&cmd=syslog_level&multi_data=1", isWriteContext: true)
+        let wire = try jsonDecoder.decode(SyslogWire.self, from: data)
+        return SyslogLevelOption.fromWire(wire.syslog_level?.trimmed ?? "OTHER")
+    }
+
+    public func saveSyslogLevel(ip: String, level: SyslogLevelOption, allowUnverifiedWrites: Bool = false) async throws {
+        guard level != .other else { return }
+        let authed = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        try await executeSignedWrite(
+            ip: ip,
+            pairs: [
+                ("isTest", "false"),
+                ("goformId", "SYSLOG_LEVEL_SET"),
+                ("syslog_level", level.rawValue)
+            ],
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: (authed.waVersion, authed.crVersion)
+        )
+    }
 }

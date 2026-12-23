@@ -234,6 +234,8 @@ public enum TelemetryParser {
         "sim_smart_switch_enabled",
         "sim_iccid",
         "ThermSensorTemp_0",
+        "wifi_chip_temp",
+        "pm_sensor_mdm",
         "flux_realtime_rx_thrpt",
         "flux_realtime_tx_thrpt",
         "flux_monthly_rx_bytes",
@@ -1083,6 +1085,10 @@ public enum TelemetryParser {
         let cpuTemp = parseMultiModelTemperature(wire.string("cpu_temperature"))
             ?? parseMultiModelTemperature(wire.string("cpu_temp"))
             ?? parseMultiModelTemperature(wire.string("ThermSensorTemp_0"))
+            ?? parseMultiModelTemperature(wire.string("wifi_chip_temp"))
+            ?? parseMultiModelTemperature(wire.string("pm_sensor_mdm"))
+            ?? parseMultiModelTemperature(wire.string("pm_modem_5g"))
+            ?? parseMultiModelTemperature(wire.string("modem_temp"))
         let thermalLevel = classifyThermal(cpuTemp)
 
         let radio = parseRadioMetrics(wire: wire, isMU3356FastPath: false)

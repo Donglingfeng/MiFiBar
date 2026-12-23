@@ -653,3 +653,127 @@ public enum ZteDateFormatter {
         return String(format: "%02d;%02d;%02d;%02d;%02d;%02d;%@", yy, mm, dd, hh, mi, ss, tzPart)
     }
 }
+
+// MARK: - Wi-Fi Config Validation & QR Payload
+
+public enum WifiConfigValidator {
+    public enum ValidationError: LocalizedError, Equatable, Sendable {
+        case emptySsid
+        case ssidTooLong(maxBytes: Int)
+        case ssidControlCharacters
+        case passwordTooShort(min: Int)
+        case passwordTooLong(max: Int)
+        case passwordInvalidCharacters
+        case maxStationsBelowConnected(connected: Int)
+        case maxStationsExceedsTotal(limit: Int)
+
+        public var errorDescription: String? {
+            switch self {
+            case .emptySsid:
+                return "Wi-Fi 名称不能为空"
+            case .ssidTooLong(let maxBytes):
+                return "Wi-Fi 名称不能超过 \(maxBytes) 字节"
+            case .ssidControlCharacters:
+                return "Wi-Fi 名称不能包含控制字符或换行"
+            case .passwordTooShort(let min):
+                return "Wi-Fi 密码至少需要 \(min) 位字符"
+            case .passwordTooLong(let max):
+                return "Wi-Fi 密码不能超过 \(max) 位字符"
+            case .passwordInvalidCharacters:
+                return "Wi-Fi 密码仅支持可见 ASCII 字符（不含中文或控制字符）"
+            case .maxStationsBelowConnected(let connected):
+                return "最大接入数不能小于当前已连接的 \(connected) 台设备"
+            case .maxStationsExceedsTotal(let limit):
+                return "主 Wi-Fi 与客人 Wi-Fi 的最大接入数之和不能超过 \(limit)"
+            }
+        }
+    }
+
+    public static func validateSsid(_ raw: String) -> Result<String, Error> {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .failure(ValidationError.emptySsid)
+        }
+        guard trimmed.utf8.count <= 32 else {
+            return .failure(ValidationError.ssidTooLong(maxBytes: 32))
+        }
+        for scalar in trimmed.unicodeScalars {
+            if scalar.value < 0x20 || scalar.value == 0x7F || scalar.properties.generalCategory == .control {
+                return .failure(ValidationError.ssidControlCharacters)
+            }
+        }
+        return .success(trimmed)
+    }
+
+    public static func validatePassword(_ raw: String, securityMode: WifiSecurityMode) -> Result<String, Error> {
+        guard securityMode.requiresPassword else {
+            return .success("")
+        }
+        guard raw.count >= 8 else {
+            return .failure(ValidationError.passwordTooShort(min: 8))
+        }
+        guard raw.count <= 63 else {
+            return .failure(ValidationError.passwordTooLong(max: 63))
+        }
+        for scalar in raw.unicodeScalars {
+            if scalar.value < 0x20 || scalar.value > 0x7E {
+                return .failure(ValidationError.passwordInvalidCharacters)
+            }
+        }
+        return .success(raw)
+    }
+
+    public static func validateMaxStations(
+        _ requested: Int,
+        connectedCount: Int,
+        siblingMaxStations: Int,
+        totalLimit: Int,
+        enforceSumLimit: Bool
+    ) -> Result<Int, Error> {
+        if requested < max(1, connectedCount) {
+            return .failure(ValidationError.maxStationsBelowConnected(connected: connectedCount))
+        }
+        if enforceSumLimit && requested + max(0, siblingMaxStations) > totalLimit {
+            return .failure(ValidationError.maxStationsExceedsTotal(limit: totalLimit))
+        }
+        return .success(requested)
+    }
+
+    public static func escapeQrField(_ raw: String) -> String {
+        var out = ""
+        out.reserveCapacity(raw.count)
+        for ch in raw {
+            switch ch {
+            case "\\", ";", ",", "\"", ":":
+                out.append("\\")
+                out.append(ch)
+            default:
+                out.append(ch)
+            }
+        }
+        return out
+    }
+
+    public static func wifiQrPayload(
+        ssid: String,
+        password: String,
+        securityMode: WifiSecurityMode,
+        hidden: Bool
+    ) -> String {
+        let escapedSsid = escapeQrField(ssid)
+        let hiddenFlag = hidden ? "true" : "false"
+        if securityMode.requiresPassword {
+            let escapedPwd = escapeQrField(password)
+            return "WIFI:T:\(securityMode.qrTypeToken);S:\(escapedSsid);P:\(escapedPwd);H:\(hiddenFlag);;"
+        }
+        return "WIFI:T:nopass;S:\(escapedSsid);H:\(hiddenFlag);;"
+    }
+
+    public static func formatRemainingTime(_ seconds: Int) -> String {
+        let clamped = max(0, seconds)
+        let hours = clamped / 3600
+        let minutes = (clamped % 3600) / 60
+        let secs = clamped % 60
+        return String(format: "%02d:%02d:%02d", hours, minutes, secs)
+    }
+}

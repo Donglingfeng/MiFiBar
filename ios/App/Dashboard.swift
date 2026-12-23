@@ -1,4 +1,5 @@
 import SwiftUI
+import WidgetKit
 
 enum Page: Hashable { case home, radio, inbox, clients, settings }
 
@@ -18,21 +19,40 @@ final class Dashboard: ObservableObject {
     @Published private(set) var samples: [Sample] = []
     @Published private(set) var messages: [SmsItem] = []
     @Published private(set) var clients: [ConnectedDevice] = []
+    @Published private(set) var blockedClients: [BlockedDevice] = []
+    @Published private(set) var speedLimits: [DeviceSpeedLimitRule] = []
     @Published private(set) var capacity = (used: 0, total: 0)
     @Published private(set) var updated: Date?
     @Published private(set) var busy = false
     @Published private(set) var unlocked = false
+    @Published private(set) var switchingSim: SimCardOption?
+    @Published private(set) var wifi: WifiSettingsSnapshot?
+    @Published private(set) var wifiLoading = false
+    @Published private(set) var wifiError: String?
     @Published var failure: String?
     @Published var notice: String?
     private let ledger = TrafficLedgerStore()
     private var credentials: InMemoryCredentialStore
     private var router: RouterClient
     private var generation = 0
+    private var lastUserIpAddr = ""
+    private var autoLoginTriedGeneration = -1
+    private var lastWidgetReload = Date.distantPast
 
     init() {
         let store = InMemoryCredentialStore()
         credentials = store
         router = RouterClient(credentials: store)
+    }
+
+    var autoLoginEnabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: "autoLoginSavedPassword") == nil { return true }
+            return UserDefaults.standard.bool(forKey: "autoLoginSavedPassword")
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "autoLoginSavedPassword")
+        }
     }
 
     var writable: Bool { unlocked && info?.writeSupportTier == .verified && failure == nil }
@@ -45,11 +65,18 @@ final class Dashboard: ObservableObject {
         router = RouterClient(credentials: credentials)
         unlocked = false
         busy = false
+        switchingSim = nil
+        wifi = nil
+        wifiLoading = false
+        wifiError = nil
         info = nil
         traffic = nil
         samples = []
         messages = []
         clients = []
+        blockedClients = []
+        speedLimits = []
+        lastUserIpAddr = ""
         capacity = (0, 0)
         updated = nil
         failure = nil
@@ -75,8 +102,15 @@ final class Dashboard: ObservableObject {
             if !password.isEmpty {
                 try credentials.savePassword(password, for: host)
                 unlocked = true
-                if remember { try Vault.save(password, ip: host) }
-                else { try Vault.remove(host) }
+                if remember {
+                    do {
+                        try Vault.save(password, ip: host)
+                    } catch {
+                        notice = "已登录，但保存到钥匙串失败（未签名安装包可能缺少钥匙串权限）。"
+                    }
+                } else {
+                    try? Vault.remove(host)
+                }
             }
             accept(result)
             if !result.snapshot.isLockedAwaitingReadPassword { page = .home }
@@ -103,9 +137,11 @@ final class Dashboard: ObservableObject {
         }
         failure = nil
         updated = Date()
-        if let down = s.downloadMbps, let up = s.uploadMbps {
+        if let down = s.downloadMbps, let up = s.uploadMbps, down.isFinite, up.isFinite {
             samples.append(Sample(down: down, up: up))
             samples = Array(samples.suffix(40))
+        } else {
+            samples.removeAll()
         }
         ledger.setActiveDeviceScope(ip + "-" + s.modelName)
         ledger.ingestReading(sim: s.activeSim, iccid: result.simIccid,
@@ -113,6 +149,23 @@ final class Dashboard: ObservableObject {
             rxBytes: result.rxBytes, txBytes: result.txBytes,
             monthlyTimeSeconds: result.monthlyTimeSeconds, scheme: s.simSlotScheme)
         traffic = ledger.summary(for: s.activeSim, scheme: s.simSlotScheme)
+
+        let now = updated ?? Date()
+        let pulse = Pulse(s, usedGB: traffic?.usedGB, prefs: IslandDisplayPrefs.load(), at: now)
+        SharedSnapshotStore.save(gateway: ip, device: s.deviceDisplayName, carrier: s.carrierName, pulse: pulse)
+        if now.timeIntervalSince(lastWidgetReload) >= 30 {
+            lastWidgetReload = now
+            WidgetCenter.shared.reloadTimelines(ofKind: "MiFiBar.Status")
+        }
+    }
+
+    func flushWidgetSnapshot() {
+        guard let s = info, failure == nil else { return }
+        let now = updated ?? Date()
+        let pulse = Pulse(s, usedGB: traffic?.usedGB, prefs: IslandDisplayPrefs.load(), at: now)
+        SharedSnapshotStore.save(gateway: ip, device: s.deviceDisplayName, carrier: s.carrierName, pulse: pulse)
+        lastWidgetReload = now
+        WidgetCenter.shared.reloadTimelines(ofKind: "MiFiBar.Status")
     }
 
     func refresh() async {
@@ -122,7 +175,31 @@ final class Dashboard: ObservableObject {
         busy = true
         defer { if token == generation { busy = false } }
         do {
-            let result = try await router.fetchOverview(ip: ip, allowSessionAuth: unlocked)
+            let result: ParsedOverviewResult
+            if !unlocked,
+               autoLoginEnabled,
+               autoLoginTriedGeneration != token,
+               let saved = Vault.read(ip),
+               !saved.isEmpty {
+                autoLoginTriedGeneration = token
+                do {
+                    let authedResult = try await router.verifyGatewayAndOptionalAuth(ip: ip, explicitPassword: saved)
+                    guard token == generation, !Task.isCancelled else { return }
+                    try? credentials.savePassword(saved, for: ip)
+                    #if os(iOS)
+                    SharedCredentialVault.save(saved, ip: ip)
+                    #endif
+                    unlocked = true
+                    result = authedResult
+                } catch {
+                    guard token == generation, !Task.isCancelled else { return }
+                    // Saved password failed (e.g., router password changed); fall back to read-only without looping.
+                    notice = "钥匙串已存密码自动登录失败：\(error.localizedDescription)"
+                    result = try await router.fetchOverview(ip: ip, allowSessionAuth: false)
+                }
+            } else {
+                result = try await router.fetchOverview(ip: ip, allowSessionAuth: unlocked)
+            }
             guard token == generation, !Task.isCancelled else { return }
             accept(result)
             guard failure == nil, selected == page else { return }
@@ -137,6 +214,16 @@ final class Dashboard: ObservableObject {
                     userIpAddr: result.userIpAddr, localIdentity: LocalNetworkIdentity())
                 guard token == generation else { return }
                 clients = devices.online
+                blockedClients = devices.blocked
+                lastUserIpAddr = result.userIpAddr
+                if unlocked {
+                    if let limits = try? await router.fetchDeviceSpeedLimits(ip: ip, allowUnverifiedWrites: info?.writeSupportTier != .verified),
+                       token == generation {
+                        speedLimits = limits
+                    }
+                } else {
+                    speedLimits = []
+                }
             default: break
             }
         } catch {
@@ -144,8 +231,26 @@ final class Dashboard: ObservableObject {
                 failure = error.localizedDescription
                 messages = []
                 clients = []
+                blockedClients = []
+                speedLimits = []
             }
         }
+    }
+
+    func sendMessage(recipient: String, body: String) async throws {
+        guard !busy, writable, page == .inbox, let s = info else {
+            throw RouterClientError.writeRejected("请先确认连接和登录状态。")
+        }
+        guard s.activeSim != nil || s.simSlotScheme == .singlePhysical else {
+            throw RouterClientError.writeRejected("无法确认发送卡，请刷新后重试。")
+        }
+        let token = generation
+        busy = true
+        defer { if generation == token { busy = false } }
+        try await router.sendSms(ip: ip, recipient: recipient, body: body,
+                                 activeSim: s.activeSim, scheme: s.simSlotScheme,
+                                 smsUsed: capacity.used, smsTotal: capacity.total)
+        guard generation == token else { throw CancellationError() }
     }
 
     func write(_ action: (RouterClient, String, OverviewSnapshot) async throws -> Void) async {
@@ -178,5 +283,186 @@ final class Dashboard: ObservableObject {
         guard let s = info, let sim = s.activeSim, gb.isFinite, gb >= 0 else { return }
         ledger.saveQuota(for: sim, scheme: s.simSlotScheme, quotaGB: gb, resetDay: day)
         traffic = ledger.summary(for: sim, scheme: s.simSlotScheme)
+    }
+
+    func updateSavedPasswordPreference(remember: Bool) {
+        if remember {
+            if let activePwd = credentials.readPassword(for: ip), !activePwd.isEmpty {
+                do {
+                    try Vault.save(activePwd, ip: ip)
+                } catch {
+                    notice = "保存密码失败：\(error.localizedDescription)"
+                }
+            }
+        } else {
+            try? Vault.remove(ip)
+        }
+    }
+
+    func trafficSummary(for sim: SimCardOption) -> SimTrafficSummary? {
+        guard let s = info else { return nil }
+        return ledger.summary(for: sim, scheme: s.simSlotScheme)
+    }
+
+    func switchSim(to target: SimCardOption) async {
+        guard !busy, writable, let s = info, s.activeSim != target else { return }
+        let token = generation
+        let scheme = s.simSlotScheme
+        busy = true
+        switchingSim = target
+        do {
+            try await router.switchSim(ip: ip, target: target, scheme: scheme)
+            guard generation == token else { return }
+            switchingSim = nil
+            busy = false
+            await refresh()
+            if generation == token {
+                notice = "已切换至 \(target.shortTitle(for: info?.simSlotScheme ?? scheme))"
+            }
+        } catch {
+            guard generation == token else { return }
+            switchingSim = nil
+            busy = false
+            notice = error.localizedDescription
+            await refresh()
+        }
+    }
+
+    func loadWifiSettings() async {
+        guard unlocked else {
+            wifi = nil
+            wifiError = nil
+            return
+        }
+        guard !wifiLoading else { return }
+        let token = generation
+        let allowUnverified = info?.writeSupportTier != .verified
+        wifiLoading = true
+        wifiError = nil
+        defer { if generation == token { wifiLoading = false } }
+        do {
+            let loaded = try await router.fetchWifiSettings(ip: ip, allowUnverifiedWrites: allowUnverified)
+            guard generation == token else { return }
+            wifi = loaded
+            wifiError = nil
+        } catch {
+            guard generation == token else { return }
+            wifiError = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    func saveGuestWifiSwitch(
+        enabled: Bool,
+        allowAdminAccess: Bool,
+        activeTime: GuestWifiActiveTime
+    ) async -> Bool {
+        guard !busy, writable, let current = wifi else { return false }
+        let token = generation
+        busy = true
+        wifiError = nil
+        do {
+            try await router.updateGuestWifiSwitch(
+                ip: ip,
+                current: current,
+                enabled: enabled,
+                allowAdminAccess: allowAdminAccess,
+                activeTime: activeTime
+            )
+            guard generation == token else { return false }
+            busy = false
+            await loadWifiSettings()
+            if generation == token {
+                notice = enabled ? "客人 Wi-Fi 设置已应用" : "已关闭客人 Wi-Fi"
+            }
+            return true
+        } catch {
+            guard generation == token else { return false }
+            busy = false
+            wifiError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    func saveWifiBand(_ updated: WifiBandConfig) async -> Bool {
+        guard !busy, writable, let current = wifi else { return false }
+        let token = generation
+        busy = true
+        wifiError = nil
+        do {
+            try await router.updateWifiBand(
+                ip: ip,
+                current: current,
+                updated: updated
+            )
+            guard generation == token else { return false }
+            busy = false
+            await loadWifiSettings()
+            if generation == token {
+                notice = updated.isGuest ? "客人 Wi-Fi 配置已保存" : "主 Wi-Fi 配置已保存"
+            }
+            return true
+        } catch {
+            guard generation == token else { return false }
+            busy = false
+            wifiError = error.localizedDescription
+            return false
+        }
+    }
+
+    func blockClient(_ device: ConnectedDevice) async {
+        await write { router, ip, _ in
+            try await router.blockDevice(
+                ip: ip,
+                device: device,
+                userIpAddr: self.lastUserIpAddr,
+                localIdentity: LocalNetworkIdentity()
+            )
+        }
+    }
+
+    func unblockClient(_ device: BlockedDevice) async {
+        await write { router, ip, _ in
+            try await router.unblockDevice(ip: ip, wireMac: device.wireMac)
+        }
+    }
+
+    func speedLimitRule(for device: ConnectedDevice) -> DeviceSpeedLimitRule? {
+        let lower = device.wireMac.lowercased()
+        let displayLower = device.displayMac.lowercased()
+        return speedLimits.first {
+            let m = $0.mac.lowercased()
+            return (m == lower || m == displayLower || $0.ip == device.ip) && $0.isLimited
+        }
+    }
+
+    func runRouterRead<T>(_ action: (RouterClient, String, Bool) async throws -> T) async throws -> T {
+        let allowUnverified = info?.writeSupportTier != .verified
+        return try await action(router, ip, allowUnverified)
+    }
+
+    @discardableResult
+    func runRouterWrite(
+        successNotice: String? = "操作已完成",
+        refreshOverview: Bool = true,
+        _ action: (RouterClient, String) async throws -> Void
+    ) async -> Bool {
+        guard !busy, writable else { return false }
+        let token = generation
+        busy = true
+        do {
+            try await action(router, ip)
+            guard generation == token else { return false }
+            busy = false
+            if let successNotice { notice = successNotice }
+            if refreshOverview { await refresh() }
+            return true
+        } catch {
+            guard generation == token else { return false }
+            busy = false
+            notice = error.localizedDescription
+            return false
+        }
     }
 }

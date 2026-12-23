@@ -1,0 +1,72 @@
+name: iPhone Release
+
+on:
+  push:
+    tags:
+      - 'ios-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的 iOS Git 标签（例如 ios-v0.2.0）'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-ios:
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Validate tag
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^ios-v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: Invalid iOS release tag '$RELEASE_TAG' (expected ios-vX.Y.Z)." >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check gateway, session and traffic handling
+        run: bash ios/test.sh
+
+      - name: Build unsigned iPhone IPA
+        working-directory: ios
+        run: bash build.sh
+
+      - name: Generate IPA SHA256
+        working-directory: ios/build
+        run: shasum -a 256 MiFiBar-unsigned.ipa > MiFiBar-unsigned.ipa.sha256
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG_NOTES="$(git for-each-ref "refs/tags/${RELEASE_TAG}" --format='%(contents)')"
+          if [[ -z "${TAG_NOTES// }" ]]; then
+            TAG_NOTES="MiFiBar iOS ${RELEASE_TAG} 未签名安装包（支持 SideStore / AltStore / Sideloadly 自签安装）。"
+          fi
+          printf '%s\n' "$TAG_NOTES" > release_notes.md
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" \
+              ios/build/MiFiBar-unsigned.ipa \
+              ios/build/MiFiBar-unsigned.ipa.sha256 \
+              --clobber
+            gh release edit "${RELEASE_TAG}" \
+              --title "MiFiBar iOS ${RELEASE_TAG#ios-}" \
+              --notes-file release_notes.md
+          else
+            gh release create "${RELEASE_TAG}" \
+              ios/build/MiFiBar-unsigned.ipa \
+              ios/build/MiFiBar-unsigned.ipa.sha256 \
+              --title "MiFiBar iOS ${RELEASE_TAG#ios-}" \
+              --notes-file release_notes.md
+          fi

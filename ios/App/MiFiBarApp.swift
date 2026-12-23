@@ -1,5 +1,5 @@
+import BackgroundTasks
 import SwiftUI
-import Charts
 import UIKit
 
 @main
@@ -7,6 +7,21 @@ struct MiFiBarApp: App {
     @StateObject private var live = LiveMonitor()
     @StateObject private var model = Dashboard()
     @Environment(\.scenePhase) private var phase
+    @AppStorage("bgRefreshEnabled") private var bgRefreshEnabled = true
+
+    static var bgRefreshTaskID: String {
+        (Bundle.main.bundleIdentifier ?? "xyz.rbxt.MiFiBar") + ".refresh"
+    }
+
+    static func scheduleBackgroundRefresh() {
+        let request = BGAppRefreshTaskRequest(identifier: bgRefreshTaskID)
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+        try? BGTaskScheduler.shared.submit(request)
+    }
+
+    static func cancelBackgroundRefresh() {
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: bgRefreshTaskID)
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -33,15 +48,43 @@ struct MiFiBarApp: App {
                     }
                 }
                 .onChange(of: phase) { _, next in
-                    if next == .background { live.pause(); model.disconnect() }
+                    if next == .background {
+                        model.flushWidgetSnapshot()
+                        live.pause()
+                        model.disconnect()
+                        if bgRefreshEnabled {
+                            Self.scheduleBackgroundRefresh()
+                        } else {
+                            Self.cancelBackgroundRefresh()
+                        }
+                    }
                     if next == .active { live.restore() }
                 }
+        }
+        .backgroundTask(.appRefresh(Self.bgRefreshTaskID)) {
+            let enabled = UserDefaults.standard.object(forKey: "bgRefreshEnabled") == nil
+                ? true
+                : UserDefaults.standard.bool(forKey: "bgRefreshEnabled")
+            if enabled {
+                Self.scheduleBackgroundRefresh()
+            }
+            let gateway = UserDefaults.standard.string(forKey: "gateway")
+            let allowAuto = UserDefaults.standard.object(forKey: "autoLoginSavedPassword") == nil
+                ? true
+                : UserDefaults.standard.bool(forKey: "autoLoginSavedPassword")
+            _ = await SharedTelemetryRefresher.refresh(
+                gateway: gateway,
+                allowSavedAuth: allowAuto,
+                updateLiveActivities: true,
+                reloadWidgets: true
+            )
         }
     }
 }
 
 private struct RootView: View {
     @State private var retry = 0
+    @State private var composing = false
     @EnvironmentObject private var m: Dashboard
     @Environment(\.scenePhase) private var phase
 
@@ -51,14 +94,19 @@ private struct RootView: View {
                 .tabItem { Label("概览", systemImage: "gauge.with.dots.needle.50percent") }.tag(Page.home)
             panel("蜂窝网络") { Radio() }
                 .tabItem { Label("网络", systemImage: "antenna.radiowaves.left.and.right") }.tag(Page.radio)
-            panel("短信") { Inbox() }
+            panel("短信", messaging: true) { Inbox() }
                 .tabItem { Label("短信", systemImage: "message") }.badge(m.info?.unreadSmsCount ?? 0).tag(Page.inbox)
             panel("在线设备") { Clients() }
                 .tabItem { Label("设备", systemImage: "laptopcomputer.and.iphone") }.tag(Page.clients)
             NavigationStack { SettingsPane() }
                 .tabItem { Label("设置", systemImage: "gearshape") }.tag(Page.settings)
         }
-        .tint(.teal)
+        .sheet(isPresented: $composing) {
+            SmsComposerView(initialRecipient: "", isReply: false)
+        }
+        .onChange(of: phase) { _, next in
+            if next == .background { composing = false }
+        }
         .task(id: "\(phase == .active)-\(m.page)-\(retry)") {
             guard phase == .active, m.page != .settings else { return }
             while !Task.isCancelled {
@@ -84,297 +132,65 @@ private struct RootView: View {
         }
     }
 
-    private func panel<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+    private func panel<Content: View>(_ title: String, messaging: Bool = false, @ViewBuilder content: () -> Content) -> some View {
         NavigationStack {
             List {
                 if let failure = m.failure {
-                    Section {
-                        Label("读取失败", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
-                        Text(failure).font(.subheadline)
-                        Text("请连接随身 Wi-Fi，允许本地网络访问，并核对网关地址 \(m.ip)。").foregroundStyle(.secondary)
-                        Button("检查设置") { m.page = .settings }
-                    }.glassRows()
+                    ContentUnavailableView {
+                        Label(m.info?.isLockedAwaitingReadPassword == true ? "需要登录" : "读取失败",
+                              systemImage: m.info?.isLockedAwaitingReadPassword == true ? "lock" : "wifi.exclamationmark")
+                    } description: {
+                        Text(failure)
+                        Text("请确认已连接随身 Wi-Fi，允许本地网络访问，并核对网关 \(m.ip)。")
+                    } actions: {
+                        Button {
+                            Task { await manualRefresh() }
+                        } label: {
+                            if m.busy { ProgressView() } else { Text("重新连接") }
+                        }
+                        .primaryAction().controlSize(.large).disabled(m.busy)
+                        Button("检查设置") { m.page = .settings }.buttonStyle(.borderless)
+                    }
+                    .padding(.vertical, 35).listRowBackground(Color.clear)
                 } else if m.info != nil {
                     content()
-                    if let time = m.updated {
-                        Text("更新于 \(time.formatted(date: .omitted, time: .standard)) · \(m.ip)")
-                            .font(.caption).foregroundStyle(.secondary).listRowBackground(Color.clear)
-                    }
                 } else {
-                    ProgressView("正在连接 \(m.ip)").frame(maxWidth: .infinity).padding().glassRows()
+                    VStack(spacing: 14) {
+                        ProgressView().controlSize(.large)
+                        Text("正在连接随身 Wi-Fi").font(.headline)
+                        Text(m.ip).font(.subheadline).foregroundStyle(.secondary)
+                        Button("检查设置") { m.page = .settings }.buttonStyle(.borderless)
+                    }
+                    .frame(maxWidth: .infinity).padding(.vertical, 64).listRowBackground(Color.clear)
                 }
             }
+            .listSectionSpacing(16)
             .glassPage()
+            .contentMargins(.top, 14, for: .scrollContent)
             .navigationTitle(title)
             .refreshable { await manualRefresh() }
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                if let time = m.updated, m.failure == nil {
+                    ToolbarItem(placement: .principal) {
+                        VStack(spacing: 0) {
+                            Text(title).font(.headline)
+                            Text("更新于 \(time.formatted(date: .omitted, time: .standard))")
+                                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                        }.lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                if messaging && m.info != nil && m.failure == nil {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("写短信", systemImage: "square.and.pencil") { composing = true }
+                            .primaryAction()
+                            .disabled(!InboxWriteState(dashboard: m).canCompose || m.busy)
+                    }
+                }
+                ToolbarItem(placement: messaging ? .topBarLeading : .topBarTrailing) {
                     Button("刷新", systemImage: "arrow.clockwise") { Task { await manualRefresh() } }
                         .disabled(m.busy)
                 }
             }
-        }
-    }
-}
-
-private func metric(_ value: Double?, _ unit: String) -> String {
-    guard let value, value.isFinite else { return "—" }
-    return value.formatted(.number.precision(.fractionLength(1))) + " " + unit
-}
-
-private struct Overview: View {
-    @EnvironmentObject private var m: Dashboard
-
-    var body: some View {
-        if let s = m.info {
-            Section {
-                VStack(alignment: .leading, spacing: 16) {
-                    HStack {
-                        Label(s.deviceDisplayName, systemImage: "wifi").font(.headline)
-                        Spacer()
-                        Text(s.networkBadge).bold()
-                    }
-                    Text([s.carrierName, s.primaryBand ?? "", s.pppStatusText].filter { !$0.isEmpty }.joined(separator: " · "))
-                        .font(.subheadline)
-                    HStack {
-                        speed("下载", "arrow.down", s.downloadMbps)
-                        speed("上传", "arrow.up", s.uploadMbps)
-                    }
-                }
-                .padding(18).crystal(26, tinted: true)
-                .listRowInsets(EdgeInsets())
-            }.listRowBackground(Color.clear)
-            Section {
-                HStack {
-                    LiveSwitch()
-                    Spacer()
-                    Text("锁屏 · 灵动岛").font(.caption).foregroundStyle(.secondary)
-                }
-            }.listRowBackground(Color.clear)
-
-            Section("实时速率 · Mbps") {
-                Chart(m.samples) { point in
-                    LineMark(x: .value("时间", point.time), y: .value("速率", point.down))
-                        .foregroundStyle(by: .value("方向", "下载"))
-                    LineMark(x: .value("时间", point.time), y: .value("速率", point.up))
-                        .foregroundStyle(by: .value("方向", "上传"))
-                }
-                .chartForegroundStyleScale(["下载": Color.teal, "上传": Color.orange])
-                .chartXAxis(.hidden).frame(height: 144).padding(.vertical, 8)
-                .overlay { if m.samples.count < 2 { Text("等待速率采样").foregroundStyle(.secondary) } }
-            }.glassRows()
-            if let t = m.traffic {
-                Section("本卡流量 · \(t.cardLabel)") {
-                    LabeledContent("今日", value: metric(t.dailyUsedGB, "GB"))
-                    LabeledContent("本账期", value: metric(t.usedGB, "GB"))
-                    if t.quotaGB > 0 {
-                        ProgressView(value: min(1, max(0, t.progressFraction)))
-                            .tint(t.isOverQuota ? .orange : .teal)
-                        LabeledContent("套餐", value: metric(t.quotaGB, "GB"))
-                    }
-                    if t.hasPossibleGap { Text("离线时可能漏记流量，请以运营商账单为准。").foregroundStyle(.orange) }
-                }.glassRows()
-            }
-            Section("设备状态") {
-                LabeledContent("CPU 温度", value: s.cpuTempC.map { "\($0) °C" } ?? "—")
-                if let battery = s.batteryPercent {
-                    LabeledContent("电池", value: "\(battery)%" + (s.isBatteryCharging ? " · 充电中" : ""))
-                }
-                LabeledContent("固件", value: s.firmwareVersion)
-            }.glassRows()
-        }
-    }
-
-    private func speed(_ title: String, _ icon: String, _ speed: Double?) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Label(title, systemImage: icon).font(.caption)
-            Text(metric(speed, "Mbps")).font(.title3.bold()).monospacedDigit()
-                .lineLimit(1).minimumScaleFactor(0.65)
-        }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-private struct Radio: View {
-    @EnvironmentObject private var m: Dashboard
-    @State private var target: SimCardOption?
-
-    var body: some View {
-        if let s = m.info {
-            Section("无线信号") {
-                signal("RSRP", s.rsrp, "dBm", s.rsrpGrade)
-                signal("SINR", s.sinr, "dB", s.sinrGrade)
-                signal("RSRQ", s.rsrq, "dB", s.rsrqGrade)
-                LabeledContent("频段", value: s.bandSummary)
-                LabeledContent("PCI", value: s.pciText)
-                LabeledContent("调制方式", value: s.modulationSummary)
-            }.glassRows()
-            Section("SIM 卡") {
-                ForEach(s.supportedCards) { sim in
-                    Button {
-                        target = sim
-                    } label: {
-                        HStack {
-                            Text(sim.fullTitle(for: s.simSlotScheme))
-                            Spacer()
-                            if sim == s.activeSim { Image(systemName: "checkmark.circle.fill").foregroundStyle(.teal) }
-                        }
-                    }.disabled(!m.writable || m.busy || sim == s.activeSim || s.supportedCards.count < 2 || s.isDualSimSmartSwitchOn)
-                }
-                if s.isDualSimSmartSwitchOn { Text("智能切卡已开启，请先在设备后台关闭。") }
-                else if !m.writable && s.supportedCards.count > 1 { AccessHint() }
-            }.glassRows()
-            .alert("切换 SIM 卡？", isPresented: Binding(get: { target != nil }, set: { if !$0 { target = nil } }), presenting: target) { sim in
-                Button("切换") {
-                    Task {
-                        await m.write { router, ip, state in
-                            try await router.switchSim(ip: ip, target: sim, scheme: state.simSlotScheme)
-                        }
-                    }
-                }
-                Button("取消", role: .cancel) {}
-            } message: { sim in Text("将使用\(sim.fullTitle(for: s.simSlotScheme))，网络会短暂中断。请保持前台运行。") }
-        }
-    }
-
-    private func signal(_ label: String, _ value: Double?, _ unit: String, _ grade: SignalGrade?) -> some View {
-        LabeledContent(label, value: [metric(value, unit), grade?.rawValue ?? ""].joined(separator: "  "))
-    }
-}
-
-private struct AccessHint: View {
-    @EnvironmentObject private var m: Dashboard
-    var body: some View {
-        if m.info?.writeSupportTier == .verified {
-            Button("前往设置，登录后管理") { m.page = .settings }
-        } else { Text("当前机型仅支持查看").foregroundStyle(.secondary) }
-    }
-}
-
-private struct Inbox: View {
-    @EnvironmentObject private var m: Dashboard
-    @State private var deletion: SmsItem?
-    @State private var composing = false
-
-    var body: some View {
-        Section {
-            if !m.writable { AccessHint() }
-            else if let s = m.info, s.activeSim?.isBuiltInESIM(for: s.simSlotScheme) != true {
-                Button("写短信", systemImage: "square.and.pencil") { composing = true }
-            }
-            if m.capacity.total > 0 {
-                LabeledContent("已用容量", value: "\(m.capacity.used) / \(m.capacity.total)")
-            }
-        }.glassRows()
-        .sheet(isPresented: $composing) { Composer() }
-        Section {
-            if m.messages.isEmpty { Text(m.busy ? "读取中…" : "暂未读到短信").foregroundStyle(.secondary) }
-            ForEach(m.messages) { item in
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        if item.tag == .unread { Circle().fill(.teal).frame(width: 8, height: 8) }
-                        Text(item.number).font(.headline)
-                        Spacer()
-                        Text(item.displayTime).font(.caption).foregroundStyle(.secondary)
-                    }
-                    Text(item.body).textSelection(.enabled)
-                    if let code = item.otpCode {
-                        Button("复制验证码 \(code)", systemImage: "doc.on.doc") {
-                            UIPasteboard.general.setItems([["public.utf8-plain-text": code]],
-                                options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
-                            m.notice = "验证码已复制"
-                        }.buttonStyle(.borderless)
-                    }
-                }
-                .padding(.vertical, 5)
-                .swipeActions(allowsFullSwipe: false) {
-                    if m.writable {
-                        Button("删除", role: .destructive) { deletion = item }.disabled(m.busy)
-                        if item.tag == .unread {
-                            Button("已读") {
-                                Task { await m.write { router, ip, _ in try await router.markSmsRead(ip: ip, id: item.id) } }
-                            }.tint(.blue).disabled(m.busy)
-                        }
-                    }
-                }
-            }
-        }.glassRows()
-        .alert("从设备删除短信？", isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }), presenting: deletion) { item in
-            Button("删除", role: .destructive) {
-                Task { await m.write { router, ip, _ in try await router.deleteSms(ip: ip, id: item.id) } }
-            }
-            Button("取消", role: .cancel) {}
-        } message: { item in Text("与 \(item.number) 的这条短信将无法恢复。") }
-    }
-}
-
-private struct Composer: View {
-    @EnvironmentObject private var m: Dashboard
-    @Environment(\.dismiss) private var dismiss
-    @State private var number = ""
-    @State private var message = ""
-    @State private var confirm = false
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                TextField("收件人", text: $number).keyboardType(.phonePad).glassRows()
-                TextField("短信内容", text: $message, axis: .vertical).lineLimit(4...10).glassRows()
-                Button("发送") { confirm = true }
-                    .actionGlass().disabled(number.isEmpty || message.isEmpty || m.busy || !m.writable).glassRows()
-            }
-            .glassPage()
-            .navigationTitle("写短信")
-            .toolbar { Button("取消") { dismiss() } }
-            .alert("发送给 \(number)？", isPresented: $confirm) {
-                Button("发送") {
-                    let recipient = number, text = message
-                    dismiss()
-                    Task {
-                        await m.write { router, ip, s in
-                            try await router.sendSms(ip: ip, recipient: recipient, body: text,
-                                activeSim: s.activeSim, scheme: s.simSlotScheme,
-                                smsUsed: m.capacity.used, smsTotal: m.capacity.total)
-                        }
-                    }
-                }
-                Button("取消", role: .cancel) {}
-            } message: { Text("将通过随身 Wi-Fi 当前 SIM 卡发送，运营商可能收取费用。") }
-        }
-    }
-}
-
-private struct Clients: View {
-    @EnvironmentObject private var m: Dashboard
-    @State private var selected: ConnectedDevice?
-    @State private var name = ""
-
-    var body: some View {
-        Section("已连接 · \(m.clients.count)") {
-            if !m.writable { AccessHint() }
-            if m.clients.isEmpty { Text(m.busy ? "读取中…" : "暂无设备记录") }
-            ForEach(m.clients) { device in
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(device.name.isEmpty ? "未命名设备" : device.name).font(.headline)
-                    Text(device.ip + " · " + device.displayMac).font(.caption).foregroundStyle(.secondary)
-                    if m.writable {
-                        Button("修改备注") { name = device.name; selected = device }
-                            .buttonStyle(.borderless).disabled(m.busy)
-                    }
-                }
-            }
-        }.glassRows()
-        .alert("修改设备备注", isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } }), presenting: selected) { device in
-            TextField("名称", text: $name)
-            Button("保存") {
-                let newName = name
-                Task {
-                    await m.write { router, ip, _ in
-                        try await router.renameDevice(ip: ip, wireMac: device.wireMac,
-                            rawWireMac: device.rawWireMac, newName: newName)
-                    }
-                }
-            }
-            Button("取消", role: .cancel) {}
         }
     }
 }
@@ -384,7 +200,8 @@ private struct SettingsPane: View {
     @Environment(\.scenePhase) private var phase
     @State private var host = ""
     @State private var password = ""
-    @State private var remember = false
+    @State private var remember = true
+    @AppStorage("autoLoginSavedPassword") private var autoLoginSavedPassword = true
     @State private var quota = ""
     @State private var day = 1
     @State private var usage = ""
@@ -393,33 +210,132 @@ private struct SettingsPane: View {
     var body: some View {
         Form {
             Section {
-                TextField("局域网 IPv4", text: $host).keyboardType(.decimalPad)
-                SecureField("管理密码（可选）", text: $password).textContentType(.password)
-                Toggle("在此 iPhone 钥匙串保存", isOn: $remember)
-                Button(password.isEmpty ? "只读连接" : "验证密码并连接") {
-                    connect(password)
+                LabeledContent("网关地址") {
+                    TextField("局域网 IPv4", text: $host).keyboardType(.decimalPad)
+                        .multilineTextAlignment(.trailing).monospacedDigit()
+                }
+                LabeledContent("管理密码") {
+                    SecureField(Vault.read(host) != nil ? "已保存（留空沿用）" : "选填", text: $password)
+                        .textContentType(.password)
+                        .multilineTextAlignment(.trailing)
+                }
+                Toggle("记住管理密码", isOn: $remember)
+                    .onChange(of: remember) { _, next in
+                        if host == m.ip && m.unlocked {
+                            m.updateSavedPasswordPreference(remember: next)
+                        }
+                    }
+                if remember || Vault.read(host) != nil {
+                    Toggle("打开 App 自动登录", isOn: $autoLoginSavedPassword)
+                }
+                Button {
+                    let secret = password.isEmpty ? (Vault.read(host) ?? "") : password
+                    connect(secret)
+                } label: {
+                    Text(password.isEmpty && Vault.read(host) == nil ? "只读连接" : "验证密码并连接")
                 }.disabled(m.busy)
                 if host == m.ip && Vault.read(m.ip) != nil {
-                    Button("使用已存密码登录") {
-                        if let saved = Vault.read(m.ip) { remember = true; connect(saved) }
-                    }.disabled(m.busy)
+                    if !m.unlocked {
+                        Button("使用已存密码登录") {
+                            if let saved = Vault.read(m.ip) { remember = true; connect(saved) }
+                        }.disabled(m.busy)
+                    }
                     Button("忘记密码并断开", role: .destructive) {
                         do { try Vault.remove(m.ip); m.disconnect(); password = ""; remember = false }
                         catch { m.notice = error.localizedDescription }
                     }.disabled(m.busy)
                 }
                 if m.busy { ProgressView() }
-                if let error = m.failure { Text(error).foregroundStyle(.orange) }
-            } header: { Text(m.unlocked ? "已登录 · \(m.ip)" : "设备连接") } footer: { Text("仅在可信 Wi-Fi 下登录。设备使用局域网 HTTP，登录可能使原厂网页退出。进入后台会断开登录。") }.glassRows()
+                if let error = m.failure { Text(error).foregroundStyle(Color.critical) }
+            } header: { Text(m.unlocked ? "已登录 · \(m.ip)" : "设备连接") } footer: { Text("仅在可信 Wi-Fi 下登录。保存密码并开启「打开 App 自动登录」后，启动或回到前台将自动恢复管理权限（可能会使原厂网页退出登录）。") }
 
-            Section("锁屏和灵动岛") {
+            Section {
+                NavigationLink {
+                    MainWifiSettingsView()
+                } label: {
+                    LabeledContent {
+                        mainWifiStatusLabel
+                    } label: {
+                        Label("主 Wi-Fi", systemImage: "wifi")
+                    }
+                }
+                NavigationLink {
+                    GuestWifiSettingsView()
+                } label: {
+                    LabeledContent {
+                        guestWifiStatusLabel
+                    } label: {
+                        Label("客人 Wi-Fi", systemImage: "person.2.wave.2")
+                    }
+                }
+                NavigationLink {
+                    WifiAdvancedView()
+                } label: {
+                    Label("Wi-Fi 高级与 WPS / NFC", systemImage: "slider.horizontal.below.rectangle")
+                }
+            } header: {
+                Text("Wi-Fi 设置")
+            } footer: {
+                Text(m.unlocked ? "管理主 Wi-Fi、客人 Wi-Fi、2.4G/5G 频段开关、信道、休眠及 NFC 配网。" : "登录后可查看和配置主 Wi-Fi、客人 Wi-Fi 及高级参数。")
+            }
+
+            Section {
+                NavigationLink {
+                    LanDhcpSettingsView()
+                } label: {
+                    Label("路由与 DHCP 设置", systemImage: "server.rack")
+                }
+                NavigationLink {
+                    FirewallHubView()
+                } label: {
+                    Label("防火墙、VPN、DDNS 与诊断", systemImage: "shield.lefthalf.filled")
+                }
+                NavigationLink {
+                    RouterTrafficAlertView()
+                } label: {
+                    Label("设备内置流量管控", systemImage: "chart.bar.xaxis")
+                }
+                NavigationLink {
+                    SmsSettingsView()
+                } label: {
+                    Label("短信中心与参数", systemImage: "envelope.badge")
+                }
+            } header: {
+                Text("路由与进阶功能")
+            } footer: {
+                Text("涵盖网页后台全部路由、防火墙、端口规则、VPN、DDNS、Ping 诊断与系统日志。")
+            }
+
+            Section {
+                NavigationLink {
+                    DeviceDetailInfoView()
+                } label: {
+                    Label("详细设备与网络信息", systemImage: "info.circle")
+                }
+                NavigationLink {
+                    AdminPasswordView()
+                } label: {
+                    Label("修改管理密码", systemImage: "key.fill")
+                }
+                NavigationLink {
+                    DeviceMaintenanceView()
+                } label: {
+                    Label("电源、指示灯与固件维护", systemImage: "wrench.and.screwdriver")
+                }
+            } header: {
+                Text("设备维护")
+            } footer: {
+                Text("支持指示灯开关、定时重启、看门狗、固件检查、重启、关机及恢复出厂设置。")
+            }
+
+            Section {
                 LiveSwitch()
-                Text("仅前台更新，离开后显示暂停。桌面小组件的网关请长按组件单独设置。")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }.glassRows()
+            } header: { Text("锁屏、灵动岛与后台刷新") } footer: {
+                Text("前台持续采样；退到后台后，系统会按约 15–30 分钟频率自动静默拉取完整数据，也可直接点小组件/灵动岛上的刷新按钮或使用 iOS「快捷指令」自动化触发「刷新随身 Wi-Fi 状态」。")
+            }
             if let t = m.traffic, m.info?.activeSim != nil, host == m.ip, m.failure == nil, !m.busy {
                 Section("流量套餐 · \(t.cardLabel)") {
-                    TextField("套餐额度（GB）", text: $quota).keyboardType(.decimalPad)
+                    amount("套餐额度", value: $quota)
                     Stepper("每月 \(day) 日重置", value: $day, in: 1...28)
                     Button("保存到本机") {
                         guard let value = Double(quota), value.isFinite, value >= 0 else {
@@ -429,10 +345,10 @@ private struct SettingsPane: View {
                         m.saveQuota(value, day: day)
                         m.notice = "套餐已保存"
                     }
-                }.glassRows()
+                }
                 Section("校准本账期用量") {
-                    LabeledContent("当前用量", value: metric(t.usedGB, "GB"))
-                    TextField("运营商显示的已用流量（GB）", text: $usage).keyboardType(.decimalPad)
+                    LabeledContent("当前用量", value: usageText(t.usedGB))
+                    amount("运营商已用", value: $usage)
                     Button("校准用量") {
                         guard let gb = Double(usage), gb.isFinite, gb >= 0 else {
                             m.notice = "请填写有效的已用流量"
@@ -447,20 +363,65 @@ private struct SettingsPane: View {
                         }
                         Button("取消", role: .cancel) {}
                     } message: { Text("仅修改本机流量账本，不更改设备配置。") }
-                }.glassRows()
+                }
             }
         }
+        .listSectionSpacing(18)
         .glassPage()
         .navigationTitle("设置")
         .onAppear {
             usage = ""
             host = m.ip
-            remember = Vault.read(m.ip) != nil
+            remember = Vault.read(m.ip) != nil || !m.unlocked
             quota = String(m.traffic?.quotaGB ?? 0)
             day = m.traffic?.resetDay ?? 1
+            if m.unlocked && m.wifi == nil && !m.wifiLoading {
+                Task { await m.loadWifiSettings() }
+            }
         }
-        .onChange(of: host) { _, _ in password = ""; remember = false }
+        .onChange(of: host) { _, _ in password = ""; remember = Vault.read(host) != nil || true }
         .onChange(of: phase) { _, next in if next == .background { password = "" } }
+    }
+
+    @ViewBuilder
+    private var guestWifiStatusLabel: some View {
+        if !m.unlocked {
+            Text("需登录").foregroundStyle(.secondary)
+        } else if m.wifiLoading && m.wifi == nil {
+            ProgressView().controlSize(.small)
+        } else if let w = m.wifi {
+            if !w.wifiModuleEnabled {
+                Text("Wi-Fi 已关闭").foregroundStyle(.secondary)
+            } else if w.guestEnabled {
+                Text("已开启").foregroundStyle(Color.signalGood).fontWeight(.medium)
+            } else {
+                Text("已关闭").foregroundStyle(.secondary)
+            }
+        } else {
+            Text("点击配置").foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var mainWifiStatusLabel: some View {
+        if !m.unlocked {
+            Text("需登录").foregroundStyle(.secondary)
+        } else if m.wifiLoading && m.wifi == nil {
+            ProgressView().controlSize(.small)
+        } else if let ssid = m.wifi?.primaryMainBand?.ssid, !ssid.isEmpty {
+            Text(ssid).foregroundStyle(.secondary).lineLimit(1)
+        } else {
+            Text("点击配置").foregroundStyle(.secondary)
+        }
+    }
+
+    private func amount(_ title: String, value: Binding<String>) -> some View {
+        LabeledContent(title) {
+            HStack(spacing: 6) {
+                TextField("0", text: value).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                Text("GB").foregroundStyle(.secondary).fixedSize()
+            }
+        }
     }
 
     private func connect(_ secret: String) {
