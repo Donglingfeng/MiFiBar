@@ -70,7 +70,7 @@ struct MiFiBarApp: App {
                 ? true
                 : UserDefaults.standard.bool(forKey: "bgRefreshEnabled")
             if enabled {
-                Self.scheduleBackgroundRefresh()
+                await Self.scheduleBackgroundRefresh()
             }
             let gateway = UserDefaults.standard.string(forKey: "gateway")
             let allowAuto = UserDefaults.standard.object(forKey: "autoLoginSavedPassword") == nil
