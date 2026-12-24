@@ -130,8 +130,8 @@ struct Radio: View {
                 }
                 .animation(.snappy(duration: 0.32), value: m.switchingSim)
                 .animation(.snappy(duration: 0.32), value: s.activeSim)
-                .padding(.top, 4)
-                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                // Keep the enlarged card's border inside the grouped list's rounded corners.
+                .listRowInsets(EdgeInsets(top: 8, leading: 5, bottom: 8, trailing: 5))
                 .listRowBackground(Color.clear)
             } header: {
                 Text(s.supportedCards.count > 1 ? "SIM 卡切换" : "SIM 卡")
